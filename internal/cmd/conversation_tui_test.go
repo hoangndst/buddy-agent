@@ -1106,6 +1106,51 @@ func TestReadConversationSnapshotTargetsLatestAttachedTurnWithoutAssistantRows(t
 	}
 }
 
+func TestConversationTUIKeepsSubagentActivityAcrossSameWorkerSync(t *testing.T) {
+	parentIdentity := "root-turn\x001\x00parent-call"
+	model := &conversationTUI{conversation: "conversation-1", workerEpoch: "worker-1", ui: testTUIModel(80, 24)}
+	model.appendBlock(TranscriptBlock{ID: "group", TurnID: "root-turn", Step: 1, Kind: BlockActivityGroup})
+	model.appendBlock(TranscriptBlock{
+		ID: "parent", TurnID: "root-turn", GroupID: "group", Step: 1, Kind: BlockToolActivity,
+		Activity: &tui.Activity{Identity: parentIdentity, Step: 1},
+	})
+	model.appendBlock(TranscriptBlock{
+		ID: "child", TurnID: "root-turn", ParentID: "parent", Step: 2, Kind: BlockSubagentActivity,
+		Activity: &tui.Activity{Identity: "child-session\x002\x00child-call", ParentIdentity: parentIdentity, Step: 2},
+	})
+	model.loadSync(&protocol.ConversationSyncResult{
+		ConversationID: "conversation-1", WorkerEpoch: "worker-1", State: "idle",
+		Transcript: []protocol.ConversationTranscriptEntry{{
+			Role: "assistant", TurnID: "root-turn", StepNumber: 1,
+			Activities: []protocol.ConversationActivity{{ID: "parent-call", Tool: "invoke_subagent"}},
+		}},
+	})
+	for _, block := range model.ui.Transcript.Blocks {
+		if block.ID == "child" {
+			if block.ParentID != "parent" || block.GroupID != "" || block.Activity == nil || block.Activity.Identity != "child-session\x002\x00child-call" {
+				t.Fatalf("subagent activity relationship changed during recovery: %+v", block)
+			}
+			return
+		}
+	}
+	t.Fatalf("same-worker sync dropped subagent activity: %+v", model.ui.Transcript.Blocks)
+}
+
+func TestConversationTUIKeepsActivityWhileAwaitingApproval(t *testing.T) {
+	model := &conversationTUI{conversation: "conversation-1", workerEpoch: "worker-1", ui: testTUIModel(80, 24)}
+	model.appendBlock(TranscriptBlock{ID: "group", TurnID: "active-turn", Step: 2, Kind: BlockActivityGroup})
+	model.appendBlock(TranscriptBlock{
+		ID: "tool", TurnID: "active-turn", GroupID: "group", Step: 2, Kind: BlockToolActivity,
+		Activity: &tui.Activity{Identity: "active-turn\x002\x00tool-call", Step: 2},
+	})
+	model.loadSync(&protocol.ConversationSyncResult{
+		ConversationID: "conversation-1", WorkerEpoch: "worker-1", State: "awaiting_approval", ActiveTurnID: "active-turn",
+	})
+	if len(model.ui.Transcript.Blocks) != 2 || model.ui.Transcript.Blocks[1].ID != "tool" {
+		t.Fatalf("same-worker sync while awaiting approval dropped active activity: %+v", model.ui.Transcript.Blocks)
+	}
+}
+
 func TestConversationTUIDropsOutputWhenConversationOrWorkerChanges(t *testing.T) {
 	for _, next := range []protocol.ConversationSyncResult{
 		{ConversationID: "conv-1", WorkerEpoch: "worker-2"},

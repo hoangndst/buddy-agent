@@ -433,6 +433,25 @@ func TestConversationWorkerSyncTargetsAndRejectsInvalidPageTokens(t *testing.T) 
 			t.Fatalf("page token %q error=%v; want invalid-page error", token, err)
 		}
 	}
+
+	longSubmissionID := strings.Repeat("s", 300)
+	for _, id := range []string{longSubmissionID, "after-long-id"} {
+		if _, err := store.AdmitSubmission(ctx, &persistence.SubmissionRecord{
+			ConversationID: started.ConversationID, SubmissionID: id, Prompt: "prompt", Mode: persistence.SubmissionQueue,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	firstPage, _, err := worker.Sync(ctx, protocol.ConversationSyncParams{ConversationID: started.ConversationID, PageSize: 2}, nil)
+	if err != nil || firstPage.NextPageToken == "" || firstPage.Transcript[1].SubmissionID != longSubmissionID {
+		t.Fatalf("long accepted submission ID was not returned in a continuation token: result=%+v err=%v", firstPage, err)
+	}
+	secondPage, _, err := worker.Sync(ctx, protocol.ConversationSyncParams{
+		ConversationID: started.ConversationID, HistoryRevision: firstPage.HistoryRevision, PageToken: firstPage.NextPageToken, PageSize: 2,
+	}, nil)
+	if err != nil || len(secondPage.Transcript) != 1 || secondPage.Transcript[0].SubmissionID != "after-long-id" {
+		t.Fatalf("continuation after accepted long submission ID failed: result=%+v err=%v", secondPage, err)
+	}
 }
 
 func TestConversationWorkerSyncMarksEventGapsAndUndurableTerminalEvents(t *testing.T) {

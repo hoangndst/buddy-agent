@@ -29,9 +29,6 @@ type conversationPageToken struct {
 }
 
 func decodeConversationPageToken(token, conversationID string, requestedRevision int64) (*conversationPageToken, error) {
-	if len(token) > 4096 {
-		return nil, errInvalidConversationPageToken
-	}
 	raw, err := base64.RawURLEncoding.DecodeString(token)
 	if err != nil {
 		return nil, errInvalidConversationPageToken
@@ -39,7 +36,7 @@ func decodeConversationPageToken(token, conversationID string, requestedRevision
 	var decoded conversationPageToken
 	if err := json.Unmarshal(raw, &decoded); err != nil || decoded.ConversationID != conversationID || decoded.Revision <= 0 ||
 		(requestedRevision > 0 && decoded.Revision != requestedRevision) || decoded.After.HistoryRevision <= 0 ||
-		decoded.After.HistoryRevision > decoded.Revision || decoded.After.StableID == "" || len(decoded.After.StableID) > 256 ||
+		decoded.After.HistoryRevision > decoded.Revision || decoded.After.StableID == "" ||
 		(decoded.After.EntryKind != 0 && decoded.After.EntryKind != 1) ||
 		(decoded.After.EntryKind == 0 && (decoded.After.StepNumber != 0 || decoded.After.SubmissionSequence <= 0)) ||
 		(decoded.After.EntryKind == 1 && (decoded.After.SubmissionSequence != 0 || decoded.After.StepNumber < 0)) {

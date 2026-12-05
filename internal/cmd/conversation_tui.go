@@ -1442,13 +1442,9 @@ func (m *conversationTUI) loadSync(result *protocol.ConversationSyncResult) {
 	cachedGroups := make(map[string]TranscriptBlock)
 	cachedActivities := make(map[string][]TranscriptBlock)
 	if m.conversation == result.ConversationID && m.workerEpoch == result.WorkerEpoch {
+		parentActivities := make(map[string]struct{})
 		for _, block := range m.ui.Transcript.Blocks {
-			key := transcriptActivityKey(block.TurnID, block.Step)
-			if block.Kind == BlockActivityGroup {
-				cachedGroups[key] = block
-				continue
-			}
-			if block.Kind != BlockToolActivity && block.Kind != BlockSubagentActivity || block.Activity == nil {
+			if block.Kind != BlockToolActivity || block.Activity == nil || block.Activity.ParentIdentity != "" {
 				continue
 			}
 			parts := strings.SplitN(block.Activity.Identity, "\x00", 3)
@@ -1456,9 +1452,45 @@ func (m *conversationTUI) loadSync(result *protocol.ConversationSyncResult) {
 				continue
 			}
 			step, err := strconv.Atoi(parts[1])
+			if err == nil && step == block.Step && step == block.Activity.Step {
+				parentActivities[block.Activity.Identity] = struct{}{}
+			}
+		}
+		for _, block := range m.ui.Transcript.Blocks {
+			if block.Kind == BlockActivityGroup {
+				cachedGroups[transcriptActivityKey(block.TurnID, block.Step)] = block
+				continue
+			}
+			if block.Kind != BlockToolActivity && block.Kind != BlockSubagentActivity || block.Activity == nil {
+				continue
+			}
+			parts := strings.SplitN(block.Activity.Identity, "\x00", 3)
+			if len(parts) != 3 || parts[2] == "" {
+				continue
+			}
+			step, err := strconv.Atoi(parts[1])
 			if err != nil || step != block.Step || step != block.Activity.Step {
 				continue
 			}
+			if block.Kind == BlockSubagentActivity {
+				parent := strings.SplitN(block.Activity.ParentIdentity, "\x00", 3)
+				if len(parent) != 3 || parent[0] != block.TurnID || parent[2] == "" {
+					continue
+				}
+				parentStep, parentErr := strconv.Atoi(parent[1])
+				if parentErr != nil {
+					continue
+				}
+				if _, ok := parentActivities[block.Activity.ParentIdentity]; !ok {
+					continue
+				}
+				key := transcriptActivityKey(parent[0], parentStep)
+				cachedActivities[key] = append(cachedActivities[key], block)
+				continue
+			} else if parts[0] != block.TurnID || block.Activity.ParentIdentity != "" {
+				continue
+			}
+			key := transcriptActivityKey(block.TurnID, block.Step)
 			cachedActivities[key] = append(cachedActivities[key], block)
 		}
 	} else {
@@ -1521,7 +1553,8 @@ func (m *conversationTUI) loadSync(result *protocol.ConversationSyncResult) {
 		}
 	}
 	for key, blocks := range cachedActivities {
-		if !usedActivitySteps[key] && result.State == "running" && result.ActiveTurnID != "" && strings.HasPrefix(key, result.ActiveTurnID+"\x00") {
+		activeState := result.State == "running" || result.State == "awaiting_approval"
+		if !usedActivitySteps[key] && activeState && result.ActiveTurnID != "" && strings.HasPrefix(key, result.ActiveTurnID+"\x00") {
 			if group, ok := cachedGroups[key]; ok {
 				restoredBlocks = append(restoredBlocks, group)
 			}
@@ -1639,7 +1672,9 @@ func mergeRestoredActivityBlocks(entry protocol.ConversationTranscriptEntry, cac
 		blocks = append(blocks, persisted[1:]...)
 	}
 	for _, block := range live {
-		block.GroupID = group.ID
+		if block.Kind != BlockSubagentActivity {
+			block.GroupID = group.ID
+		}
 		blocks = append(blocks, block)
 	}
 	return blocks
