@@ -358,7 +358,7 @@ func runConversationLines(ctx context.Context, f *cmdutil.Factory, socketPath st
 				return fmt.Errorf("start conversation: %w", err)
 			}
 			conversationID = started.ConversationID
-			if err := waitConversationSubmissionTerminal(ctx, f, cl, conversationID, started.SubmissionID, started.TurnID, persistence.SubmissionQueue); err != nil {
+			if err := waitConversationSubmissionTerminal(ctx, f, cl, conversationID, started.SubmissionID, started.TurnID); err != nil {
 				return err
 			}
 		} else {
@@ -367,7 +367,7 @@ func runConversationLines(ctx context.Context, f *cmdutil.Factory, socketPath st
 			if err != nil {
 				return fmt.Errorf("submit conversation prompt: %w", err)
 			}
-			if err := waitConversationSubmissionTerminal(ctx, f, cl, conversationID, submitted.SubmissionID, submitted.TurnID, mode); err != nil {
+			if err := waitConversationSubmissionTerminal(ctx, f, cl, conversationID, submitted.SubmissionID, submitted.TurnID); err != nil {
 				return err
 			}
 		}
@@ -378,22 +378,22 @@ func runConversationLines(ctx context.Context, f *cmdutil.Factory, socketPath st
 	return nil
 }
 
-func waitConversationSubmissionTerminal(ctx context.Context, f *cmdutil.Factory, cl *client.Client, conversationID, submissionID, turnID string, mode persistence.SubmissionMode) error {
-	return waitConversationSubmissionEvents(ctx, f, conversationID, submissionID, turnID, mode,
+func waitConversationSubmissionTerminal(ctx context.Context, f *cmdutil.Factory, cl *client.Client, conversationID, submissionID, turnID string) error {
+	return waitConversationSubmissionEvents(ctx, f, conversationID, submissionID, turnID,
 		cl.ConversationEvents(), cl.ConversationEventGaps(),
-		func() (*protocol.ConversationSyncResult, error) {
-			return cl.SyncConversation(protocol.ConversationSyncParams{ConversationID: conversationID, PageSize: 1})
+		func(targetSubmissionID, targetTurnID string) (*protocol.ConversationSyncResult, error) {
+			return cl.SyncConversation(protocol.ConversationSyncParams{ConversationID: conversationID, PageSize: 1, TargetSubmissionID: targetSubmissionID, TargetTurnID: targetTurnID, OmitTurns: true})
 		},
 		func() (*protocol.ConversationSyncResult, error) { return readConversationSnapshot(cl, conversationID) },
 		func() error {
-			_, err := cl.SyncConversation(protocol.ConversationSyncParams{ConversationID: conversationID})
+			_, err := cl.SyncConversation(protocol.ConversationSyncParams{ConversationID: conversationID, OmitTurns: true})
 			return err
 		})
 }
 
-func waitConversationSubmissionEvents(ctx context.Context, f *cmdutil.Factory, conversationID, submissionID, turnID string, mode persistence.SubmissionMode,
+func waitConversationSubmissionEvents(ctx context.Context, f *cmdutil.Factory, conversationID, submissionID, turnID string,
 	events <-chan protocol.SessionEventNotification, gaps <-chan struct{},
-	snapshot func() (*protocol.ConversationSyncResult, error), fullSnapshot func() (*protocol.ConversationSyncResult, error), resync func() error,
+	snapshot func(submissionID, turnID string) (*protocol.ConversationSyncResult, error), fullSnapshot func() (*protocol.ConversationSyncResult, error), resync func() error,
 ) error {
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
@@ -401,32 +401,37 @@ func waitConversationSubmissionEvents(ctx context.Context, f *cmdutil.Factory, c
 	renderedAssistantSteps := make(map[string]map[int]bool)
 	turnStatus, turnError := "", ""
 	resolveTurn := func() error {
+		requestedTurnID := turnID
 		if submissionID == "" && turnID == "" {
 			return nil
 		}
-		synced, err := snapshot()
+		synced, err := snapshot(submissionID, turnID)
 		if err != nil {
 			return fmt.Errorf("sync conversation while waiting for submitted turn: %w", err)
 		}
-		for _, turn := range synced.Turns {
-			matchesSubmission := submissionID != "" && turn.SubmissionID == submissionID
-			matchesTurn := turnID != "" && turn.TurnID == turnID
-			if (matchesSubmission || matchesTurn) && turn.TurnID != "" {
-				turnID, turnStatus, turnError = turn.TurnID, turn.Status, turn.Error
-				break
+		if submissionID != "" {
+			if synced.TargetSubmission == nil {
+				return fmt.Errorf("conversation submission not found: %s", submissionID)
+			}
+			switch synced.TargetSubmission.Status {
+			case string(persistence.SubmissionQueued), string(persistence.SubmissionSteerPending):
+				return nil
+			case string(persistence.SubmissionAttached), string(persistence.SubmissionConsumed):
+				if synced.TargetSubmission.TurnID != "" {
+					turnID = synced.TargetSubmission.TurnID
+				}
+			default:
+				return fmt.Errorf("unknown conversation submission status %q", synced.TargetSubmission.Status)
 			}
 		}
-		if turnID == "" && mode == persistence.SubmissionSteer && submissionID != "" {
-			history, historyErr := fullSnapshot()
-			if historyErr != nil {
-				return fmt.Errorf("sync conversation while resolving steering submission: %w", historyErr)
-			}
-			for _, entry := range history.Transcript {
-				if entry.SubmissionID == submissionID && entry.TurnID != "" {
-					turnID = entry.TurnID
-					break
+		if turnID != "" {
+			if synced.TargetTurn == nil || synced.TargetTurn.TurnID != turnID {
+				if requestedTurnID != "" {
+					return fmt.Errorf("conversation turn not found: %s", requestedTurnID)
 				}
+				return nil
 			}
+			turnStatus, turnError = synced.TargetTurn.Status, synced.TargetTurn.Error
 		}
 		return nil
 	}
@@ -434,7 +439,7 @@ func waitConversationSubmissionEvents(ctx context.Context, f *cmdutil.Factory, c
 		if err := resolveTurn(); err != nil {
 			return err
 		}
-		if turnID != "" && turnStatus != "" && turnStatus != string(persistence.StatusRunning) {
+		if turnID != "" && (turnStatus == string(persistence.StatusCompleted) || turnStatus == string(persistence.StatusFailed) || turnStatus == string(persistence.StatusInterrupted)) {
 			if !terminalTurns[turnID] {
 				if history, err := fullSnapshot(); err == nil {
 					for _, entry := range history.Transcript {
@@ -1251,7 +1256,7 @@ func (m *conversationTUI) interruptTurn() tea.Cmd {
 		return func() tea.Msg { return errorMessage(fmt.Errorf("no active conversation")) }
 	}
 	return func() tea.Msg {
-		result, err := m.client.SyncConversation(protocol.ConversationSyncParams{ConversationID: m.conversation})
+		result, err := m.client.SyncConversation(protocol.ConversationSyncParams{ConversationID: m.conversation, OmitTurns: true})
 		if err != nil {
 			return errorMessage(err)
 		}
@@ -1434,18 +1439,27 @@ func (m *conversationTUI) loadSync(result *protocol.ConversationSyncResult) {
 		m.setPendingApprovals(nil)
 		return
 	}
-	activitiesByStep := make(map[string][]TranscriptBlock)
-	var activitySteps []string
+	cachedGroups := make(map[string]TranscriptBlock)
+	cachedActivities := make(map[string][]TranscriptBlock)
 	if m.conversation == result.ConversationID && m.workerEpoch == result.WorkerEpoch {
 		for _, block := range m.ui.Transcript.Blocks {
-			if block.Kind != BlockToolActivity && block.Kind != BlockSubagentActivity && block.Kind != BlockActivityGroup {
+			key := transcriptActivityKey(block.TurnID, block.Step)
+			if block.Kind == BlockActivityGroup {
+				cachedGroups[key] = block
 				continue
 			}
-			key := transcriptActivityKey(block.TurnID, block.Step)
-			if len(activitiesByStep[key]) == 0 {
-				activitySteps = append(activitySteps, key)
+			if block.Kind != BlockToolActivity && block.Kind != BlockSubagentActivity || block.Activity == nil {
+				continue
 			}
-			activitiesByStep[key] = append(activitiesByStep[key], block)
+			parts := strings.SplitN(block.Activity.Identity, "\x00", 3)
+			if len(parts) != 3 || parts[0] != block.TurnID || parts[2] == "" {
+				continue
+			}
+			step, err := strconv.Atoi(parts[1])
+			if err != nil || step != block.Step || step != block.Activity.Step {
+				continue
+			}
+			cachedActivities[key] = append(cachedActivities[key], block)
 		}
 	} else {
 		m.ui.SelectedActivity = ""
@@ -1470,6 +1484,7 @@ func (m *conversationTUI) loadSync(result *protocol.ConversationSyncResult) {
 		m.noticeText = ""
 	}
 	// Replace the canonical blocks together so recovery keeps the reading offset.
+	usedActivitySteps := make(map[string]bool)
 	for _, entry := range result.Transcript {
 		if entry.Role == "user" {
 			restoredBlocks = append(restoredBlocks, TranscriptBlock{
@@ -1501,18 +1516,22 @@ func (m *conversationTUI) loadSync(result *protocol.ConversationSyncResult) {
 				})
 			}
 			key := transcriptActivityKey(entry.TurnID, entry.StepNumber)
-			if cached := activitiesByStep[key]; len(cached) > 0 {
-				restoredBlocks = append(restoredBlocks, cached...)
-				delete(activitiesByStep, key)
-			} else {
-				restoredBlocks = append(restoredBlocks, restoredActivityBlocks(entry)...)
-			}
+			usedActivitySteps[key] = true
+			restoredBlocks = append(restoredBlocks, mergeRestoredActivityBlocks(entry, cachedGroups[key], cachedActivities[key])...)
 		}
 	}
-	for _, key := range activitySteps {
-		if blocks := activitiesByStep[key]; len(blocks) > 0 {
+	for key, blocks := range cachedActivities {
+		if !usedActivitySteps[key] && result.State == "running" && result.ActiveTurnID != "" && strings.HasPrefix(key, result.ActiveTurnID+"\x00") {
+			if group, ok := cachedGroups[key]; ok {
+				restoredBlocks = append(restoredBlocks, group)
+			}
 			restoredBlocks = append(restoredBlocks, blocks...)
 		}
+	}
+	if result.TargetTurn != nil && result.TargetTurn.Status == string(persistence.StatusInterrupted) {
+		restoredBlocks = append(restoredBlocks, TranscriptBlock{
+			ID: newConversationID("status"), Kind: BlockSystemStatus, Body: "Previous turn interrupted.", CreatedAt: time.Now(),
+		})
 	}
 	_, _ = m.ui.Update(tui.Event{Kind: tui.EventSnapshot, Blocks: restoredBlocks})
 	m.syncUIRenderState()
@@ -1559,6 +1578,68 @@ func restoredActivityBlocks(entry protocol.ConversationTranscriptEntry) []Transc
 			Header: mark + " " + item.Tool, Body: item.Output, Collapsed: true,
 			Completed: true, CreatedAt: createdAt, Activity: activity,
 		})
+	}
+	return blocks
+}
+
+func mergeRestoredActivityBlocks(entry protocol.ConversationTranscriptEntry, cachedGroup TranscriptBlock, cached []TranscriptBlock) []TranscriptBlock {
+	persisted := restoredActivityBlocks(entry)
+	persistedIDs := make(map[string]struct{}, len(entry.Activities))
+	for _, item := range entry.Activities {
+		if item.ID != "" {
+			persistedIDs[entry.TurnID+"\x00"+strconv.Itoa(entry.StepNumber)+"\x00"+item.ID] = struct{}{}
+		}
+	}
+	live := make([]TranscriptBlock, 0, len(cached))
+	for _, block := range cached {
+		if block.Activity == nil || block.Activity.Identity == "" {
+			continue
+		}
+		if _, persistedCall := persistedIDs[block.Activity.Identity]; !persistedCall {
+			live = append(live, block)
+		}
+	}
+	if len(persisted) == 0 && len(live) == 0 {
+		return nil
+	}
+	var group TranscriptBlock
+	if len(persisted) > 0 {
+		group = persisted[0]
+	}
+	if cachedGroup.ID != "" {
+		if group.ID == "" {
+			group = cachedGroup
+		} else {
+			group.ID = cachedGroup.ID
+			group.Collapsed = cachedGroup.Collapsed
+			group.CreatedAt = cachedGroup.CreatedAt
+			group.OmittedActivities = entry.ActivitiesOmitted
+		}
+	}
+	if group.ID == "" {
+		group = TranscriptBlock{ID: newConversationID("activity"), TurnID: entry.TurnID, Step: entry.StepNumber, Kind: BlockActivityGroup, Header: "Tool activity", Collapsed: true, CreatedAt: time.Now()}
+	}
+	blocks := []TranscriptBlock{group}
+	if len(persisted) > 1 {
+		for i := 1; i < len(persisted); i++ {
+			for _, cachedBlock := range cached {
+				if persisted[i].Activity == nil || cachedBlock.Activity == nil || persisted[i].Activity.Identity != cachedBlock.Activity.Identity {
+					continue
+				}
+				persisted[i].ID = cachedBlock.ID
+				persisted[i].GroupID = group.ID
+				persisted[i].Activity = cachedBlock.Activity
+				persisted[i].Completed = cachedBlock.Completed
+				persisted[i].Collapsed = cachedBlock.Collapsed
+				persisted[i].Header = cachedBlock.Header
+				break
+			}
+		}
+		blocks = append(blocks, persisted[1:]...)
+	}
+	for _, block := range live {
+		block.GroupID = group.ID
+		blocks = append(blocks, block)
 	}
 	return blocks
 }
@@ -1906,7 +1987,7 @@ func conversationResumeParams(workspace, conversationID string, start protocol.C
 }
 
 func readConversationSnapshot(cl conversationAPI, conversationID string) (*protocol.ConversationSyncResult, error) {
-	result, err := cl.SyncConversation(protocol.ConversationSyncParams{ConversationID: conversationID, PageSize: 100})
+	result, err := cl.SyncConversation(protocol.ConversationSyncParams{ConversationID: conversationID, PageSize: 100, OmitTurns: true})
 	if err != nil {
 		return nil, err
 	}
@@ -1916,12 +1997,40 @@ func readConversationSnapshot(cl conversationAPI, conversationID string) (*proto
 			HistoryRevision: result.HistoryRevision,
 			PageToken:       result.NextPageToken,
 			PageSize:        100,
+			OmitTurns:       true,
 		})
 		if err != nil {
 			return nil, err
 		}
 		result.Transcript = append(result.Transcript, page.Transcript...)
 		result.NextPageToken = page.NextPageToken
+	}
+	targetTurnID := result.ActiveTurnID
+	if targetTurnID == "" {
+		for i := len(result.Transcript) - 1; i >= 0; i-- {
+			entry := result.Transcript[i]
+			if entry.Role == "assistant" && entry.TurnID != "" {
+				targetTurnID = entry.TurnID
+				break
+			}
+		}
+	}
+	if targetTurnID == "" {
+		for i := len(result.Transcript) - 1; i >= 0; i-- {
+			if result.Transcript[i].TurnID != "" {
+				targetTurnID = result.Transcript[i].TurnID
+				break
+			}
+		}
+	}
+	if targetTurnID != "" {
+		status, err := cl.SyncConversation(protocol.ConversationSyncParams{
+			ConversationID: conversationID, TargetTurnID: targetTurnID, OmitTurns: true,
+		})
+		if err != nil {
+			return nil, err
+		}
+		result.TargetTurn = status.TargetTurn
 	}
 	return result, nil
 }

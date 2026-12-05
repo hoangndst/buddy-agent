@@ -142,6 +142,135 @@ func TestApplySubmissionPersistsTurnBoundaryAtomically(t *testing.T) {
 	}
 }
 
+func TestTranscriptPageKeysLoadOnlySelectedBodies(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	conversationID := "conv_page_keys"
+	turnID := "turn-page-1"
+	_, err := store.CreateConversation(ctx, &ConversationStartRequest{
+		Session:         SessionRecord{ID: conversationID, WorkingDir: "/page/workspace", Model: "test"},
+		StartID:         "start-page-keys",
+		FirstSubmission: SubmissionRecord{SubmissionID: "sub-first", Prompt: "first prompt", TurnID: &turnID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conversationTurn, err := store.GetConversationTurn(ctx, conversationID, turnID)
+	if err != nil || conversationTurn == nil {
+		t.Fatalf("initial conversation turn missing: %+v err=%v", conversationTurn, err)
+	}
+	conversationTurn.Status = StatusCompleted
+	finished := time.Now().UTC()
+	conversationTurn.FinishedAt = &finished
+	if err := store.UpdateConversationTurn(ctx, conversationTurn); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CommitTurn(ctx, &TurnRecord{
+		SessionID: conversationID, ConversationTurnID: turnID, StepNumber: 1, Role: "assistant",
+		Content: "committed answer", ReasoningContent: "must not be loaded", CreatedAt: time.Now().UTC(),
+		ToolCalls: []ToolCallRecord{{ID: "call-1", Name: "bash", Args: `{}`, Result: "done"}},
+	}, 1, TokenUsage{}); err != nil {
+		t.Fatal(err)
+	}
+	queued, err := store.AdmitSubmission(ctx, &SubmissionRecord{
+		ConversationID: conversationID, SubmissionID: "sub-next", Prompt: "next prompt", Mode: SubmissionQueue,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApplySubmission(ctx, conversationID, queued.SubmissionID, turnID, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateSubmissionStatus(ctx, conversationID, queued.SubmissionID, SubmissionConsumed, turnID); err != nil {
+		t.Fatal(err)
+	}
+
+	revision, err := store.GetHistoryRevision(ctx, conversationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	submissionKeys, err := store.ListSubmissionPageKeys(ctx, conversationID, revision, nil, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turnKeys, err := store.ListTurnPageKeys(ctx, conversationID, revision, nil, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(submissionKeys) != 1 || submissionKeys[0].SubmissionID != "sub-first" || len(turnKeys) != 1 || turnKeys[0].TurnID != turnID {
+		t.Fatalf("unexpected bounded keys: submissions=%+v turns=%+v", submissionKeys, turnKeys)
+	}
+	pageKeys := append(submissionKeys, turnKeys...)
+	entries, err := store.LoadTranscriptPage(ctx, conversationID, revision, pageKeys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 || entries[0].Submission == nil || entries[0].Submission.Prompt != "first prompt" || entries[1].Turn == nil || entries[1].Turn.Content != "committed answer" {
+		t.Fatalf("unexpected transcript page bodies: %+v", entries)
+	}
+	if entries[1].Turn.ReasoningContent != "" || len(entries[1].Turn.ToolCalls) != 1 {
+		t.Fatalf("turn body query loaded reasoning or lost tool calls: %+v", entries[1].Turn)
+	}
+
+	updated, err := store.GetSubmission(ctx, conversationID, queued.SubmissionID)
+	if err != nil || updated.Status != SubmissionConsumed || updated.TurnID == nil || *updated.TurnID != turnID {
+		t.Fatalf("submission status should remain a current mutable observation: %+v err=%v", updated, err)
+	}
+	allSubmissionKeys, err := store.ListSubmissionPageKeys(ctx, conversationID, revision, nil, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var queuedKey TranscriptPageKey
+	for _, key := range allSubmissionKeys {
+		if key.SubmissionID == queued.SubmissionID {
+			queuedKey = key
+		}
+	}
+	if queuedKey.SubmissionID == "" {
+		t.Fatal("queued submission key missing from pinned history")
+	}
+	queuedEntry, err := store.LoadTranscriptPage(ctx, conversationID, revision, []TranscriptPageKey{queuedKey})
+	if err != nil || len(queuedEntry) != 1 || queuedEntry[0].Submission.Status != SubmissionConsumed || queuedEntry[0].Submission.TurnID == nil || *queuedEntry[0].Submission.TurnID != turnID {
+		t.Fatalf("page body should carry current submission status: %+v err=%v", queuedEntry, err)
+	}
+	turnState, err := store.GetConversationTurn(ctx, conversationID, turnID)
+	if err != nil || turnState == nil || turnState.Status != StatusCompleted {
+		t.Fatalf("targeted turn state mismatch: %+v err=%v", turnState, err)
+	}
+	missing, err := store.GetConversationTurn(ctx, conversationID, "missing")
+	if err != nil || missing != nil {
+		t.Fatalf("unknown targeted turn should be absent: %+v err=%v", missing, err)
+	}
+
+	for _, query := range []struct{ label, sql, expectedIndex string }{
+		{"submissions", `EXPLAIN QUERY PLAN SELECT history_revision, sequence, submission_id FROM conversation_submissions WHERE conversation_id = ? AND history_revision <= ? ORDER BY history_revision, sequence, submission_id COLLATE BINARY LIMIT ?`, "idx_conversation_submissions_revision"},
+		{"turns", `EXPLAIN QUERY PLAN SELECT history_revision, step_number, COALESCE(conversation_turn_id, '') FROM turns WHERE session_id = ? AND history_revision <= ? ORDER BY history_revision, step_number, COALESCE(conversation_turn_id, '') COLLATE BINARY LIMIT ?`, "idx_turns_history_revision"},
+	} {
+		rows, err := store.readerDB.QueryContext(ctx, query.sql, conversationID, revision, 2)
+		if err != nil {
+			t.Fatalf("explain %s page query: %v", query.label, err)
+		}
+		var details strings.Builder
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				_ = rows.Close()
+				t.Fatal(err)
+			}
+			details.WriteString(detail)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			t.Fatal(err)
+		}
+		_ = rows.Close()
+		if !strings.Contains(details.String(), query.expectedIndex) {
+			t.Fatalf("%s page query did not use %s: %s", query.label, query.expectedIndex, details.String())
+		}
+	}
+}
+
 func TestConversationStartSubmissionIdempotencyAndHistoryRevision(t *testing.T) {
 	store := newTestStore(t)
 	ctx := context.Background()

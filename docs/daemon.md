@@ -30,6 +30,14 @@ Communication over the socket uses line-delimited JSON-RPC 2.0 (NDJSON). Each fr
 | `session.cancel` | Client $\rightarrow$ Daemon | Cancel an active task execution. |
 | `daemon.stop` | Client $\rightarrow$ Daemon | Programmatically request daemon graceful shutdown. |
 
+### Conversation Recovery
+
+`conversation.sync` returns committed transcript pages in stable order. A page token is opaque and bound to the conversation and captured history revision; send that revision with each subsequent page request. A malformed or mismatched token returns JSON-RPC `-32602`, so clients can restart from the first page. Transcript membership, content, and ordering are pinned for the page sequence, while lifecycle fields such as submission status can reflect newer state.
+
+Clients that only need to wait on a known request can pass `target_submission_id` or `target_turn_id` to receive its current lifecycle state without loading every turn state. `omit_turns: true` omits the legacy all-turns response; older clients that leave it unset retain that response. Target status contains IDs and state only, never prompt text. Unknown targets are returned as absent.
+
+`output_incomplete` means live event history may be unavailable for the requested event cursor. It does not mean the durable turn failed: clients should use the targeted turn status and committed transcript to distinguish completion, failure, or interruption from an event gap.
+
 ### Streaming Notifications
 
 | Notification | Role | Description |

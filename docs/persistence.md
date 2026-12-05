@@ -47,6 +47,8 @@ CREATE TABLE IF NOT EXISTS snapshots (
 );
 ```
 
+Conversation recovery reads submissions and committed turn records through indexed keyset pages. The page key query returns ordering and body-size metadata first; only rows selected for the response have prompt, assistant content, and bounded tool previews loaded. Assistant reasoning is not part of transcript recovery. Each cursor is tied to a conversation and history revision so new writes do not shift later pages. Lifecycle status remains mutable and is queried separately when a client needs the current state of a specific submission or turn.
+
 ### Connection Pools & Invariants
 * **Single-Writer Actor**: Write transactions are serialized through a dedicated single-writer pool to eliminate `SQLITE_BUSY` database lock contention under SQLite WAL mode.
 * **Concurrent Readers**: Read operations (history queries, transcript paging) execute concurrently across a read-only connection pool.

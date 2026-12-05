@@ -125,6 +125,31 @@ type SubmissionRecord struct {
 	AppliedHistoryRevision int64            `json:"applied_history_revision,omitempty"`
 }
 
+// TranscriptOrderKey is the ascending keyset position shared by conversation sync sources.
+type TranscriptOrderKey struct {
+	HistoryRevision    int64
+	SubmissionSequence int64
+	StepNumber         int
+	EntryKind          uint8
+	StableID           string
+}
+
+// TranscriptPageKey identifies a submission or committed turn step without loading its body.
+type TranscriptPageKey struct {
+	Order         TranscriptOrderKey
+	SubmissionID  string
+	TurnID        string
+	ContentBytes  int64
+	HasActivities bool
+}
+
+// TranscriptPageEntry contains one emitted page key and its durable content.
+type TranscriptPageEntry struct {
+	Key        TranscriptPageKey
+	Submission *SubmissionRecord
+	Turn       *TurnRecord
+}
+
 // ConversationStartRequest atomically creates a conversation and admits its first prompt.
 type ConversationStartRequest struct {
 	Session            SessionRecord                `json:"session"`
@@ -233,6 +258,10 @@ type Store interface {
 	GetSubmission(ctx context.Context, conversationID, submissionID string) (*SubmissionRecord, error)
 	ListSubmissions(ctx context.Context, conversationID string) ([]*SubmissionRecord, error)
 	ListSubmissionsThroughRevision(ctx context.Context, conversationID string, revision int64) ([]*SubmissionRecord, error)
+	ListSubmissionPageKeys(ctx context.Context, conversationID string, revision int64, after *TranscriptOrderKey, limit int) ([]TranscriptPageKey, error)
+	ListTurnPageKeys(ctx context.Context, conversationID string, revision int64, after *TranscriptOrderKey, limit int) ([]TranscriptPageKey, error)
+	LoadTranscriptPage(ctx context.Context, conversationID string, revision int64, keys []TranscriptPageKey) ([]TranscriptPageEntry, error)
+	GetConversationTurn(ctx context.Context, conversationID, turnID string) (*ConversationTurnRecord, error)
 	ListConversations(ctx context.Context, workingDir string, limit int) ([]*SessionRecord, error)
 	GetHistoryRevision(ctx context.Context, conversationID string) (int64, error)
 	GetSession(ctx context.Context, idOrPrefix string) (*SessionRecord, error)

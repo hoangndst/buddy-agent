@@ -375,6 +375,111 @@ func TestConversationWorkerSyncTranscriptPaginationAdvances(t *testing.T) {
 	}
 }
 
+func TestConversationWorkerSyncTargetsAndRejectsInvalidPageTokens(t *testing.T) {
+	ctx := context.Background()
+	store, err := persistence.NewSQLiteStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	started, err := store.CreateConversation(ctx, &persistence.ConversationStartRequest{
+		Session: persistence.SessionRecord{ID: "target-sync-test", WorkingDir: t.TempDir(), Model: "test-model"},
+		StartID: "target-sync-start",
+		FirstSubmission: persistence.SubmissionRecord{
+			SubmissionID: "target-submission", Prompt: "private prompt", Mode: persistence.SubmissionQueue, TurnID: ptrString("target-turn"),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker := &ConversationWorker{conversationID: started.ConversationID, store: store, ring: NewEventRingBuffer(DefaultRingBufferCapacity), workerEpoch: "target-sync-epoch"}
+	result, _, err := worker.Sync(ctx, protocol.ConversationSyncParams{
+		ConversationID: started.ConversationID, TargetSubmissionID: "target-submission", TargetTurnID: "target-turn", OmitTurns: true,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Turns != nil || result.TargetSubmission == nil || result.TargetSubmission.Status != string(persistence.SubmissionAttached) || result.TargetSubmission.TurnID != "target-turn" || result.TargetTurn == nil || result.TargetTurn.Status != string(persistence.StatusRunning) {
+		t.Fatalf("targeted sync response mismatch: %+v", result)
+	}
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(encoded), "private prompt") || strings.Contains(string(encoded), `"turns"`) {
+		t.Fatalf("targeted sync should retain transcript submissions but omit legacy turn state: %s", encoded)
+	}
+	targets, err := json.Marshal(struct {
+		Submission *protocol.ConversationSubmissionState `json:"submission"`
+		Turn       *protocol.ConversationTurnState       `json:"turn"`
+	}{result.TargetSubmission, result.TargetTurn})
+	if err != nil || strings.Contains(string(targets), "private prompt") {
+		t.Fatalf("target status leaked prompt: %s err=%v", targets, err)
+	}
+	missing, _, err := worker.Sync(ctx, protocol.ConversationSyncParams{ConversationID: started.ConversationID, TargetSubmissionID: "missing", TargetTurnID: "missing", OmitTurns: true}, nil)
+	if err != nil || missing.TargetSubmission != nil || missing.TargetTurn != nil {
+		t.Fatalf("unknown targets should not fabricate status: result=%+v err=%v", missing, err)
+	}
+
+	for _, token := range []string{
+		"not-base64",
+		encodeConversationPageToken("another-conversation", result.HistoryRevision, persistence.TranscriptOrderKey{EntryKind: 0, SubmissionSequence: 1, StableID: "sub"}),
+		encodeConversationPageToken(started.ConversationID, result.HistoryRevision+1, persistence.TranscriptOrderKey{EntryKind: 0, SubmissionSequence: 1, StableID: "sub"}),
+		encodeConversationPageToken(started.ConversationID, result.HistoryRevision, persistence.TranscriptOrderKey{HistoryRevision: 0, EntryKind: 0, SubmissionSequence: 1, StableID: "sub"}),
+		encodeConversationPageToken(started.ConversationID, result.HistoryRevision, persistence.TranscriptOrderKey{HistoryRevision: result.HistoryRevision, EntryKind: 0, SubmissionSequence: 1}),
+	} {
+		_, _, err := worker.Sync(ctx, protocol.ConversationSyncParams{ConversationID: started.ConversationID, HistoryRevision: result.HistoryRevision, PageToken: token}, nil)
+		if !errors.Is(err, errInvalidConversationPageToken) {
+			t.Fatalf("page token %q error=%v; want invalid-page error", token, err)
+		}
+	}
+}
+
+func TestConversationWorkerSyncMarksEventGapsAndUndurableTerminalEvents(t *testing.T) {
+	ctx := context.Background()
+	store, err := persistence.NewSQLiteStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	started, err := store.CreateConversation(ctx, &persistence.ConversationStartRequest{
+		Session:         persistence.SessionRecord{ID: "event-gap-test", WorkingDir: t.TempDir(), Model: "test-model"},
+		StartID:         "event-gap-start",
+		FirstSubmission: persistence.SubmissionRecord{SubmissionID: "event-gap-submission", Prompt: "prompt", TurnID: ptrString("event-gap-turn")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker := &ConversationWorker{
+		conversationID: started.ConversationID, store: store, ring: NewEventRingBuffer(1), workerEpoch: "event-gap-epoch",
+		subscribers: make(map[ClientConn]struct{}), attachedSteers: make(map[string][]string),
+		pendingBroadcasts: make(map[uint64]sequencedEvent), nextBroadcast: 1,
+	}
+	worker.ring.Push(agent.Event{Type: agent.EventTextDelta, Content: "one"})
+	worker.ring.Push(agent.Event{Type: agent.EventTextDelta, Content: "two"})
+	worker.lastDurableSequence = 2
+	for _, params := range []protocol.ConversationSyncParams{
+		{ConversationID: started.ConversationID, WorkerEpoch: worker.workerEpoch, AfterSequence: 0},
+		{ConversationID: started.ConversationID, WorkerEpoch: worker.workerEpoch, AfterSequence: 3},
+		{ConversationID: started.ConversationID, WorkerEpoch: "old-epoch", AfterSequence: 2},
+	} {
+		result, _, err := worker.Sync(ctx, params, nil)
+		if err != nil || !result.OutputIncomplete {
+			t.Fatalf("gap cursor %+v result=%+v err=%v", params, result, err)
+		}
+	}
+
+	worker.ring = NewEventRingBuffer(DefaultRingBufferCapacity)
+	worker.lastDurableSequence = 0
+	if err := worker.finishTurn("turn-1", "answer", persistence.StatusCompleted, nil, func() error { return errors.New("commit failed") }); err == nil {
+		t.Fatal("failed terminal persistence unexpectedly succeeded")
+	}
+	result, _, err := worker.Sync(ctx, protocol.ConversationSyncParams{ConversationID: started.ConversationID, WorkerEpoch: worker.workerEpoch}, nil)
+	if err != nil || !result.OutputIncomplete {
+		t.Fatalf("undurable terminal event should expose an event gap: result=%+v err=%v", result, err)
+	}
+}
+
 func TestConversationWorkerSyncRestoresBoundedRedactedActivityWithoutReasoning(t *testing.T) {
 	ctx := context.Background()
 	store, err := persistence.NewSQLiteStore(":memory:")

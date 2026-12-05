@@ -244,21 +244,22 @@ func TestWaitConversationSubmissionTerminalIgnoresPriorTurn(t *testing.T) {
 	events <- protocol.SessionEventNotification{ConversationID: "conversation-1", TurnID: "prior-turn", Type: "finished", Content: "prior"}
 	events <- protocol.SessionEventNotification{ConversationID: "conversation-1", TurnID: "target-turn", Type: "finished", Content: "target"}
 	snapshotCalls := 0
-	snapshot := func() (*protocol.ConversationSyncResult, error) {
+	snapshot := func(submissionID, _ string) (*protocol.ConversationSyncResult, error) {
 		snapshotCalls++
-		turnID, status := "", ""
-		if snapshotCalls > 1 {
-			turnID, status = "target-turn", string(persistence.StatusRunning)
+		if submissionID != "queued-submission" {
+			t.Fatalf("snapshot target submission=%q", submissionID)
 		}
-		turns := []protocol.ConversationTurnState{}
-		if turnID != "" {
-			turns = append(turns, protocol.ConversationTurnState{SubmissionID: "queued-submission", TurnID: turnID, Status: status})
+		if snapshotCalls == 1 {
+			return &protocol.ConversationSyncResult{TargetSubmission: &protocol.ConversationSubmissionState{SubmissionID: submissionID, Status: string(persistence.SubmissionQueued)}}, nil
 		}
-		return &protocol.ConversationSyncResult{Turns: turns}, nil
+		return &protocol.ConversationSyncResult{
+			TargetSubmission: &protocol.ConversationSubmissionState{SubmissionID: submissionID, Status: string(persistence.SubmissionAttached), TurnID: "target-turn"},
+			TargetTurn:       &protocol.ConversationTurnState{TurnID: "target-turn", Status: string(persistence.StatusRunning)},
+		}, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	err := waitConversationSubmissionEvents(ctx, factory, "conversation-1", "queued-submission", "", persistence.SubmissionQueue, events, nil, snapshot,
+	err := waitConversationSubmissionEvents(ctx, factory, "conversation-1", "queued-submission", "", events, nil, snapshot,
 		func() (*protocol.ConversationSyncResult, error) { return &protocol.ConversationSyncResult{}, nil }, func() error { return nil })
 	if err != nil {
 		t.Fatalf("wait for queued target turn: %v", err)
@@ -274,13 +275,14 @@ func TestWaitConversationSubmissionTerminalIgnoresPriorTurn(t *testing.T) {
 func TestWaitConversationSubmissionTerminalReturnsWhenSyncShowsCompletion(t *testing.T) {
 	streams, _, out, _ := cmdutil.TestIOStreams()
 	factory := &cmdutil.Factory{IOStreams: streams}
-	completed := &protocol.ConversationSyncResult{Turns: []protocol.ConversationTurnState{{
-		SubmissionID: "target-submission", TurnID: "target-turn", Status: string(persistence.StatusCompleted),
-	}}}
+	completed := &protocol.ConversationSyncResult{
+		TargetSubmission: &protocol.ConversationSubmissionState{SubmissionID: "target-submission", Status: string(persistence.SubmissionAttached), TurnID: "target-turn"},
+		TargetTurn:       &protocol.ConversationTurnState{TurnID: "target-turn", Status: string(persistence.StatusCompleted)},
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	err := waitConversationSubmissionEvents(ctx, factory, "conversation-1", "target-submission", "", persistence.SubmissionQueue, nil, nil,
-		func() (*protocol.ConversationSyncResult, error) { return completed, nil },
+	err := waitConversationSubmissionEvents(ctx, factory, "conversation-1", "target-submission", "", nil, nil,
+		func(_, _ string) (*protocol.ConversationSyncResult, error) { return completed, nil },
 		func() (*protocol.ConversationSyncResult, error) {
 			return &protocol.ConversationSyncResult{Transcript: []protocol.ConversationTranscriptEntry{{
 				Role: "assistant", TurnID: "target-turn", Content: "restored answer",
@@ -298,15 +300,16 @@ func TestWaitConversationSteerResolvesAttachedTurnFromTranscript(t *testing.T) {
 	streams, _, out, _ := cmdutil.TestIOStreams()
 	factory := &cmdutil.Factory{IOStreams: streams}
 	snapshotCalls := 0
-	snapshot := func() (*protocol.ConversationSyncResult, error) {
+	snapshot := func(submissionID, _ string) (*protocol.ConversationSyncResult, error) {
 		snapshotCalls++
 		status := string(persistence.StatusRunning)
 		if snapshotCalls > 1 {
 			status = string(persistence.StatusCompleted)
 		}
-		return &protocol.ConversationSyncResult{Turns: []protocol.ConversationTurnState{{
-			SubmissionID: "original-submission", TurnID: "active-turn", Status: status,
-		}}}, nil
+		return &protocol.ConversationSyncResult{
+			TargetSubmission: &protocol.ConversationSubmissionState{SubmissionID: submissionID, Status: string(persistence.SubmissionAttached), TurnID: "active-turn"},
+			TargetTurn:       &protocol.ConversationTurnState{SubmissionID: "original-submission", TurnID: "active-turn", Status: status},
+		}, nil
 	}
 	fullSnapshotCalls := 0
 	fullSnapshot := func() (*protocol.ConversationSyncResult, error) {
@@ -318,13 +321,13 @@ func TestWaitConversationSteerResolvesAttachedTurnFromTranscript(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	err := waitConversationSubmissionEvents(ctx, factory, "conversation-1", "steer-submission", "", persistence.SubmissionSteer,
+	err := waitConversationSubmissionEvents(ctx, factory, "conversation-1", "steer-submission", "",
 		nil, nil, snapshot, fullSnapshot, func() error { return nil })
 	if err != nil {
 		t.Fatalf("wait for completed turn receiving the steer: %v", err)
 	}
-	if fullSnapshotCalls < 2 {
-		t.Fatal("steer submission was not resolved from transcript attachment")
+	if fullSnapshotCalls != 1 {
+		t.Fatalf("expected one final transcript read after targeted completion, got %d", fullSnapshotCalls)
 	}
 	if !strings.Contains(out.String(), "answer") {
 		t.Fatalf("target turn output was not rendered: %q", out.String())
@@ -337,15 +340,16 @@ func TestWaitConversationSubmissionDoesNotDuplicateRenderedFinalText(t *testing.
 	events := make(chan protocol.SessionEventNotification, 1)
 	events <- protocol.SessionEventNotification{ConversationID: "conversation-1", TurnID: "target-turn", Type: string(agent.EventTextComplete), Content: "final answer", Data: map[string]any{"step": 2}}
 	snapshotCalls := 0
-	snapshot := func() (*protocol.ConversationSyncResult, error) {
+	snapshot := func(submissionID, turnID string) (*protocol.ConversationSyncResult, error) {
 		snapshotCalls++
 		status := string(persistence.StatusRunning)
 		if snapshotCalls > 1 {
 			status = string(persistence.StatusCompleted)
 		}
-		return &protocol.ConversationSyncResult{Turns: []protocol.ConversationTurnState{{
-			SubmissionID: "target-submission", TurnID: "target-turn", Status: status,
-		}}}, nil
+		return &protocol.ConversationSyncResult{
+			TargetSubmission: &protocol.ConversationSubmissionState{SubmissionID: submissionID, Status: string(persistence.SubmissionAttached), TurnID: "target-turn"},
+			TargetTurn:       &protocol.ConversationTurnState{SubmissionID: submissionID, TurnID: turnID, Status: status},
+		}, nil
 	}
 	fullSnapshot := func() (*protocol.ConversationSyncResult, error) {
 		return &protocol.ConversationSyncResult{Transcript: []protocol.ConversationTranscriptEntry{{
@@ -354,7 +358,7 @@ func TestWaitConversationSubmissionDoesNotDuplicateRenderedFinalText(t *testing.
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	err := waitConversationSubmissionEvents(ctx, factory, "conversation-1", "target-submission", "target-turn", persistence.SubmissionQueue,
+	err := waitConversationSubmissionEvents(ctx, factory, "conversation-1", "target-submission", "target-turn",
 		events, nil, snapshot, fullSnapshot, func() error { return nil })
 	if err != nil {
 		t.Fatalf("wait for target completion after final text: %v", err)
@@ -370,15 +374,16 @@ func TestWaitConversationSubmissionRecoversFinalAfterCommentaryTextComplete(t *t
 	events := make(chan protocol.SessionEventNotification, 1)
 	events <- protocol.SessionEventNotification{ConversationID: "conversation-1", TurnID: "target-turn", Type: string(agent.EventTextComplete), Content: "checking the files now", Data: map[string]any{"step": 1}}
 	snapshotCalls := 0
-	snapshot := func() (*protocol.ConversationSyncResult, error) {
+	snapshot := func(submissionID, turnID string) (*protocol.ConversationSyncResult, error) {
 		snapshotCalls++
 		status := string(persistence.StatusRunning)
 		if snapshotCalls > 1 {
 			status = string(persistence.StatusCompleted)
 		}
-		return &protocol.ConversationSyncResult{Turns: []protocol.ConversationTurnState{{
-			SubmissionID: "target-submission", TurnID: "target-turn", Status: status,
-		}}}, nil
+		return &protocol.ConversationSyncResult{
+			TargetSubmission: &protocol.ConversationSubmissionState{SubmissionID: submissionID, Status: string(persistence.SubmissionAttached), TurnID: "target-turn"},
+			TargetTurn:       &protocol.ConversationTurnState{SubmissionID: submissionID, TurnID: turnID, Status: status},
+		}, nil
 	}
 	fullSnapshot := func() (*protocol.ConversationSyncResult, error) {
 		return &protocol.ConversationSyncResult{Transcript: []protocol.ConversationTranscriptEntry{
@@ -388,7 +393,7 @@ func TestWaitConversationSubmissionRecoversFinalAfterCommentaryTextComplete(t *t
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	err := waitConversationSubmissionEvents(ctx, factory, "conversation-1", "target-submission", "target-turn", persistence.SubmissionQueue,
+	err := waitConversationSubmissionEvents(ctx, factory, "conversation-1", "target-submission", "target-turn",
 		events, nil, snapshot, fullSnapshot, func() error { return nil })
 	if err != nil {
 		t.Fatalf("wait for final answer after commentary: %v", err)
@@ -1045,6 +1050,37 @@ func TestConversationTUIRestoresToolActivityFromHistory(t *testing.T) {
 		call.Activity == nil || call.Activity.Summary != "git status --short" || call.Body != "On branch main" ||
 		blocks[3].Kind != BlockActivityGroup || blocks[3].OmittedActivities != 1 || blocks[4].Body != "All done." {
 		t.Fatalf("history activity was not restored in transcript order: %+v", blocks)
+	}
+}
+
+func TestConversationTUIRecoveryPrefersSavedActivityPreviewAndMarksInterruptedTurn(t *testing.T) {
+	entry := protocol.ConversationTranscriptEntry{
+		Role: "assistant", TurnID: "turn-1", StepNumber: 2, Content: "Stopped.",
+		Activities: []protocol.ConversationActivity{{ID: "saved-call", Tool: "bash", Output: "saved output"}},
+	}
+	group := TranscriptBlock{ID: "group", TurnID: "turn-1", Step: 2, Kind: BlockActivityGroup, Collapsed: false}
+	saved := TranscriptBlock{ID: "saved", TurnID: "turn-1", Step: 2, Kind: BlockToolActivity, Body: "live output", Activity: &tui.Activity{Identity: "turn-1\x002\x00saved-call"}}
+	newCall := TranscriptBlock{ID: "new", TurnID: "turn-1", Step: 2, Kind: BlockToolActivity, Body: "in-flight output", Activity: &tui.Activity{Identity: "turn-1\x002\x00new-call"}}
+	blocks := mergeRestoredActivityBlocks(entry, group, []TranscriptBlock{saved, newCall})
+	if len(blocks) != 3 || blocks[0].ID != "group" || blocks[0].Collapsed || blocks[1].Body != "saved output" || blocks[2].ID != "new" {
+		t.Fatalf("recovered activity merge lost user state, saved preview, or an unmatched live call: %+v", blocks)
+	}
+
+	model := &conversationTUI{ui: testTUIModel(80, 24)}
+	result := &protocol.ConversationSyncResult{
+		ConversationID: "conversation-1", WorkerEpoch: "worker-1",
+		Transcript: []protocol.ConversationTranscriptEntry{{Role: "assistant", TurnID: "turn-1", Content: "Stopped."}},
+		TargetTurn: &protocol.ConversationTurnState{TurnID: "turn-1", Status: string(persistence.StatusInterrupted)},
+	}
+	model.loadSync(result)
+	statusCount := 0
+	for _, block := range model.ui.Transcript.Blocks {
+		if block.Kind == BlockSystemStatus && block.Body == "Previous turn interrupted." {
+			statusCount++
+		}
+	}
+	if statusCount != 1 {
+		t.Fatalf("interrupted turn notice count=%d blocks=%+v", statusCount, model.ui.Transcript.Blocks)
 	}
 }
 

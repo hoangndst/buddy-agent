@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +19,96 @@ import (
 	"github.com/hoangndst/buddy-agent/internal/persistence"
 	"github.com/hoangndst/buddy-agent/internal/tools"
 )
+
+var errInvalidConversationPageToken = errors.New("invalid conversation.sync page token")
+
+type conversationPageToken struct {
+	ConversationID string                         `json:"conversation_id"`
+	Revision       int64                          `json:"revision"`
+	After          persistence.TranscriptOrderKey `json:"after"`
+}
+
+func decodeConversationPageToken(token, conversationID string, requestedRevision int64) (*conversationPageToken, error) {
+	if len(token) > 4096 {
+		return nil, errInvalidConversationPageToken
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil {
+		return nil, errInvalidConversationPageToken
+	}
+	var decoded conversationPageToken
+	if err := json.Unmarshal(raw, &decoded); err != nil || decoded.ConversationID != conversationID || decoded.Revision <= 0 ||
+		(requestedRevision > 0 && decoded.Revision != requestedRevision) || decoded.After.HistoryRevision <= 0 ||
+		decoded.After.HistoryRevision > decoded.Revision || decoded.After.StableID == "" || len(decoded.After.StableID) > 256 ||
+		(decoded.After.EntryKind != 0 && decoded.After.EntryKind != 1) ||
+		(decoded.After.EntryKind == 0 && (decoded.After.StepNumber != 0 || decoded.After.SubmissionSequence <= 0)) ||
+		(decoded.After.EntryKind == 1 && (decoded.After.SubmissionSequence != 0 || decoded.After.StepNumber < 0)) {
+		return nil, errInvalidConversationPageToken
+	}
+	return &decoded, nil
+}
+
+func encodeConversationPageToken(conversationID string, revision int64, after persistence.TranscriptOrderKey) string {
+	encoded, _ := json.Marshal(conversationPageToken{ConversationID: conversationID, Revision: revision, After: after})
+	return base64.RawURLEncoding.EncodeToString(encoded)
+}
+
+func compareTranscriptOrder(a, b persistence.TranscriptOrderKey) int {
+	if a.HistoryRevision != b.HistoryRevision {
+		if a.HistoryRevision < b.HistoryRevision {
+			return -1
+		}
+		return 1
+	}
+	if a.SubmissionSequence != b.SubmissionSequence {
+		if a.SubmissionSequence < b.SubmissionSequence {
+			return -1
+		}
+		return 1
+	}
+	if a.StepNumber != b.StepNumber {
+		if a.StepNumber < b.StepNumber {
+			return -1
+		}
+		return 1
+	}
+	if a.EntryKind != b.EntryKind {
+		if a.EntryKind < b.EntryKind {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a.StableID, b.StableID)
+}
+
+func selectTranscriptPage(keys []persistence.TranscriptPageKey, pageSize int) ([]persistence.TranscriptPageKey, bool) {
+	const (
+		fixedFrameReserve = 64 * 1024
+		activityReserve   = 256 * 1024
+		entryReserve      = 1024
+	)
+	budget := int64(protocol.DefaultMaxMessageSize - fixedFrameReserve)
+	selected := make([]persistence.TranscriptPageKey, 0, min(pageSize, len(keys)))
+	var used int64
+	for i, key := range keys {
+		if len(selected) == pageSize {
+			return selected, true
+		}
+		estimate := key.ContentBytes*6 + entryReserve
+		if key.HasActivities {
+			estimate += activityReserve
+		}
+		if len(selected) > 0 && (estimate > budget || used > budget-estimate) {
+			return selected, true
+		}
+		selected = append(selected, key)
+		used += estimate
+		if len(selected) == 1 && estimate > budget {
+			return selected, i+1 < len(keys)
+		}
+	}
+	return selected, false
+}
 
 // ConversationWorker keeps a conversation runtime resident and runs its accepted
 // prompts in FIFO order. The worker owns the engine cleanup closure.
@@ -551,6 +640,14 @@ func (w *ConversationWorker) Attach(c ClientConn, epoch string, after uint64, ta
 
 // Sync captures the durable transcript revision and event watermark for a client.
 func (w *ConversationWorker) Sync(ctx context.Context, params protocol.ConversationSyncParams, conn ClientConn) (*protocol.ConversationSyncResult, string, error) {
+	var pageCursor *conversationPageToken
+	if params.PageToken != "" {
+		var err error
+		pageCursor, err = decodeConversationPageToken(params.PageToken, w.conversationID, params.HistoryRevision)
+		if err != nil {
+			return nil, "", err
+		}
+	}
 	w.eventMu.Lock()
 	w.mu.Lock()
 	role := "observer"
@@ -577,6 +674,9 @@ func (w *ConversationWorker) Sync(ctx context.Context, params protocol.Conversat
 	}
 	w.mu.Unlock()
 	revision := params.HistoryRevision
+	if pageCursor != nil {
+		revision = pageCursor.Revision
+	}
 	watermark := w.ring.Watermark()
 	if revision == 0 {
 		var err error
@@ -590,90 +690,70 @@ func (w *ConversationWorker) Sync(ctx context.Context, params protocol.Conversat
 	// while all revision-advancing worker writes are excluded. Page reads happen
 	// after releasing this ordering lock and remain pinned to the captured revision.
 	w.eventMu.Unlock()
-	submissions, err := w.store.ListSubmissionsThroughRevision(ctx, w.conversationID, revision)
-	if err != nil {
-		return nil, "", err
-	}
-	turns, err := w.store.GetTurnsThroughRevision(ctx, w.conversationID, revision)
-	if err != nil {
-		return nil, "", err
-	}
-	conversationTurns, err := w.store.ListConversationTurns(ctx, w.conversationID)
-	if err != nil {
-		return nil, "", err
-	}
-	turnStates := make([]protocol.ConversationTurnState, 0, len(conversationTurns))
-	for _, turn := range conversationTurns {
-		if turn.HistoryRevision > revision {
-			continue
-		}
-		state := protocol.ConversationTurnState{TurnID: turn.TurnID, SubmissionID: turn.SubmissionID, Status: string(turn.Status), StartedAt: turn.StartedAt.UTC().Format(time.RFC3339Nano)}
-		if turn.FinishedAt != nil {
-			state.FinishedAt = turn.FinishedAt.UTC().Format(time.RFC3339Nano)
-		}
-		if turn.ErrorMessage != nil {
-			state.Error = *turn.ErrorMessage
-		}
-		turnStates = append(turnStates, state)
-	}
-	type orderedEntry struct {
-		revision int64
-		sequence int64
-		step     int
-		entry    protocol.ConversationTranscriptEntry
-	}
-	entries := make([]orderedEntry, 0, len(submissions)+len(turns))
-	for _, submission := range submissions {
-		turn := ""
-		if submission.TurnID != nil {
-			turn = *submission.TurnID
-		}
-		entries = append(entries, orderedEntry{revision: submission.HistoryRevision, sequence: submission.Sequence, entry: protocol.ConversationTranscriptEntry{
-			SubmissionID: submission.SubmissionID, TurnID: turn, Role: "user", Mode: string(submission.Mode), Status: string(submission.Status), Content: submission.Prompt, CreatedAt: submission.CreatedAt.UTC().Format(time.RFC3339Nano),
-		}})
-	}
-	for _, turn := range turns {
-		activities, omitted := conversationActivities(turn.ToolCalls)
-		entries = append(entries, orderedEntry{revision: turn.HistoryRevision, step: turn.StepNumber, entry: protocol.ConversationTranscriptEntry{
-			TurnID: turn.ConversationTurnID, StepNumber: turn.StepNumber, Role: turn.Role, Content: turn.Content, CreatedAt: turn.CreatedAt.UTC().Format(time.RFC3339Nano),
-			Activities: activities, ActivitiesOmitted: omitted,
-		}})
-	}
-	sort.SliceStable(entries, func(i, j int) bool {
-		if entries[i].revision != entries[j].revision {
-			return entries[i].revision < entries[j].revision
-		}
-		if entries[i].sequence != entries[j].sequence {
-			return entries[i].sequence < entries[j].sequence
-		}
-		if entries[i].step != entries[j].step {
-			return entries[i].step < entries[j].step
-		}
-		return entries[i].entry.Role == "user" && entries[j].entry.Role != "user"
-	})
-	offset := 0
-	if params.PageToken != "" {
-		raw, decodeErr := base64.RawURLEncoding.DecodeString(params.PageToken)
-		if decodeErr != nil {
-			return nil, "", errors.New("invalid transcript page token")
-		}
-		parts := strings.Split(string(raw), ":")
-		if len(parts) != 2 {
-			return nil, "", errors.New("invalid transcript page token")
-		}
-		tokenRevision, e1 := strconv.ParseInt(parts[0], 10, 64)
-		parsedOffset, e2 := strconv.Atoi(parts[1])
-		if e1 != nil || e2 != nil || tokenRevision != revision || parsedOffset < 0 || parsedOffset > len(entries) {
-			return nil, "", errors.New("transcript page token does not match pinned revision")
-		}
-		offset = parsedOffset
-	}
 	pageSize := params.PageSize
 	if pageSize <= 0 {
 		pageSize = 50
 	}
 	if pageSize > 100 {
 		pageSize = 100
+	}
+	var after *persistence.TranscriptOrderKey
+	if pageCursor != nil {
+		after = &pageCursor.After
+	}
+	keyLimit := pageSize + 1
+	submissionKeys, err := w.store.ListSubmissionPageKeys(ctx, w.conversationID, revision, after, keyLimit)
+	if err != nil {
+		return nil, "", err
+	}
+	turnKeys, err := w.store.ListTurnPageKeys(ctx, w.conversationID, revision, after, keyLimit)
+	if err != nil {
+		return nil, "", err
+	}
+	keys := append(submissionKeys, turnKeys...)
+	sort.Slice(keys, func(i, j int) bool { return compareTranscriptOrder(keys[i].Order, keys[j].Order) < 0 })
+	keys, hasMore := selectTranscriptPage(keys, pageSize)
+	pageEntries, err := w.store.LoadTranscriptPage(ctx, w.conversationID, revision, keys)
+	if err != nil {
+		return nil, "", err
+	}
+
+	var turnStates []protocol.ConversationTurnState
+	if !params.OmitTurns {
+		conversationTurns, err := w.store.ListConversationTurns(ctx, w.conversationID)
+		if err != nil {
+			return nil, "", err
+		}
+		turnStates = make([]protocol.ConversationTurnState, 0, len(conversationTurns))
+		for _, turn := range conversationTurns {
+			if turn.HistoryRevision <= revision {
+				turnStates = append(turnStates, toConversationTurnState(turn))
+			}
+		}
+	}
+	var targetSubmission *protocol.ConversationSubmissionState
+	if params.TargetSubmissionID != "" {
+		submission, targetErr := w.store.GetSubmission(ctx, w.conversationID, params.TargetSubmissionID)
+		if targetErr != nil && !errors.Is(targetErr, persistence.ErrSubmissionNotFound) {
+			return nil, "", targetErr
+		}
+		if submission != nil {
+			targetSubmission = &protocol.ConversationSubmissionState{SubmissionID: submission.SubmissionID, Status: string(submission.Status)}
+			if submission.TurnID != nil {
+				targetSubmission.TurnID = *submission.TurnID
+			}
+		}
+	}
+	var targetTurn *protocol.ConversationTurnState
+	if params.TargetTurnID != "" {
+		turn, targetErr := w.store.GetConversationTurn(ctx, w.conversationID, params.TargetTurnID)
+		if targetErr != nil {
+			return nil, "", targetErr
+		}
+		if turn != nil {
+			state := toConversationTurnState(turn)
+			targetTurn = &state
+		}
 	}
 	state := "idle"
 	if active {
@@ -683,47 +763,62 @@ func (w *ConversationWorker) Sync(ctx context.Context, params protocol.Conversat
 		state = "awaiting_approval"
 	}
 	earliest := w.ring.EarliestID()
-	incomplete := (params.WorkerEpoch != "" && params.WorkerEpoch != epoch) || params.AfterSequence+1 < earliest || watermark > lastDurableSequence
-	if params.WorkerEpoch == "" && watermark > 0 && earliest > 1 {
-		incomplete = true
-	}
+	cursorTooOld := earliest > 0 && params.AfterSequence < earliest-1
+	incomplete := (params.WorkerEpoch != "" && params.WorkerEpoch != epoch) || cursorTooOld || params.AfterSequence > watermark || watermark > lastDurableSequence
 	if active && turnID != "" && len(pendingApprovals) == 0 {
 		state = "running"
 	}
-	makeResult := func(transcript []protocol.ConversationTranscriptEntry, end int) *protocol.ConversationSyncResult {
+	makeResult := func(transcript []protocol.ConversationTranscriptEntry, after persistence.TranscriptOrderKey, more bool) *protocol.ConversationSyncResult {
 		next := ""
-		if end < len(entries) {
-			next = base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf("%d:%d", revision, end)))
+		if more {
+			next = encodeConversationPageToken(w.conversationID, revision, after)
 		}
 		return &protocol.ConversationSyncResult{
 			ConversationID: w.conversationID, Role: role, WorkerEpoch: epoch, EventWatermark: watermark,
 			HistoryRevision: revision, State: state, ActiveTurnID: turnID, Transcript: transcript, Turns: turnStates, NextPageToken: next,
 			PendingApprovals: pendingApprovals, OutputIncomplete: incomplete, ExecutionBlocked: executionBlocked,
+			TargetSubmission: targetSubmission, TargetTurn: targetTurn, OmitTurns: params.OmitTurns,
 		}
 	}
-	transcript := make([]protocol.ConversationTranscriptEntry, 0, min(pageSize, len(entries)-offset))
-	end := offset
-	for end < len(entries) && len(transcript) < pageSize {
-		candidate := append(transcript, entries[end].entry)
-		if conversationSyncFrameSize(makeResult(candidate, end+1)) <= protocol.DefaultMaxMessageSize {
+	transcript := make([]protocol.ConversationTranscriptEntry, 0, len(pageEntries))
+	for i, pageEntry := range pageEntries {
+		var entry protocol.ConversationTranscriptEntry
+		if pageEntry.Submission != nil {
+			submission := pageEntry.Submission
+			entry = protocol.ConversationTranscriptEntry{
+				SubmissionID: submission.SubmissionID, TurnID: dereferenceString(submission.TurnID), Role: "user",
+				Mode: string(submission.Mode), Status: string(submission.Status), Content: submission.Prompt,
+				CreatedAt: submission.CreatedAt.UTC().Format(time.RFC3339Nano),
+			}
+		} else if pageEntry.Turn != nil {
+			turn := pageEntry.Turn
+			activities, omitted := conversationActivities(turn.ToolCalls)
+			entry = protocol.ConversationTranscriptEntry{
+				TurnID: turn.ConversationTurnID, StepNumber: turn.StepNumber, Role: turn.Role, Content: turn.Content,
+				CreatedAt: turn.CreatedAt.UTC().Format(time.RFC3339Nano), Activities: activities, ActivitiesOmitted: omitted,
+			}
+		}
+		moreAfter := hasMore || i < len(pageEntries)-1
+		afterKey := pageEntry.Key.Order
+		candidate := append(append([]protocol.ConversationTranscriptEntry(nil), transcript...), entry)
+		if conversationSyncFrameSize(makeResult(candidate, afterKey, moreAfter)) <= protocol.DefaultMaxMessageSize {
 			transcript = candidate
-			end++
 			continue
 		}
-		if len(transcript) > 0 {
-			break
-		}
-		bounded, ok := boundTranscriptEntry(entries[end].entry, func(candidate protocol.ConversationTranscriptEntry) bool {
-			return conversationSyncFrameSize(makeResult([]protocol.ConversationTranscriptEntry{candidate}, end+1)) <= protocol.DefaultMaxMessageSize
+		bounded, ok := boundTranscriptEntry(entry, func(candidateEntry protocol.ConversationTranscriptEntry) bool {
+			boundedPage := append(append([]protocol.ConversationTranscriptEntry(nil), transcript...), candidateEntry)
+			return conversationSyncFrameSize(makeResult(boundedPage, afterKey, moreAfter)) <= protocol.DefaultMaxMessageSize
 		})
 		if !ok {
 			return nil, "", errors.New("conversation metadata exceeds maximum JSON-RPC frame size")
 		}
 		transcript = append(transcript, bounded)
-		end++
-		break
 	}
-	result := makeResult(transcript, end)
+	var lastKey persistence.TranscriptOrderKey
+	if len(pageEntries) > 0 {
+		lastKey = pageEntries[len(pageEntries)-1].Key.Order
+	}
+	result := makeResult(transcript, lastKey, hasMore)
 	if conversationSyncFrameSize(result) > protocol.DefaultMaxMessageSize {
 		return nil, "", errors.New("conversation sync metadata exceeds maximum JSON-RPC frame size")
 	}
@@ -756,6 +851,27 @@ func conversationActivities(calls []persistence.ToolCallRecord) ([]protocol.Conv
 		})
 	}
 	return activities, max(0, len(calls)-len(activities))
+}
+
+func toConversationTurnState(turn *persistence.ConversationTurnRecord) protocol.ConversationTurnState {
+	state := protocol.ConversationTurnState{
+		TurnID: turn.TurnID, SubmissionID: turn.SubmissionID, Status: string(turn.Status),
+		StartedAt: turn.StartedAt.UTC().Format(time.RFC3339Nano),
+	}
+	if turn.FinishedAt != nil {
+		state.FinishedAt = turn.FinishedAt.UTC().Format(time.RFC3339Nano)
+	}
+	if turn.ErrorMessage != nil {
+		state.Error = *turn.ErrorMessage
+	}
+	return state
+}
+
+func dereferenceString(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return *value
 }
 
 func boundedActivityText(value string, limit int) string {
@@ -1362,7 +1478,7 @@ func (w *ConversationWorker) finishTurn(turnID, answer string, _ persistence.Ses
 	event.HistoryRevision, _ = w.store.GetHistoryRevision(ctx, w.conversationID)
 	cancel()
 	item, sequenceErr := w.sequenceLocked(event, true)
-	if sequenceErr == nil {
+	if sequenceErr == nil && commitErr == nil {
 		w.lastDurableSequence = item.sequence
 	}
 	w.eventMu.Unlock()

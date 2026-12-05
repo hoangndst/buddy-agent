@@ -399,6 +399,10 @@ func (s *Server) dispatchMessage(client *clientConnection, msg *protocol.JSONRPC
 		client.sessMu.Unlock()
 		result, _, err := worker.Sync(s.ctx, params, client)
 		if err != nil {
+			if errors.Is(err, errInvalidConversationPageToken) {
+				_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, "invalid conversation.sync page token", nil))
+				return
+			}
 			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInternalError, "conversation sync failed", err.Error()))
 			return
 		}
