@@ -254,9 +254,13 @@ func TestWaitConversationSubmissionTerminalIgnoresPriorTurn(t *testing.T) {
 		if snapshotCalls == 1 {
 			return &protocol.ConversationSyncResult{TargetSubmission: &protocol.ConversationSubmissionState{SubmissionID: submissionID, Status: string(persistence.SubmissionQueued)}}, nil
 		}
+		status := string(persistence.StatusRunning)
+		if snapshotCalls >= 3 {
+			status = string(persistence.StatusCompleted)
+		}
 		return &protocol.ConversationSyncResult{
 			TargetSubmission: &protocol.ConversationSubmissionState{SubmissionID: submissionID, Status: string(persistence.SubmissionAttached), TurnID: "target-turn"},
-			TargetTurn:       &protocol.ConversationTurnState{TurnID: "target-turn", Status: string(persistence.StatusRunning)},
+			TargetTurn:       &protocol.ConversationTurnState{TurnID: "target-turn", Status: status},
 		}, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -271,6 +275,37 @@ func TestWaitConversationSubmissionTerminalIgnoresPriorTurn(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "prior") || !strings.Contains(out.String(), "target") {
 		t.Fatalf("expected both prior and target turn output, got %q", out.String())
+	}
+}
+
+func TestWaitConversationSubmissionDoesNotTreatUnresolvedTerminalErrorAsSuccess(t *testing.T) {
+	streams, _, _, _ := cmdutil.TestIOStreams()
+	factory := &cmdutil.Factory{IOStreams: streams}
+	events := make(chan protocol.SessionEventNotification, 1)
+	events <- protocol.SessionEventNotification{
+		ConversationID: "conversation-1", TurnID: "failed-turn", Type: string(agent.EventError), Content: "model failed",
+		Data: map[string]any{"terminal": true},
+	}
+	snapshotCalls := 0
+	snapshot := func(submissionID, _ string) (*protocol.ConversationSyncResult, error) {
+		snapshotCalls++
+		if snapshotCalls == 1 {
+			return &protocol.ConversationSyncResult{TargetSubmission: &protocol.ConversationSubmissionState{SubmissionID: submissionID, Status: string(persistence.SubmissionQueued)}}, nil
+		}
+		result := &protocol.ConversationSyncResult{TargetSubmission: &protocol.ConversationSubmissionState{
+			SubmissionID: submissionID, Status: string(persistence.SubmissionAttached), TurnID: "failed-turn",
+		}}
+		if snapshotCalls >= 3 {
+			result.TargetTurn = &protocol.ConversationTurnState{TurnID: "failed-turn", Status: string(persistence.StatusFailed), Error: "persisted failure"}
+		}
+		return result, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	err := waitConversationSubmissionEvents(ctx, factory, "conversation-1", "failed-submission", "", events, nil,
+		snapshot, func() (*protocol.ConversationSyncResult, error) { return &protocol.ConversationSyncResult{}, nil }, func() error { return nil })
+	if err == nil || !strings.Contains(err.Error(), "persisted failure") || snapshotCalls < 3 {
+		t.Fatalf("terminal event without a targeted status completed the wait: err=%v syncs=%d", err, snapshotCalls)
 	}
 }
 

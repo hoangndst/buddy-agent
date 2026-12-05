@@ -466,9 +466,6 @@ func waitConversationSubmissionEvents(ctx context.Context, f *cmdutil.Factory, c
 			}
 			return nil
 		}
-		if turnID != "" && terminalTurns[turnID] {
-			return nil
-		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -491,12 +488,6 @@ func waitConversationSubmissionEvents(ctx context.Context, f *cmdutil.Factory, c
 			terminal := evt.Type == string(agent.EventFinished) || evt.Type == string(agent.EventError) && evt.Data["terminal"] == true
 			if terminal {
 				terminalTurns[evt.TurnID] = true
-				if turnID != "" && evt.TurnID == turnID {
-					if evt.Type == string(agent.EventError) {
-						return fmt.Errorf("conversation turn failed: %s", evt.Content)
-					}
-					return nil
-				}
 			}
 		case <-gaps:
 			if err := resync(); err != nil {
