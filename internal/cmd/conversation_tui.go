@@ -1622,6 +1622,7 @@ func mergeRestoredActivityBlocks(entry protocol.ConversationTranscriptEntry, cac
 	blocks := []TranscriptBlock{group}
 	if len(persisted) > 1 {
 		for i := 1; i < len(persisted); i++ {
+			persisted[i].GroupID = group.ID
 			for _, cachedBlock := range cached {
 				if persisted[i].Activity == nil || cachedBlock.Activity == nil || persisted[i].Activity.Identity != cachedBlock.Activity.Identity {
 					continue
@@ -2009,16 +2010,8 @@ func readConversationSnapshot(cl conversationAPI, conversationID string) (*proto
 	if targetTurnID == "" {
 		for i := len(result.Transcript) - 1; i >= 0; i-- {
 			entry := result.Transcript[i]
-			if entry.Role == "assistant" && entry.TurnID != "" {
+			if entry.TurnID != "" {
 				targetTurnID = entry.TurnID
-				break
-			}
-		}
-	}
-	if targetTurnID == "" {
-		for i := len(result.Transcript) - 1; i >= 0; i-- {
-			if result.Transcript[i].TurnID != "" {
-				targetTurnID = result.Transcript[i].TurnID
 				break
 			}
 		}

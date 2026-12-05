@@ -37,6 +37,7 @@ type conversationAPITestDouble struct {
 	conversationResult  *protocol.ConversationListResult
 	diffResult          *protocol.DiffInspectResult
 	syncResult          *protocol.ConversationSyncResult
+	syncParams          []protocol.ConversationSyncParams
 }
 
 func testTUIModel(width, height int) *tui.Model {
@@ -60,7 +61,8 @@ func (f *conversationAPITestDouble) ResumeConversation(params protocol.Conversat
 	f.resumeRequests = append(f.resumeRequests, params)
 	return &protocol.ConversationResumeResult{ConversationID: params.ConversationID}, nil
 }
-func (f *conversationAPITestDouble) SyncConversation(protocol.ConversationSyncParams) (*protocol.ConversationSyncResult, error) {
+func (f *conversationAPITestDouble) SyncConversation(params protocol.ConversationSyncParams) (*protocol.ConversationSyncResult, error) {
+	f.syncParams = append(f.syncParams, params)
 	if f.syncResult != nil {
 		return f.syncResult, nil
 	}
@@ -1056,13 +1058,17 @@ func TestConversationTUIRestoresToolActivityFromHistory(t *testing.T) {
 func TestConversationTUIRecoveryPrefersSavedActivityPreviewAndMarksInterruptedTurn(t *testing.T) {
 	entry := protocol.ConversationTranscriptEntry{
 		Role: "assistant", TurnID: "turn-1", StepNumber: 2, Content: "Stopped.",
-		Activities: []protocol.ConversationActivity{{ID: "saved-call", Tool: "bash", Output: "saved output"}},
+		Activities: []protocol.ConversationActivity{
+			{ID: "saved-call", Tool: "bash", Output: "saved output"},
+			{ID: "recovered-call", Tool: "read_file", Output: "recovered output"},
+		},
 	}
 	group := TranscriptBlock{ID: "group", TurnID: "turn-1", Step: 2, Kind: BlockActivityGroup, Collapsed: false}
 	saved := TranscriptBlock{ID: "saved", TurnID: "turn-1", Step: 2, Kind: BlockToolActivity, Body: "live output", Activity: &tui.Activity{Identity: "turn-1\x002\x00saved-call"}}
 	newCall := TranscriptBlock{ID: "new", TurnID: "turn-1", Step: 2, Kind: BlockToolActivity, Body: "in-flight output", Activity: &tui.Activity{Identity: "turn-1\x002\x00new-call"}}
 	blocks := mergeRestoredActivityBlocks(entry, group, []TranscriptBlock{saved, newCall})
-	if len(blocks) != 3 || blocks[0].ID != "group" || blocks[0].Collapsed || blocks[1].Body != "saved output" || blocks[2].ID != "new" {
+	if len(blocks) != 4 || blocks[0].ID != "group" || blocks[0].Collapsed || blocks[1].Body != "saved output" ||
+		blocks[2].Body != "recovered output" || blocks[2].GroupID != "group" || blocks[3].ID != "new" {
 		t.Fatalf("recovered activity merge lost user state, saved preview, or an unmatched live call: %+v", blocks)
 	}
 
@@ -1081,6 +1087,22 @@ func TestConversationTUIRecoveryPrefersSavedActivityPreviewAndMarksInterruptedTu
 	}
 	if statusCount != 1 {
 		t.Fatalf("interrupted turn notice count=%d blocks=%+v", statusCount, model.ui.Transcript.Blocks)
+	}
+}
+
+func TestReadConversationSnapshotTargetsLatestAttachedTurnWithoutAssistantRows(t *testing.T) {
+	api := &conversationAPITestDouble{syncResult: &protocol.ConversationSyncResult{
+		ConversationID: "conversation-1",
+		Transcript: []protocol.ConversationTranscriptEntry{
+			{Role: "assistant", TurnID: "completed-turn", Content: "prior answer"},
+			{Role: "user", TurnID: "interrupted-turn", Content: "new request"},
+		},
+	}}
+	if _, err := readConversationSnapshot(api, "conversation-1"); err != nil {
+		t.Fatal(err)
+	}
+	if len(api.syncParams) != 2 || api.syncParams[1].TargetTurnID != "interrupted-turn" {
+		t.Fatalf("snapshot targeted stale assistant turn instead of latest associated turn: %+v", api.syncParams)
 	}
 }
 
