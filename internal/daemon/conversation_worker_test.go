@@ -607,6 +607,64 @@ func TestConversationWorkerSyncBoundsTranscriptPagesByEncodedFrameSize(t *testin
 	}
 }
 
+func TestConversationWorkerSyncContinuesWhenEntryMetadataExceedsFrame(t *testing.T) {
+	ctx := context.Background()
+	store, err := persistence.NewSQLiteStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	const count = 50
+	const idPadding = 24 * 1024
+	ids := make([]string, count)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("submission-%02d-%s", i, strings.Repeat("s", idPadding))
+	}
+	started, err := store.CreateConversation(ctx, &persistence.ConversationStartRequest{
+		Session: persistence.SessionRecord{ID: "large-metadata-page-test", WorkingDir: t.TempDir(), Model: "test-model"},
+		StartID: "large-metadata-start", PayloadFingerprint: persistence.SubmissionFingerprint("prompt", persistence.SubmissionQueue),
+		FirstSubmission: persistence.SubmissionRecord{SubmissionID: ids[0], TurnID: ptrString("large-metadata-turn"), Prompt: "prompt", Mode: persistence.SubmissionQueue},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range ids[1:] {
+		if _, err := store.AdmitSubmission(ctx, &persistence.SubmissionRecord{
+			ConversationID: started.ConversationID, SubmissionID: id, Prompt: "prompt", Mode: persistence.SubmissionQueue,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	worker := &ConversationWorker{conversationID: started.ConversationID, store: store, ring: NewEventRingBuffer(DefaultRingBufferCapacity), workerEpoch: "large-metadata-epoch"}
+	var revision int64
+	var token string
+	var got []string
+	for {
+		page, _, err := worker.Sync(ctx, protocol.ConversationSyncParams{
+			ConversationID: started.ConversationID, HistoryRevision: revision, PageToken: token,
+		}, nil)
+		if err != nil {
+			t.Fatalf("sync transcript page: %v", err)
+		}
+		revision = page.HistoryRevision
+		for _, entry := range page.Transcript {
+			got = append(got, entry.SubmissionID)
+		}
+		if page.NextPageToken == "" {
+			break
+		}
+		token = page.NextPageToken
+	}
+	if len(got) != count {
+		t.Fatalf("paged sync returned %d of %d submissions", len(got), count)
+	}
+	for i, id := range ids {
+		if got[i] != id {
+			t.Fatalf("submission %d = %q, want %q", i, got[i], id)
+		}
+	}
+}
+
 func TestConversationRestoreBlocksUnsafeEndpointWithoutForwardingCredentials(t *testing.T) {
 	record := &persistence.SessionRecord{ID: "unsafe-endpoint-conversation", Task: "prompt", Model: "test-model", MaxSteps: 3}
 	secret := "must-not-be-forwarded"

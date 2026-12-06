@@ -778,6 +778,8 @@ func (w *ConversationWorker) Sync(ctx context.Context, params protocol.Conversat
 		}
 	}
 	transcript := make([]protocol.ConversationTranscriptEntry, 0, len(pageEntries))
+	var lastKey persistence.TranscriptOrderKey
+	more := hasMore
 	for i, pageEntry := range pageEntries {
 		var entry protocol.ConversationTranscriptEntry
 		if pageEntry.Submission != nil {
@@ -800,6 +802,7 @@ func (w *ConversationWorker) Sync(ctx context.Context, params protocol.Conversat
 		candidate := append(append([]protocol.ConversationTranscriptEntry(nil), transcript...), entry)
 		if conversationSyncFrameSize(makeResult(candidate, afterKey, moreAfter)) <= protocol.DefaultMaxMessageSize {
 			transcript = candidate
+			lastKey = afterKey
 			continue
 		}
 		bounded, ok := boundTranscriptEntry(entry, func(candidateEntry protocol.ConversationTranscriptEntry) bool {
@@ -807,15 +810,16 @@ func (w *ConversationWorker) Sync(ctx context.Context, params protocol.Conversat
 			return conversationSyncFrameSize(makeResult(boundedPage, afterKey, moreAfter)) <= protocol.DefaultMaxMessageSize
 		})
 		if !ok {
-			return nil, "", errors.New("conversation metadata exceeds maximum JSON-RPC frame size")
+			if len(transcript) == 0 {
+				return nil, "", errors.New("conversation metadata exceeds maximum JSON-RPC frame size")
+			}
+			more = true
+			break
 		}
 		transcript = append(transcript, bounded)
+		lastKey = afterKey
 	}
-	var lastKey persistence.TranscriptOrderKey
-	if len(pageEntries) > 0 {
-		lastKey = pageEntries[len(pageEntries)-1].Key.Order
-	}
-	result := makeResult(transcript, lastKey, hasMore)
+	result := makeResult(transcript, lastKey, more)
 	if conversationSyncFrameSize(result) > protocol.DefaultMaxMessageSize {
 		return nil, "", errors.New("conversation sync metadata exceeds maximum JSON-RPC frame size")
 	}
