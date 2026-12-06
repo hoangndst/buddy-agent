@@ -292,19 +292,18 @@ func TestWaitConversationSubmissionDoesNotTreatUnresolvedTerminalErrorAsSuccess(
 		if snapshotCalls == 1 {
 			return &protocol.ConversationSyncResult{TargetSubmission: &protocol.ConversationSubmissionState{SubmissionID: submissionID, Status: string(persistence.SubmissionQueued)}}, nil
 		}
-		result := &protocol.ConversationSyncResult{TargetSubmission: &protocol.ConversationSubmissionState{
-			SubmissionID: submissionID, Status: string(persistence.SubmissionAttached), TurnID: "failed-turn",
-		}}
-		if snapshotCalls >= 3 {
-			result.TargetTurn = &protocol.ConversationTurnState{TurnID: "failed-turn", Status: string(persistence.StatusFailed), Error: "persisted failure"}
-		}
-		return result, nil
+		return &protocol.ConversationSyncResult{
+			TargetSubmission: &protocol.ConversationSubmissionState{
+				SubmissionID: submissionID, Status: string(persistence.SubmissionAttached), TurnID: "failed-turn",
+			},
+			TargetTurn: &protocol.ConversationTurnState{TurnID: "failed-turn", Status: string(persistence.StatusRunning)},
+		}, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	err := waitConversationSubmissionEvents(ctx, factory, "conversation-1", "failed-submission", "", events, nil,
 		snapshot, func() (*protocol.ConversationSyncResult, error) { return &protocol.ConversationSyncResult{}, nil }, func() error { return nil })
-	if err == nil || !strings.Contains(err.Error(), "persisted failure") || snapshotCalls < 3 {
+	if err == nil || !strings.Contains(err.Error(), "model failed") || snapshotCalls < 2 {
 		t.Fatalf("terminal event without a targeted status completed the wait: err=%v syncs=%d", err, snapshotCalls)
 	}
 }

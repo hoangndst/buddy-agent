@@ -398,6 +398,7 @@ func waitConversationSubmissionEvents(ctx context.Context, f *cmdutil.Factory, c
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	terminalTurns := make(map[string]bool)
+	terminalErrors := make(map[string]string)
 	renderedAssistantSteps := make(map[string]map[int]bool)
 	turnStatus, turnError := "", ""
 	resolveTurn := func() error {
@@ -466,6 +467,9 @@ func waitConversationSubmissionEvents(ctx context.Context, f *cmdutil.Factory, c
 			}
 			return nil
 		}
+		if turnID != "" && terminalErrors[turnID] != "" {
+			return fmt.Errorf("conversation turn failed: %s", terminalErrors[turnID])
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -488,6 +492,9 @@ func waitConversationSubmissionEvents(ctx context.Context, f *cmdutil.Factory, c
 			terminal := evt.Type == string(agent.EventFinished) || evt.Type == string(agent.EventError) && evt.Data["terminal"] == true
 			if terminal {
 				terminalTurns[evt.TurnID] = true
+				if evt.Type == string(agent.EventError) && evt.Content != "" {
+					terminalErrors[evt.TurnID] = evt.Content
+				}
 			}
 		case <-gaps:
 			if err := resync(); err != nil {
