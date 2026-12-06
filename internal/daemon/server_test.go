@@ -150,6 +150,51 @@ func TestServer_LifecycleAndIPC(t *testing.T) {
 	}
 }
 
+func TestConversationSyncPageTokenErrorMapping(t *testing.T) {
+	store, err := persistence.NewSQLiteStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, err := store.CreateConversation(t.Context(), &persistence.ConversationStartRequest{
+		Session:         persistence.SessionRecord{ID: "sync-error-test", WorkingDir: t.TempDir(), Model: "test-model"},
+		StartID:         "sync-error-start",
+		FirstSubmission: persistence.SubmissionRecord{SubmissionID: "sync-error-submission", Prompt: "prompt", TurnID: ptrString("sync-error-turn")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker := &ConversationWorker{
+		conversationID: started.ConversationID, store: store, ring: NewEventRingBuffer(DefaultRingBufferCapacity),
+		workerEpoch: "sync-error-epoch", subscribers: make(map[ClientConn]struct{}),
+	}
+	manager := &SessionManager{conversations: map[string]*ConversationWorker{started.ConversationID: worker}}
+	server := &Server{sessionMgr: manager, ctx: context.Background()}
+	client := &clientConnection{outbound: make(chan *protocol.JSONRPCMessage, 1), activeConversations: make(map[string]*ConversationWorker)}
+	dispatch := func(id string, params protocol.ConversationSyncParams) *protocol.JSONRPCMessage {
+		req, err := protocol.NewRequest(id, protocol.MethodConversationSync, params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		server.dispatchMessage(client, req)
+		return <-client.outbound
+	}
+
+	invalid := dispatch("invalid-token", protocol.ConversationSyncParams{
+		ConversationID: started.ConversationID, HistoryRevision: 1, PageToken: "not-base64",
+	})
+	if invalid.Error == nil || invalid.Error.Code != protocol.ErrCodeInvalidParams || invalid.Error.Message != "invalid conversation.sync page token" {
+		t.Fatalf("invalid page token response=%+v", invalid)
+	}
+
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	internal := dispatch("storage-error", protocol.ConversationSyncParams{ConversationID: started.ConversationID})
+	if internal.Error == nil || internal.Error.Code != protocol.ErrCodeInternalError {
+		t.Fatalf("storage error response=%+v", internal)
+	}
+}
+
 func TestSessionManager_BoundCompletedRetention(t *testing.T) {
 	factory := func(_ string, _ protocol.SessionStartParams, emitHandler agent.EventHandler) (*agent.Engine, func(), error) {
 		eng := agent.NewEngine(

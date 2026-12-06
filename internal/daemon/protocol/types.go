@@ -175,26 +175,29 @@ type ConversationSubmitResult struct {
 
 // ConversationSyncParams requests a durable transcript page and the event watermark.
 type ConversationSyncParams struct {
-	ConversationID  string `json:"conversation_id"`
-	WorkerEpoch     string `json:"worker_epoch,omitempty"`
-	AfterSequence   uint64 `json:"after_sequence,omitempty"`
-	HistoryRevision int64  `json:"history_revision,omitempty"`
-	PageToken       string `json:"page_token,omitempty"`
-	PageSize        int    `json:"page_size,omitempty"`
+	ConversationID     string `json:"conversation_id"`
+	WorkerEpoch        string `json:"worker_epoch,omitempty"`
+	AfterSequence      uint64 `json:"after_sequence,omitempty"`
+	HistoryRevision    int64  `json:"history_revision,omitempty"`
+	PageToken          string `json:"page_token,omitempty"`
+	PageSize           int    `json:"page_size,omitempty"`
+	TargetSubmissionID string `json:"target_submission_id,omitempty"`
+	TargetTurnID       string `json:"target_turn_id,omitempty"`
+	OmitTurns          bool   `json:"omit_turns,omitempty"`
 }
 
 // ConversationTranscriptEntry is one durable user or assistant transcript item.
 type ConversationTranscriptEntry struct {
-	SubmissionID     string `json:"submission_id,omitempty"`
-	TurnID           string `json:"turn_id,omitempty"`
-	StepNumber       int    `json:"step_number,omitempty"`
-	Role             string `json:"role"`
-	Mode             string `json:"mode,omitempty"`
-	Status           string `json:"status,omitempty"`
-	Content          string `json:"content"`
-	ContentTruncated bool   `json:"content_truncated,omitempty"`
-	CreatedAt        string `json:"created_at,omitempty"`
-	Activities       []ConversationActivity `json:"activities,omitempty"`
+	SubmissionID      string                 `json:"submission_id,omitempty"`
+	TurnID            string                 `json:"turn_id,omitempty"`
+	StepNumber        int                    `json:"step_number,omitempty"`
+	Role              string                 `json:"role"`
+	Mode              string                 `json:"mode,omitempty"`
+	Status            string                 `json:"status,omitempty"`
+	Content           string                 `json:"content"`
+	ContentTruncated  bool                   `json:"content_truncated,omitempty"`
+	CreatedAt         string                 `json:"created_at,omitempty"`
+	Activities        []ConversationActivity `json:"activities,omitempty"`
 	ActivitiesOmitted int                    `json:"activities_omitted,omitempty"`
 }
 
@@ -218,6 +221,13 @@ type ConversationTurnState struct {
 	Error        string `json:"error,omitempty"`
 }
 
+// ConversationSubmissionState is a targeted, prompt-free submission status observation.
+type ConversationSubmissionState struct {
+	SubmissionID string `json:"submission_id"`
+	Status       string `json:"status"`
+	TurnID       string `json:"turn_id,omitempty"`
+}
+
 // ConversationSyncResult contains a transcript page and event synchronization state.
 type ConversationSyncResult struct {
 	ConversationID   string                          `json:"conversation_id"`
@@ -229,10 +239,30 @@ type ConversationSyncResult struct {
 	ActiveTurnID     string                          `json:"active_turn_id,omitempty"`
 	Transcript       []ConversationTranscriptEntry   `json:"transcript"`
 	Turns            []ConversationTurnState         `json:"turns"`
+	TargetSubmission *ConversationSubmissionState    `json:"target_submission,omitempty"`
+	TargetTurn       *ConversationTurnState          `json:"target_turn,omitempty"`
 	NextPageToken    string                          `json:"next_page_token,omitempty"`
 	PendingApprovals []PermissionRequestNotification `json:"pending_approvals,omitempty"`
 	OutputIncomplete bool                            `json:"output_incomplete,omitempty"`
 	ExecutionBlocked string                          `json:"execution_blocked,omitempty"`
+	OmitTurns        bool                            `json:"-"`
+}
+
+// MarshalJSON preserves the legacy empty array while allowing updated callers to omit it.
+func (r ConversationSyncResult) MarshalJSON() ([]byte, error) {
+	type resultAlias ConversationSyncResult
+	var turns *[]ConversationTurnState
+	if !r.OmitTurns {
+		legacyTurns := r.Turns
+		if legacyTurns == nil {
+			legacyTurns = []ConversationTurnState{}
+		}
+		turns = &legacyTurns
+	}
+	return json.Marshal(struct {
+		*resultAlias
+		Turns *[]ConversationTurnState `json:"turns,omitempty"`
+	}{resultAlias: (*resultAlias)(&r), Turns: turns})
 }
 
 // ConversationListWorkspacesParams limits workspace discovery results.

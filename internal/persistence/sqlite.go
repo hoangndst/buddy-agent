@@ -926,6 +926,185 @@ func (s *SQLiteStore) ListSubmissionsThroughRevision(ctx context.Context, conver
 	return submissions, rows.Err()
 }
 
+// ListSubmissionPageKeys returns bounded submission ordering keys without loading prompts.
+func (s *SQLiteStore) ListSubmissionPageKeys(ctx context.Context, conversationID string, revision int64, after *TranscriptOrderKey, limit int) ([]TranscriptPageKey, error) {
+	if limit <= 0 {
+		return []TranscriptPageKey{}, nil
+	}
+	query := `
+		SELECT history_revision, sequence, submission_id, length(CAST(prompt AS BLOB))
+		FROM conversation_submissions
+		WHERE conversation_id = ? AND history_revision <= ?`
+	args := []any{conversationID, revision}
+	if after != nil {
+		query += ` AND (history_revision, sequence, 0, 0, submission_id COLLATE BINARY) > (?, ?, ?, ?, ?)`
+		args = append(args, after.HistoryRevision, after.SubmissionSequence, after.StepNumber, after.EntryKind, after.StableID)
+	}
+	query += ` ORDER BY history_revision, sequence, submission_id COLLATE BINARY LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.readerDB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list conversation submission page keys: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	keys := make([]TranscriptPageKey, 0, limit)
+	for rows.Next() {
+		var key TranscriptPageKey
+		key.Order.EntryKind = 0
+		if err := rows.Scan(&key.Order.HistoryRevision, &key.Order.SubmissionSequence, &key.SubmissionID, &key.ContentBytes); err != nil {
+			return nil, err
+		}
+		key.Order.StableID = key.SubmissionID
+		keys = append(keys, key)
+	}
+	return keys, rows.Err()
+}
+
+// ListTurnPageKeys returns bounded committed-turn ordering keys without loading content.
+func (s *SQLiteStore) ListTurnPageKeys(ctx context.Context, conversationID string, revision int64, after *TranscriptOrderKey, limit int) ([]TranscriptPageKey, error) {
+	if limit <= 0 {
+		return []TranscriptPageKey{}, nil
+	}
+	query := `
+		SELECT history_revision, step_number, COALESCE(conversation_turn_id, ''), length(CAST(content AS BLOB)), tool_calls IS NOT NULL
+		FROM turns
+		WHERE session_id = ? AND history_revision <= ?`
+	args := []any{conversationID, revision}
+	if after != nil {
+		query += ` AND (history_revision, 0, step_number, 1, COALESCE(conversation_turn_id, '') COLLATE BINARY) > (?, ?, ?, ?, ?)`
+		args = append(args, after.HistoryRevision, after.SubmissionSequence, after.StepNumber, after.EntryKind, after.StableID)
+	}
+	query += ` ORDER BY history_revision, step_number, COALESCE(conversation_turn_id, '') COLLATE BINARY LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.readerDB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list conversation turn page keys: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	keys := make([]TranscriptPageKey, 0, limit)
+	for rows.Next() {
+		var key TranscriptPageKey
+		key.Order.EntryKind = 1
+		key.Order.SubmissionSequence = 0
+		if err := rows.Scan(&key.Order.HistoryRevision, &key.Order.StepNumber, &key.Order.StableID, &key.ContentBytes, &key.HasActivities); err != nil {
+			return nil, err
+		}
+		key.TurnID = key.Order.StableID
+		keys = append(keys, key)
+	}
+	return keys, rows.Err()
+}
+
+// LoadTranscriptPage loads bodies only for the previously selected page keys.
+func (s *SQLiteStore) LoadTranscriptPage(ctx context.Context, conversationID string, revision int64, keys []TranscriptPageKey) ([]TranscriptPageEntry, error) {
+	if len(keys) == 0 {
+		return []TranscriptPageEntry{}, nil
+	}
+	submissionIDs := make([]string, 0, len(keys))
+	turnSteps := make([]int, 0, len(keys))
+	for _, key := range keys {
+		switch key.Order.EntryKind {
+		case 0:
+			if key.SubmissionID == "" {
+				return nil, errors.New("invalid transcript submission page key")
+			}
+			submissionIDs = append(submissionIDs, key.SubmissionID)
+		case 1:
+			turnSteps = append(turnSteps, key.Order.StepNumber)
+		default:
+			return nil, errors.New("invalid transcript page entry kind")
+		}
+	}
+
+	submissions := make(map[string]*SubmissionRecord, len(submissionIDs))
+	if len(submissionIDs) > 0 {
+		args := []any{conversationID, revision}
+		for _, id := range submissionIDs {
+			args = append(args, id)
+		}
+		query := `SELECT conversation_id, submission_id, prompt, mode, payload_fingerprint, sequence, turn_id, status, created_at, history_revision,
+				applied_after_step, applied_history_revision FROM conversation_submissions
+			WHERE conversation_id = ? AND history_revision <= ? AND submission_id IN (` + sqlPlaceholders(len(submissionIDs)) + `)`
+		rows, err := s.readerDB.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, fmt.Errorf("failed to load transcript submissions: %w", err)
+		}
+		for rows.Next() {
+			submission, scanErr := scanSubmission(rows)
+			if scanErr != nil {
+				_ = rows.Close()
+				return nil, scanErr
+			}
+			submissions[submission.SubmissionID] = submission
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+
+	turns := make(map[int]*TurnRecord, len(turnSteps))
+	if len(turnSteps) > 0 {
+		args := []any{conversationID, revision}
+		for _, step := range turnSteps {
+			args = append(args, step)
+		}
+		query := `SELECT session_id, conversation_turn_id, step_number, role, content, tool_calls,
+			duration_ms, created_at, history_revision FROM turns
+			WHERE session_id = ? AND history_revision <= ? AND step_number IN (` + sqlPlaceholders(len(turnSteps)) + `)`
+		rows, err := s.readerDB.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, fmt.Errorf("failed to load transcript turn bodies: %w", err)
+		}
+		for rows.Next() {
+			var turn TurnRecord
+			var turnID, toolJSON sql.NullString
+			if err := rows.Scan(&turn.SessionID, &turnID, &turn.StepNumber, &turn.Role, &turn.Content, &toolJSON, &turn.DurationMs, &turn.CreatedAt, &turn.HistoryRevision); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			if turnID.Valid {
+				turn.ConversationTurnID = turnID.String
+			}
+			if toolJSON.Valid && toolJSON.String != "" {
+				if err := json.Unmarshal([]byte(toolJSON.String), &turn.ToolCalls); err != nil {
+					_ = rows.Close()
+					return nil, fmt.Errorf("failed to decode transcript tool calls: %w", err)
+				}
+			}
+			turns[turn.StepNumber] = &turn
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+
+	entries := make([]TranscriptPageEntry, 0, len(keys))
+	for _, key := range keys {
+		entry := TranscriptPageEntry{Key: key}
+		if key.Order.EntryKind == 0 {
+			entry.Submission = submissions[key.SubmissionID]
+			if entry.Submission == nil {
+				return nil, fmt.Errorf("transcript submission %q disappeared during page load", key.SubmissionID)
+			}
+		} else {
+			entry.Turn = turns[key.Order.StepNumber]
+			if entry.Turn == nil || entry.Turn.ConversationTurnID != key.TurnID {
+				return nil, fmt.Errorf("transcript turn at step %d disappeared during page load", key.Order.StepNumber)
+			}
+		}
+		entries = append(entries, entry)
+	}
+	return entries, nil
+}
+
+func sqlPlaceholders(count int) string {
+	return strings.TrimSuffix(strings.Repeat("?,", count), ",")
+}
+
 // ListConversations returns only root M9 conversation records for a workspace.
 func (s *SQLiteStore) ListConversations(ctx context.Context, workingDir string, limit int) ([]*SessionRecord, error) {
 	if limit <= 0 {
@@ -1047,6 +1226,32 @@ func (s *SQLiteStore) ListConversationTurns(ctx context.Context, conversationID 
 		turns = append(turns, &turn)
 	}
 	return turns, rows.Err()
+}
+
+// GetConversationTurn returns the current lifecycle state for one conversation turn.
+func (s *SQLiteStore) GetConversationTurn(ctx context.Context, conversationID, turnID string) (*ConversationTurnRecord, error) {
+	var turn ConversationTurnRecord
+	var status string
+	var finishedAt sql.NullTime
+	var errorMessage sql.NullString
+	err := s.readerDB.QueryRowContext(ctx, `
+		SELECT conversation_id, turn_id, submission_id, status, started_at, finished_at, error_message, history_revision
+		FROM conversation_turns WHERE conversation_id = ? AND turn_id = ?;
+	`, conversationID, turnID).Scan(&turn.ConversationID, &turn.TurnID, &turn.SubmissionID, &status, &turn.StartedAt, &finishedAt, &errorMessage, &turn.HistoryRevision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to get conversation turn %s: %w", turnID, err)
+	}
+	turn.Status = SessionStatus(status)
+	if finishedAt.Valid {
+		turn.FinishedAt = &finishedAt.Time
+	}
+	if errorMessage.Valid {
+		turn.ErrorMessage = &errorMessage.String
+	}
+	return &turn, nil
 }
 
 func insertConversationTurn(ctx context.Context, tx *sql.Tx, turn *ConversationTurnRecord) error {

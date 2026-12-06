@@ -60,6 +60,53 @@ func TestConversationRPCShapesRoundTrip(t *testing.T) {
 	}
 }
 
+func TestConversationSyncOptionalTargetsAndTurnsCompatibility(t *testing.T) {
+	params := ConversationSyncParams{
+		ConversationID: "conv-1", TargetSubmissionID: "sub-1", TargetTurnID: "turn-1", OmitTurns: true,
+	}
+	encoded, err := json.Marshal(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded ConversationSyncParams
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.TargetSubmissionID != params.TargetSubmissionID || decoded.TargetTurnID != params.TargetTurnID || !decoded.OmitTurns {
+		t.Fatalf("conversation.sync target fields did not round trip: %+v", decoded)
+	}
+
+	modern := ConversationSyncResult{ConversationID: "conv-1", Turns: nil, OmitTurns: true}
+	encoded, err = json.Marshal(modern)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(encoded, []byte(`"turns"`)) {
+		t.Fatalf("omitted Turns was serialized: %s", encoded)
+	}
+
+	legacy := ConversationSyncResult{ConversationID: "conv-1", Turns: []ConversationTurnState{}}
+	encoded, err = json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(encoded, []byte(`"turns":[]`)) {
+		t.Fatalf("legacy empty Turns array was not preserved: %s", encoded)
+	}
+
+	targeted := ConversationSyncResult{
+		TargetSubmission: &ConversationSubmissionState{SubmissionID: "sub-1", Status: "attached", TurnID: "turn-1"},
+		TargetTurn:       &ConversationTurnState{TurnID: "turn-1", Status: "running"},
+	}
+	encoded, err = json.Marshal(targeted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(encoded, []byte("prompt")) || !bytes.Contains(encoded, []byte(`"target_submission"`)) || !bytes.Contains(encoded, []byte(`"target_turn"`)) {
+		t.Fatalf("unexpected targeted sync payload: %s", encoded)
+	}
+}
+
 func TestPermissionRespondParamsLegacyAndStructuredDecisions(t *testing.T) {
 	var legacy PermissionRespondParams
 	if err := json.Unmarshal([]byte(`{"request_id":"r1","decision":"allow"}`), &legacy); err != nil {
