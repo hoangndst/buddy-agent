@@ -73,6 +73,9 @@ func (e *Engine) authorize(next ToolInterceptor) ToolInterceptor {
 				return false, nil, &ToolDeniedError{Reason: "tool unavailable under execution policy"}
 			}
 		}
+		if p.FullAccess() {
+			return true, nil, nil
+		}
 		if p.Approval == "never" || next == nil {
 			return false, nil, &ToolDeniedError{Reason: "approval unavailable under execution policy"}
 		}

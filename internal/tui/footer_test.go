@@ -12,18 +12,18 @@ func TestRenderFooterKeepsComposerAndStatusCompact(t *testing.T) {
 		Width: 80, Height: 5, Queued: 2, Steering: 1, Composer: "› Ask Buddy anything…", State: "ready",
 	})
 	plain := ansi.Strip(strings.Join(rows, "\n"))
-	for _, want := range []string{"2 queued · 1 steering", "Ask Buddy anything…", "Connected"} {
+	for _, want := range []string{"2 queued · 1 steering", "Ask Buddy anything…", "●"} {
 		if !strings.Contains(plain, want) {
 			t.Errorf("footer missing %q: %q", want, plain)
 		}
 	}
 }
 
-func TestRenderStandardFooterFramesComposer(t *testing.T) {
+func TestRenderStandardFooterPadsComposer(t *testing.T) {
 	rows := RenderFooter(Footer{Width: 24, Height: 8, Standard: true, Composer: "› Ask Buddy anything…", State: "ready"})
 	plain := strings.Split(ansi.Strip(strings.Join(rows, "\n")), "\n")
-	if len(plain) < 4 || !strings.HasPrefix(plain[0], "────────────────") || !strings.HasPrefix(plain[2], "────────────────") {
-		t.Fatalf("standard composer is not framed by separators: %q", plain)
+	if len(plain) < 4 || strings.TrimSpace(plain[0]) != "" || strings.TrimSpace(plain[2]) != "" || !strings.Contains(plain[1], "Ask Buddy") {
+		t.Fatalf("standard composer is missing padding: %q", plain)
 	}
 }
 
@@ -34,30 +34,13 @@ func TestRenderEmergencyApprovalKeepsDecisionRow(t *testing.T) {
 	}
 }
 
-func TestRecoveryNoticeDoesNotMarkConnectionAsNeedingAttention(t *testing.T) {
-	rows := RenderFooter(Footer{Width: 80, Height: 5, Composer: "› Ask Buddy anything…", Notice: "Restored saved history; some live activity details may be missing."})
-	plain := ansi.Strip(strings.Join(rows, "\n"))
-	if !strings.Contains(plain, "Restored saved history") || strings.Contains(plain, "Needs attention") {
-		t.Fatalf("recovery notice was presented as an error: %q", plain)
-	}
-}
-
-func TestPolicyFooterAtNormalAndCompactWidths(t *testing.T) {
-	p := PolicyView{Sandbox: "workspace-write", Approval: "on-request", Network: "disabled", RestrictedShell: true}
+func TestCompactStatusLine(t *testing.T) {
 	for _, width := range []int{40, 80, 120} {
-		rows := RenderFooter(Footer{Width: width, Height: 24, Standard: width >= 80, Composer: "draft", Policy: p, Standalone: true, State: "running"})
-		plain := ansi.Strip(strings.Join(rows, "\n"))
-		for _, want := range []string{"draft", "workspace-write", "on-request", "net off", "Standalone"} {
-			if !strings.Contains(plain, want) {
-				t.Fatalf("at %d missing %q in %q", width, want, plain)
-			}
-		}
-		if strings.Contains(plain, "detach") || width >= 80 && (!strings.Contains(plain, "Ctrl+C stop") || !strings.Contains(plain, "/status")) {
-			t.Fatalf("standalone footer %q", plain)
-		}
-		for _, row := range rows {
-			if ansi.StringWidth(row) > width {
-				t.Fatalf("overflow: %q", row)
+		for _, mode := range []string{"on-request", "yolo"} {
+			rows := RenderFooter(Footer{Width: width, Height: 24, Standard: width >= 80, Composer: "draft", Policy: PolicyView{Approval: mode, Sandbox: "full-access", Network: "enabled"}, Model: "gpt-6-luna", Workspace: "/home/development/long-project-path/buddy", State: "running"})
+			line := ansi.Strip(rows[len(rows)-1])
+			if !strings.HasPrefix(line, "● gpt-6-luna · ") || !strings.Contains(line, "buddy · "+mode) || ansi.StringWidth(line) > width {
+				t.Fatal(line)
 			}
 		}
 	}
@@ -91,5 +74,26 @@ func TestRenderShimmerMovesAcrossWorkingLabel(t *testing.T) {
 	}
 	if renderShimmer("Working…", 0) == renderShimmer("Working…", 3) {
 		t.Fatal("shimmer phase did not change styling")
+	}
+}
+
+func TestWorkingAboveMultilineComposer(t *testing.T) {
+	c := NewComposer(nil)
+	if c.Editor.Styles().Cursor.Blink {
+		t.Fatal("composer cursor should stay steady")
+	}
+	c.SetValue("first\nsecond\n\nlast", 100, 36)
+	rows := RenderFooter(Footer{Width: 100, Height: 36, Standard: true, State: "running", ElapsedSeconds: 65, Composer: c.Editor.View()})
+	plain := ansi.Strip(strings.Join(rows, "\n"))
+	if strings.Count(plain, "›") != 1 || !strings.Contains(plain, "Working (1m 05s · esc to interrupt)") || strings.Index(plain, "Working") > strings.Index(plain, "› first") || !strings.HasPrefix(ansi.Strip(rows[4]), "  second") {
+		t.Fatal(plain)
+	}
+	if rows[1] != "" {
+		t.Fatal("missing gap after working status")
+	}
+	for _, row := range rows[2 : len(rows)-1] {
+		if ansi.StringWidth(row) != 100 {
+			t.Fatalf("wrong composer width %q", row)
+		}
 	}
 }

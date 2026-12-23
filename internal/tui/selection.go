@@ -96,7 +96,11 @@ func (m *Model) SelectedText() string {
 		if row == end.row {
 			right = end.column + 1
 		}
-		parts = append(parts, ansi.Strip(ansi.Cut(lines[row], left, right)))
+		text := ansi.Strip(ansi.Cut(lines[row], left, right))
+		if right >= lipgloss.Width(lines[row]) {
+			text = strings.TrimRight(text, " ")
+		}
+		parts = append(parts, text)
 	}
 	return strings.Join(parts, "\n")
 }

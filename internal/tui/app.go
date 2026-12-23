@@ -257,9 +257,7 @@ func (m *Model) View() tea.View {
 		} else if content.Body == nil {
 			available := max(0, m.Height-len(content.Header)-len(footer))
 			if len(m.Transcript.Blocks) == 0 && m.streamingText == "" {
-				if m.State == "running" {
-					body = []string{mutedStyle.Render("Working…")}
-				} else {
+				if m.State != "running" {
 					status := content.WelcomeStatus
 					if status == "" {
 						status = "Connected"
@@ -534,7 +532,14 @@ func (m *Model) reduce(event Event) tea.Cmd {
 	case EventSnapshot:
 		m.flushDelta()
 		m.activeBlockID, m.streamingText, m.tickerActive = "", "", false
-		m.Transcript.Replace(event.Blocks)
+		for i, b := range event.Blocks {
+			if b.Work != nil {
+				if old := m.Transcript.Index(b.ID); old >= 0 {
+					event.Blocks[i].Collapsed = m.Transcript.Blocks[old].Collapsed
+				}
+			}
+		}
+		m.Transcript.Replace(mergeLiveGroups(event.Blocks))
 	case EventApprovalSnapshot:
 		m.setApprovals(event.Approvals)
 	case EventApprovalPending:
@@ -721,10 +726,12 @@ func (m *Model) reduce(event Event) tea.Cmd {
 		m.flushDelta()
 		m.finishStreaming()
 		m.streamingText = ""
+		m.foldFinishedTurn(event.TurnID, at, false)
 	case EventFailure:
 		m.deltaBuffer.Reset()
 		m.streamingText = ""
 		m.finishStreaming()
+		m.foldFinishedTurn(event.TurnID, at, true)
 	case EventCompactionStatus:
 		m.Transcript.Append(TranscriptBlock{ID: m.newBlockID(), TurnID: event.TurnID, Kind: BlockSystemStatus, Role: "system", Header: "System", Body: event.Text, CreatedAt: at}, m.Width)
 	}
@@ -785,13 +792,20 @@ func (m *Model) activityBlock(identity string) int {
 }
 
 func (m *Model) activityGroup(turnID string, step int, at time.Time) string {
-	if step > 0 {
-		for i := range m.Transcript.Blocks {
-			group := m.Transcript.Blocks[i]
-			if group.Kind == BlockActivityGroup && group.TurnID == turnID && group.Step == step {
-				m.Transcript.Invalidate(group.ID)
-				return group.ID
+	// Keep adjacent calls together until a public message separates them.
+	if step > 0 && turnID != "" {
+		for i := len(m.Transcript.Blocks) - 1; i >= 0; i-- {
+			b := m.Transcript.Blocks[i]
+			if b.TurnID != turnID {
+				break
 			}
+			if b.Kind == BlockToolActivity || b.Kind == BlockSubagentActivity {
+				continue
+			}
+			if b.Kind == BlockActivityGroup && b.Work == nil && b.Step > 0 {
+				return b.ID
+			}
+			break
 		}
 	}
 	id := m.newBlockID()
@@ -848,4 +862,32 @@ func (m *Model) unambiguousActivity(turnID string, activity Activity) int {
 func (m *Model) newBlockID() string {
 	m.blockSequence++
 	return fmt.Sprintf("ui-block-%d", m.blockSequence)
+}
+
+// mergeLiveGroups applies the live grouping rule to per-step history snapshots.
+func mergeLiveGroups(blocks []TranscriptBlock) []TranscriptBlock {
+	out := make([]TranscriptBlock, 0, len(blocks))
+	group := -1
+	for _, b := range blocks {
+		switch b.Kind {
+		case BlockActivityGroup:
+			if b.Work != nil || b.Step <= 0 || b.TurnID == "" {
+				group = -1
+				break
+			}
+			if group >= 0 && out[group].TurnID == b.TurnID {
+				out[group].OmittedActivities += b.OmittedActivities
+				continue
+			}
+			group = len(out)
+		case BlockToolActivity, BlockSubagentActivity:
+			if group >= 0 && b.TurnID == out[group].TurnID && b.GroupID != "" {
+				b.GroupID = out[group].ID
+			}
+		default:
+			group = -1
+		}
+		out = append(out, b)
+	}
+	return out
 }

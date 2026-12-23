@@ -204,7 +204,7 @@ func TestModelSanitizesActivityToolAndPathBeforeFormatting(t *testing.T) {
 	}
 }
 
-func TestModelGroupsActivitiesByTurnAndStep(t *testing.T) {
+func TestModelGroupsAdjacentActivitiesAcrossSteps(t *testing.T) {
 	m := NewModel(Header{})
 	for _, activity := range []*Activity{
 		{Identity: "turn\x001\x00a", Tool: "read_file", Step: 1},
@@ -213,14 +213,19 @@ func TestModelGroupsActivitiesByTurnAndStep(t *testing.T) {
 	} {
 		updateEvent(m, Event{Kind: EventActivityStarted, TurnID: "turn", Activity: activity})
 	}
-	if len(m.Transcript.Blocks) != 5 {
-		t.Fatalf("want two groups and three activities, got %+v", m.Transcript.Blocks)
+	if len(m.Transcript.Blocks) != 4 {
+		t.Fatalf("want one group and three activities, got %+v", m.Transcript.Blocks)
 	}
 	if m.Transcript.Blocks[1].GroupID != m.Transcript.Blocks[0].ID || m.Transcript.Blocks[2].GroupID != m.Transcript.Blocks[0].ID {
 		t.Fatalf("same-step calls were not grouped: %+v", m.Transcript.Blocks)
 	}
-	if m.Transcript.Blocks[3].Kind != BlockActivityGroup || m.Transcript.Blocks[3].Step != 2 || m.Transcript.Blocks[4].GroupID != m.Transcript.Blocks[3].ID {
-		t.Fatalf("different step reused the previous group: %+v", m.Transcript.Blocks)
+	if m.Transcript.Blocks[3].Step != 2 || m.Transcript.Blocks[3].GroupID != m.Transcript.Blocks[0].ID {
+		t.Fatal("lost step or split adjacent calls")
+	}
+	updateEvent(m, Event{Kind: EventAssistantComplete, TurnID: "turn", Text: "Checking the test results."})
+	updateEvent(m, Event{Kind: EventActivityStarted, TurnID: "turn", Activity: &Activity{Tool: "bash", Step: 3}})
+	if m.Transcript.Blocks[5].Kind != BlockActivityGroup {
+		t.Fatal("progress should start a new group")
 	}
 }
 

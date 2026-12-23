@@ -59,6 +59,7 @@ func (p PolicyView) Status(model, workspace string, standalone bool) string {
 		"always":     "Ask before tool calls unless a session grant applies",
 		"on-request": "Native reads run automatically. Other calls require approval",
 		"never":      "Only native reads can run. No prompts",
+		"yolo":       "Full host access. Tool calls run without prompts",
 	}
 	return strings.Join([]string{
 		"Session status", runtime, "Model  " + model, "Workspace  " + workspace,

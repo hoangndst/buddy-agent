@@ -39,6 +39,30 @@ func TestMigrationRunner(t *testing.T) {
 	}
 }
 
+func TestSessionMaxStepsRoundTrip(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	for _, maxSteps := range []int{0, 9} {
+		t.Run(fmt.Sprintf("max_steps_%d", maxSteps), func(t *testing.T) {
+			id := fmt.Sprintf("session-%d", maxSteps)
+			session := &SessionRecord{
+				ID: id, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), Status: StatusRunning,
+				Task: "prompt", Model: "test-model", WorkingDir: t.TempDir(), MaxSteps: maxSteps,
+			}
+			if err := store.CreateSession(ctx, session); err != nil {
+				t.Fatal(err)
+			}
+			got, err := store.GetSession(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.MaxSteps != maxSteps {
+				t.Fatalf("persisted max steps = %d, want %d", got.MaxSteps, maxSteps)
+			}
+		})
+	}
+}
+
 func TestMigration003BackfillsExistingSessionsAsTasks(t *testing.T) {
 	for _, version := range []int{1, 2} {
 		t.Run(fmt.Sprintf("from_v%d", version), func(t *testing.T) {

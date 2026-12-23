@@ -202,7 +202,11 @@ func TestConversationTUIBuffersPromptsWhileStartIsPending(t *testing.T) {
 	if model.conversation != "conversation-1" || len(model.pendingStart) != 2 {
 		t.Fatalf("start result did not attach and retain buffered prompts for serialized submission: conversation=%q pending=%+v", model.conversation, model.pendingStart)
 	}
-	batchMsg := followup()
+	scheduled, ok := followup().(tea.BatchMsg)
+	if !ok || len(scheduled) != 2 || !model.shimmerPending {
+		t.Fatal("expected startup commands alongside a working indicator")
+	}
+	batchMsg := scheduled[0]()
 	batch, ok := batchMsg.(tea.BatchMsg)
 	if !ok || len(batch) < 3 {
 		t.Fatalf("start completion did not schedule buffered submission: %T", batchMsg)
@@ -803,13 +807,13 @@ func TestConversationTUIMouseDragCopiesTranscriptSelection(t *testing.T) {
 	model := &conversationTUI{ui: testTUIModel(80, 8)}
 	model.ui.SetScreenContent(tui.ScreenContent{Header: []string{"header"}, Footer: []string{"footer"}})
 	model.appendBlock(TranscriptBlock{Kind: BlockUserMessage, Body: "copy this text"})
-	if _, cmd := model.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: 2, Y: 1}); cmd != nil {
+	if _, cmd := model.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: 2, Y: 2}); cmd != nil {
 		t.Fatal("mouse press unexpectedly ran a command")
 	}
-	if _, cmd := model.Update(tea.MouseMotionMsg{Button: tea.MouseLeft, X: 5, Y: 1}); cmd != nil {
+	if _, cmd := model.Update(tea.MouseMotionMsg{Button: tea.MouseLeft, X: 5, Y: 2}); cmd != nil {
 		t.Fatal("mouse drag unexpectedly ran a command")
 	}
-	_, cmd := model.Update(tea.MouseReleaseMsg{Button: tea.MouseLeft, X: 5, Y: 1})
+	_, cmd := model.Update(tea.MouseReleaseMsg{Button: tea.MouseLeft, X: 5, Y: 2})
 	if cmd == nil || fmt.Sprint(cmd()) != "copy" {
 		t.Fatalf("mouse release clipboard command = %v", cmd)
 	}
@@ -829,8 +833,8 @@ func TestConversationTUICopyNoticeClearsSelectionWhenViewportShrinks(t *testing.
 	}
 	m.appendBlock(TranscriptBlock{Kind: BlockUserMessage, Body: strings.Join(lines, "\n")})
 	m.View()
-	m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: 2, Y: 2})
-	_, cmd := m.Update(tea.MouseReleaseMsg{Button: tea.MouseLeft, X: 8, Y: 2})
+	m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: 4, Y: 2})
+	_, cmd := m.Update(tea.MouseReleaseMsg{Button: tea.MouseLeft, X: 10, Y: 2})
 	if cmd == nil {
 		t.Fatal("mouse release did not copy the selected text")
 	}
@@ -1058,7 +1062,9 @@ func TestConversationTUIKeepsCompletedOutputAcrossSyncs(t *testing.T) {
 	api.syncResult = &protocol.ConversationSyncResult{ConversationID: "conv-1", WorkerEpoch: "worker-1", EventWatermark: 5,
 		Transcript: []protocol.ConversationTranscriptEntry{firstPrompt, answer, nextPrompt}}
 	_, sync = m.Update(m.submit(nextPrompt.Content, persistence.SubmissionQueue)())
-	m.Update(sync())
+	for _, msg := range runBatchCommand(sync) {
+		m.Update(msg)
+	}
 	openOutput("next prompt", 5)
 }
 
@@ -1078,13 +1084,13 @@ func TestConversationTUIRestoresToolActivityFromHistory(t *testing.T) {
 		},
 	})
 	blocks := m.ui.Transcript.Blocks
-	if len(blocks) != 5 {
-		t.Fatalf("expected five transcript blocks, got %+v", blocks)
+	if len(blocks) != 4 {
+		t.Fatalf("expected four transcript blocks, got %+v", blocks)
 	}
 	answer, group, call := blocks[0], blocks[1], blocks[2]
 	if answer.Body != entry.Content || group.Kind != BlockActivityGroup || !group.Collapsed || call.Kind != BlockToolActivity ||
 		call.Activity == nil || call.Activity.Summary != "git status --short" || call.Body != "On branch main" ||
-		blocks[3].Kind != BlockActivityGroup || blocks[3].OmittedActivities != 1 || blocks[4].Body != "All done." {
+		group.OmittedActivities != 1 || blocks[3].Body != "All done." {
 		t.Fatalf("history activity was not restored in transcript order: %+v", blocks)
 	}
 }
@@ -1137,6 +1143,27 @@ func TestReadConversationSnapshotTargetsLatestAttachedTurnWithoutAssistantRows(t
 	}
 	if len(api.syncParams) != 2 || api.syncParams[1].TargetTurnID != "interrupted-turn" {
 		t.Fatalf("snapshot targeted stale assistant turn instead of latest associated turn: %+v", api.syncParams)
+	}
+	if api.syncParams[0].OmitTurns {
+		t.Fatal("snapshot omitted persisted turn timing data")
+	}
+}
+
+func TestRestoredTurnTimingsKeepsFinishedTurnsOnly(t *testing.T) {
+	turns := []protocol.ConversationTurnState{
+		{TurnID: "done", Status: string(persistence.StatusCompleted), StartedAt: "2026-01-02T03:04:05Z", FinishedAt: "2026-01-02T03:04:08Z"},
+		{TurnID: "failed", Status: string(persistence.StatusFailed), StartedAt: "2026-01-02T03:04:05Z", FinishedAt: "2026-01-02T03:04:09Z"},
+		{TurnID: "active", Status: string(persistence.StatusRunning), StartedAt: "2026-01-02T03:04:05Z"},
+	}
+	got := restoredTurnTimings(turns)
+	if len(got) != 2 {
+		t.Fatalf("timings=%+v, want two finished turns", got)
+	}
+	if got["done"].StartedAt.Format(time.RFC3339) != "2026-01-02T03:04:05Z" || got["done"].FinishedAt.Format(time.RFC3339) != "2026-01-02T03:04:08Z" || got["done"].Failed {
+		t.Fatalf("completed turn timing=%+v", got["done"])
+	}
+	if !got["failed"].Failed {
+		t.Fatalf("failed turn timing=%+v", got["failed"])
 	}
 }
 
@@ -1880,7 +1907,7 @@ func TestConversationTUIEmptyAssistantRendering(t *testing.T) {
 		t.Fatalf("empty streaming assistant rendered %q", got)
 	}
 	model.state = "running"
-	if got := model.View().Content; !strings.Contains(got, "Working…") {
+	if got := model.View().Content; !strings.Contains(got, "esc to interrupt") {
 		t.Fatalf("empty running conversation rendered %q", got)
 	}
 }
@@ -1926,7 +1953,7 @@ func TestConversationTUIApprovalTakesPrecedenceOverInspection(t *testing.T) {
 			if overlay == "loading diff" {
 				m.Update(diffInspectMsg{generation: m.inspectionGeneration, result: &protocol.DiffInspectResult{}})
 			}
-			if view := m.View().Content; !strings.Contains(view, "bash · turn-1") || !strings.Contains(view, "echo approval details") ||
+			if view := m.View().Content; !strings.Contains(view, "Would you like to run this command?") || !strings.Contains(view, "echo approval details") ||
 				strings.Contains(view, "Working tree diff") || strings.Contains(view, "Tool output") {
 				t.Fatalf("approval request did not take precedence: %q", view)
 			}
@@ -2261,8 +2288,8 @@ func TestConversationTUICompletionReservesViewportRows(t *testing.T) {
 	if got := model.completionRows(); got != 8 {
 		t.Fatalf("completion rows = %d, want 8", got)
 	}
-	if got := model.viewportHeight(); got != 8 {
-		t.Fatalf("transcript viewport height = %d, want 8 after reserving completion rows", got)
+	if got := model.viewportHeight(); got != 9 {
+		t.Fatalf("transcript viewport height = %d, want 9 after reserving completion rows", got)
 	}
 	visible := 0
 	for _, line := range strings.Split(model.View().Content, "\n") {
@@ -2348,5 +2375,19 @@ func TestConversationSyncCannotEraseNewApprovalOrReopenResolvedOne(t *testing.T)
 	m.Update(refresh())
 	if m.workerEpoch != "current" || m.activeApproval() != nil {
 		t.Fatal("fresh sync failed to restore the conversation")
+	}
+}
+
+func TestEscapeInterruptsRunningTurnAndKeepsDraft(t *testing.T) {
+	api := &conversationAPITestDouble{syncResult: &protocol.ConversationSyncResult{ConversationID: "conv", ActiveTurnID: "turn"}}
+	m := &conversationTUI{client: api, conversation: "conv", state: "running", shimmerPending: true, ui: testTUIModel(80, 24)}
+	m.ui.Composer.SetValue("draft", 80, 24)
+	_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	if cmd == nil {
+		t.Fatal("Esc did not request interruption")
+	}
+	cmd()
+	if len(api.interrupts) != 1 || api.interrupts[0].TurnID != "turn" || m.ui.Composer.Editor.Value() != "draft" {
+		t.Fatal("Esc must interrupt only the active turn and preserve the draft")
 	}
 }

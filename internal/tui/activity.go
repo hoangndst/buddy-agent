@@ -19,7 +19,7 @@ func RenderBlock(block TranscriptBlock, blocks []TranscriptBlock, width int, str
 	childOffset := -1
 	switch block.Kind {
 	case BlockUserMessage:
-		content = userStyle.Render("› " + cleanText(block.Body))
+		content = renderUserMessage(block.Body, width)
 	case BlockAssistantMessage:
 		body := block.Body
 		if block.Streaming && streamingText != "" && len(streamingText) > len(body) {
@@ -102,9 +102,20 @@ func RenderBlock(block TranscriptBlock, blocks []TranscriptBlock, width int, str
 	case BlockSystemStatus:
 		content = mutedStyle.Render(cleanText(block.Body))
 	case BlockActivityGroup:
+		if block.Work != nil && block.Collapsed {
+			content = toolStyle.Render(block.Work.label(true))
+			break
+		}
 		children := activityGroupChildren(block.ID, blocks)
-		content = toolStyle.Render(activityGroupSummary(block, children))
+		if block.Work != nil {
+			content = toolStyle.Render(block.Work.label(false))
+		} else {
+			content = mutedStyle.Render(ansi.Truncate(activityGroupSummary(block, children), width, "…"))
+		}
 		if !block.Collapsed {
+			if block.Work != nil && block.OmittedActivities > 0 {
+				content += fmt.Sprintf("\n  %d more omitted", block.OmittedActivities)
+			}
 			for _, child := range children {
 				rendered, nestedOffset := RenderBlock(child, blocks, max(1, width-2), streamingText, selectedActivity, focused)
 				if child.ID == selectedActivity {
@@ -124,6 +135,29 @@ func RenderBlock(block TranscriptBlock, blocks []TranscriptBlock, width int, str
 	return content, childOffset
 }
 
+func renderUserMessage(body string, width int) string {
+	body = cleanText(body)
+	var lines []string
+	for i, sourceLine := range strings.Split(body, "\n") {
+		prefix := "  "
+		if i == 0 {
+			prefix = "› "
+		}
+		wrapped := strings.Split(ansi.Wrap(sourceLine, max(1, width-2), ""), "\n")
+		for j, line := range wrapped {
+			if i > 0 || j > 0 {
+				prefix = "  "
+			}
+			lines = append(lines, prefix+line)
+		}
+	}
+	if width >= 80 {
+		lines = append([]string{""}, lines...)
+		lines = append(lines, "")
+	}
+	return chatStyle.Width(width).Render(strings.Join(lines, "\n"))
+}
+
 func activityGroupChildren(groupID string, blocks []TranscriptBlock) []TranscriptBlock {
 	var children []TranscriptBlock
 	for _, block := range blocks {
@@ -135,81 +169,78 @@ func activityGroupChildren(groupID string, blocks []TranscriptBlock) []Transcrip
 }
 
 func activityGroupSummary(group TranscriptBlock, children []TranscriptBlock) string {
-	count, running, done, failed := len(children)+group.OmittedActivities, 0, 0, 0
-	var elapsed time.Duration
-	tools := make([]string, 0, 3)
-	seenTools := make(map[string]struct{})
+	arrow := "▸"
+	if !group.Collapsed {
+		arrow = "▾"
+	}
+	commands, files, other, failed, running := 0, 0, 0, 0, 0
+	latest := ""
 	for _, child := range children {
+		a := child.Activity
+		if a == nil {
+			other++
+			continue
+		}
 		if !child.Completed {
 			running++
-		} else if child.Activity != nil && child.Activity.ExitCode != nil && *child.Activity.ExitCode != 0 {
+		} else if a.ExitCode != nil && *a.ExitCode != 0 {
 			failed++
-		} else {
-			done++
 		}
-		if child.Activity != nil {
-			elapsed += child.Activity.Elapsed
-			tool := activityToolLabel(child.Activity.Tool)
-			if tool != "" {
-				if _, exists := seenTools[tool]; !exists {
-					seenTools[tool] = struct{}{}
-					tools = append(tools, tool)
-				}
+		preview := strings.Join(strings.Fields(cleanText(a.Summary)), " ")
+		switch a.Tool {
+		case "bash":
+			commands++
+			latest = "Ran"
+			if !child.Completed {
+				latest = "Running"
 			}
+			if preview == "" {
+				preview = "shell command"
+			}
+		case "read_file", "search_files", "list_directory":
+			files++
+			latest = map[string]string{"read_file": "Read", "search_files": "Searched", "list_directory": "Listed"}[a.Tool]
+		default:
+			other++
+			latest = strings.ReplaceAll(cleanText(a.Tool), "_", " ")
 		}
+		latest = strings.TrimSpace(latest + " " + preview)
 	}
-	label := fmt.Sprintf("%d tool calls", count)
-	if count == 1 {
-		label = "1 tool call"
+	parts := []string{}
+	if files > 0 {
+		parts = append(parts, "Explored files")
 	}
-	if len(tools) > 0 {
-		shown := tools
-		if len(shown) > 2 {
-			shown = shown[:2]
+	if commands > 0 {
+		label := fmt.Sprintf("Ran %d commands", commands)
+		if commands == 1 {
+			label = "Ran 1 command"
 		}
-		label += " · " + strings.Join(shown, ", ")
-		if len(tools) > len(shown) {
-			label += fmt.Sprintf(" +%d", len(tools)-len(shown))
+		if running > 0 {
+			label = strings.TrimPrefix(label, "Ran ")
 		}
+		parts = append(parts, label)
+	}
+	if other > 0 {
+		parts = append(parts, fmt.Sprintf("%d other calls", other))
 	}
 	if running > 0 {
-		label += fmt.Sprintf(" · %d running", running)
-	}
-	if done > 0 {
-		label += fmt.Sprintf(" · %d done", done)
+		parts = append(parts, fmt.Sprintf("%d running", running))
 	}
 	if failed > 0 {
-		label += fmt.Sprintf(" · %d failed", failed)
+		parts = append(parts, fmt.Sprintf("%d failed", failed))
 	}
 	if group.OmittedActivities > 0 {
-		label += fmt.Sprintf(" · %d more omitted", group.OmittedActivities)
+		parts = append(parts, fmt.Sprintf("%d omitted", group.OmittedActivities))
 	}
-	if running > 0 && !group.CreatedAt.IsZero() {
-		elapsed = time.Since(group.CreatedAt)
+	if len(children) == 1 && group.OmittedActivities == 0 && latest != "" {
+		parts = []string{latest}
+		if failed > 0 {
+			parts = []string{"Failed · " + strings.TrimPrefix(latest, "Ran ")}
+		}
+	} else if latest != "" {
+		parts = append(parts, strings.TrimPrefix(latest, "Ran "))
 	}
-	if elapsed > 0 {
-		label += " · " + elapsed.Round(100*time.Millisecond).String()
-	}
-	if group.Collapsed {
-		label += "  + Show details"
-	} else {
-		label += "  − Hide details"
-	}
-	icon := "●"
-	if failed > 0 {
-		icon = "!"
-	} else if running == 0 && count > 0 {
-		icon = "✓"
-	}
-	return icon + " " + label
-}
-
-func activityToolLabel(tool string) string {
-	tool = strings.ReplaceAll(cleanText(tool), "_", " ")
-	if tool == "bash" {
-		return "shell"
-	}
-	return tool
+	return arrow + " " + strings.Join(parts, " · ")
 }
 
 func activityPresentation(block TranscriptBlock) (string, string) {
@@ -221,7 +252,7 @@ func activityPresentation(block TranscriptBlock) (string, string) {
 		}
 	}
 	elapsed := ""
-	if block.Activity != nil && block.Activity.Elapsed > 0 {
+	if block.Activity != nil && block.Activity.Elapsed >= 50*time.Millisecond {
 		elapsed = "  ·  " + block.Activity.Elapsed.Round(100*time.Millisecond).String()
 	} else if !block.Completed && !block.CreatedAt.IsZero() {
 		elapsed = "  ·  " + time.Since(block.CreatedAt).Round(time.Second).String()
@@ -236,7 +267,7 @@ func activitySummary(header string) string {
 	if header == "bash" {
 		return "shell command"
 	}
-	return header
+	return strings.Replace(header, "read_file", "read file", 1)
 }
 
 func childActivities(parentID string, blocks []TranscriptBlock) []TranscriptBlock {

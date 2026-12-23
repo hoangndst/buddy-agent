@@ -56,7 +56,7 @@ func TestRenderActivityGroupSummaryAndExpansion(t *testing.T) {
 	}
 	blocks := append([]TranscriptBlock{group}, children...)
 	collapsed, _ := RenderBlock(group, blocks, 80, "", "", false)
-	if !strings.Contains(collapsed, "2 tool calls") || !strings.Contains(collapsed, "read file, shell") || !strings.Contains(collapsed, "1 running") || !strings.Contains(collapsed, "1 failed") || !strings.Contains(collapsed, "+ Show details") || strings.Contains(collapsed, "click or Ctrl+O") || strings.Contains(collapsed, "permission denied") {
+	if !strings.Contains(collapsed, "Explored files") || !strings.Contains(collapsed, "shell command") || !strings.Contains(collapsed, "1 running") || !strings.Contains(collapsed, "1 failed") || !strings.Contains(collapsed, "▸") || strings.Contains(collapsed, "click or Ctrl+O") || strings.Contains(collapsed, "permission denied") {
 		t.Fatalf("collapsed activity group summary = %q", collapsed)
 	}
 	group.Collapsed = false
@@ -72,5 +72,25 @@ func TestConversationMessagesDoNotRepeatRoleLabels(t *testing.T) {
 	user, assistant = ansi.Strip(user), ansi.Strip(assistant)
 	if strings.Contains(user, "You") || !strings.Contains(user, "› Question") || strings.Contains(assistant, "Buddy") || !strings.Contains(assistant, "Answer") {
 		t.Fatalf("role labels were not replaced with conversational styling: user=%q assistant=%q", user, assistant)
+	}
+}
+
+func TestUserMessageUsesFullWidthChatRowsAndWraps(t *testing.T) {
+	block := TranscriptBlock{Kind: BlockUserMessage, Header: "You", Body: "one two three four\nsecond line"}
+	got, _ := RenderBlock(block, nil, 12, "", "", false)
+	lines := strings.Split(ansi.Strip(got), "\n")
+	if len(lines) < 3 || !strings.HasPrefix(lines[0], "› ") || !strings.HasPrefix(lines[1], "  ") || !strings.HasPrefix(lines[len(lines)-1], "  ") {
+		t.Fatalf("user message lines are not marked and indented: %q", lines)
+	}
+	for _, line := range lines {
+		if width := ansi.StringWidth(line); width > 12 {
+			t.Fatalf("user message line width = %d, want at most 12: %q", width, line)
+		}
+	}
+
+	wide, _ := RenderBlock(block, nil, 80, "", "", false)
+	wideLines := strings.Split(ansi.Strip(wide), "\n")
+	if len(wideLines) < 4 || wideLines[0] != strings.Repeat(" ", 80) || wideLines[len(wideLines)-1] != strings.Repeat(" ", 80) {
+		t.Fatalf("wide user message should have full-width padding rows: %q", wideLines)
 	}
 }

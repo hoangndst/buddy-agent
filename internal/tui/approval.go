@@ -3,6 +3,7 @@ package tui
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -40,11 +41,12 @@ type ApprovalChoice struct {
 
 // ApprovalModal owns the terminal editor and presentation state for approvals.
 type ApprovalModal struct {
-	editing bool
-	Editor  textarea.Model
-	err     string
-	width   int
-	height  int
+	editing  bool
+	selected int
+	Editor   textarea.Model
+	err      string
+	width    int
+	height   int
 }
 
 // NewApprovalModal creates the JSON argument editor for a pending request.
@@ -115,22 +117,50 @@ func (m *ApprovalModal) HandleKey(msg tea.KeyPressMsg, request ApprovalRequest) 
 		}
 		return nil, false, nil
 	}
-	switch strings.ToLower(msg.String()) {
-	case "1", "y", "a":
-		return &ApprovalChoice{Decision: ApprovalAllowOnce}, true, nil
-	case "2":
-		if request.AllowSession {
-			return &ApprovalChoice{Decision: ApprovalAllowSession}, true, nil
-		}
-	case "3", "n", "d":
+	choices := approvalChoices(request)
+	if msg.String() == "up" || msg.String() == "k" {
+		m.selected = (m.selected + len(choices) - 1) % len(choices)
+		return nil, false, nil
+	}
+	if msg.String() == "down" || msg.String() == "j" {
+		m.selected = (m.selected + 1) % len(choices)
+		return nil, false, nil
+	}
+	if msg.String() == "esc" {
 		return &ApprovalChoice{Decision: ApprovalDeny}, true, nil
-	case "4":
-		m.editing = true
-		cmd := m.Editor.Focus()
-		m.err = ""
-		return nil, false, cmd
+	}
+	key := strings.ToLower(msg.String())
+	for i, choice := range choices {
+		selected := key == "enter" && i == m.selected
+		if !selected && !slices.Contains(strings.Fields(choice.keys), key) {
+			continue
+		}
+		if choice.edit {
+			m.editing = true
+			m.err = ""
+			return nil, false, m.Editor.Focus()
+		}
+		return &ApprovalChoice{Decision: choice.decision}, true, nil
 	}
 	return nil, false, nil
+}
+
+type approvalOption struct {
+	keys, label, detail string
+	decision            ApprovalDecision
+	edit                bool
+}
+
+func approvalChoices(request ApprovalRequest) []approvalOption {
+	choices := []approvalOption{{keys: "1 y a", label: "Allow once", detail: "Approve only this request", decision: ApprovalAllowOnce}}
+	if request.AllowSession {
+		scope := "This read tool on any path this session"
+		if request.Tool == "bash" {
+			scope = "Same command this session"
+		}
+		choices = append(choices, approvalOption{keys: "2", label: "Allow for session", detail: scope, decision: ApprovalAllowSession})
+	}
+	return append(choices, approvalOption{keys: "3 n d", label: "Deny", detail: "Skip this request", decision: ApprovalDeny}, approvalOption{keys: "4", label: "Edit arguments", detail: "Inspect or change the request before approving", edit: true})
 }
 
 // ActionRow renders all approval actions when they fit, or a resize hint.
@@ -167,39 +197,84 @@ func (m *ApprovalModal) View(request ApprovalRequest, width, height int) string 
 		}
 		return ansi.Truncate(approvalPreview(request), width, "…") + "\n" + resizeActions(width)
 	}
-	bordered := width >= 55 && height >= 8
-	inner := width
-	if bordered {
-		inner = min(width, 76) - 4
+	panel := chatStyle.Width(width)
+	title := "Allow " + safeLine(request.Tool) + "?"
+	if request.Tool == "bash" {
+		title = "Would you like to run this command?"
 	}
-	rows := []string{ansi.Truncate("Approve "+safeLine(request.Tool)+" · "+safeLine(request.TurnID), inner, "…")}
+	row := func(text string, style lipgloss.Style) string {
+		return style.Render(ansi.Truncate("  "+text, width, "…"))
+	}
 	if m.editing {
-		rows = append(rows, ansi.Truncate("Edit JSON · Enter allow once · Shift+Enter newline · Esc back", inner, "…"))
-		m.Editor.SetHeight(max(1, min(m.Editor.Height(), height-5)))
-		rows = append(rows, m.Editor.View())
+		m.Editor.SetHeight(max(1, min(8, height-4)))
+		rows := []string{row("Edit arguments", panel.Bold(true)), panel.Render(m.Editor.View())}
 		if m.err != "" {
-			rows = append(rows, ansi.Truncate(m.err, inner, "…"))
+			rows = append(rows, row(m.err, panel.Foreground(accentColor)))
 		}
+		return strings.Join(append(rows, mutedStyle.Render(ansi.Truncate("  Enter allow once · Shift+Enter newline · Esc back", width, "…"))), "\n")
+	}
+	choices := approvalChoices(request)
+	extra := height - 2 - len(choices)
+	hint := extra > 0
+	if hint {
+		extra--
+	}
+	rows := []string{}
+	blank := panel.Render(" ")
+	if extra >= 3 {
+		rows = append(rows, blank)
+		extra--
+	}
+	rows = append(rows, row(title, panel.Bold(true)))
+	preview := approvalPreview(request)
+	if lipgloss.Width(preview) > width-2 && extra > 0 {
+		rows = append(rows, row(preview, panel), row("… press 4 to inspect", panel.Bold(true)))
+		extra--
 	} else {
-		preview := approvalPreview(request)
-		rows = append(rows, ansi.Truncate(preview, inner, "…"))
-		if lipgloss.Width(preview) > inner {
-			rows = append(rows, "… press 4 to inspect")
+		rows = append(rows, panel.Render(ansi.Truncate("  "+preview, width, "… [4 inspect]")))
+	}
+	if extra > 0 {
+		rows = append(rows, blank)
+		extra--
+	}
+	for i, choice := range choices {
+		marker := "  "
+		style := panel
+		if i == m.selected {
+			marker = "› "
+			style = selectedOptionStyle.Width(width).Bold(true)
 		}
-		if request.AllowSession {
-			scope := "2 this read tool on any path this session"
-			if request.Tool == "bash" {
-				scope = "2 same command this session"
+		label := choice.label
+		detail := choice.detail
+		if width < 24+lipgloss.Width(detail) {
+			if choice.decision == ApprovalAllowSession {
+				label = "Any path (sess)"
+				if request.Tool == "bash" {
+					label = "Same cmd (sess)"
+				}
+				if width >= 5+lipgloss.Width(detail) {
+					label = detail
+				}
 			}
-			rows = append(rows, ansi.Wrap(scope, inner, ""))
+			detail = ""
 		}
-		rows = append(rows, m.ActionRow(request, inner))
+		line := marker + choice.keys[:1] + ". " + label
+		if detail != "" {
+			line += strings.Repeat(" ", 24-lipgloss.Width(line))
+			if i != m.selected {
+				detail = chatStyle.Foreground(ThemeColor("#505762", "#B1B5BD")).Render(detail)
+			}
+			line += detail
+		}
+		rows = append(rows, style.Render(ansi.Truncate(line, width, "…")))
 	}
-	content := strings.Join(rows, "\n")
-	if !bordered {
-		return content
+	if extra > 0 {
+		rows = append(rows, blank)
 	}
-	return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("#D6A23D")).Padding(0, 1).Width(inner + 4).Render(content)
+	if hint {
+		rows = append(rows, mutedStyle.Render(ansi.Truncate("  Enter select · Esc deny", width, "…")))
+	}
+	return strings.Join(rows, "\n")
 }
 
 func resizeActions(width int) string {

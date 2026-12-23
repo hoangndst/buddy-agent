@@ -27,9 +27,11 @@ func isLightTerminal() bool {
 }
 
 var (
-	titleStyle   = lipgloss.NewStyle().Bold(true).Foreground(ThemeColor("#A94721", "#EFA276"))
-	mutedStyle   = lipgloss.NewStyle().Foreground(ThemeColor("#62656D", "#9297A3"))
-	userStyle    = lipgloss.NewStyle().Bold(true).Foreground(ThemeColor("#27609B", "#78B9EF"))
-	toolStyle    = lipgloss.NewStyle().Foreground(ThemeColor("#555963", "#B8B8B8"))
-	thoughtStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#929292")).Italic(true)
+	accentColor         = ThemeColor("#A94721", "#EFA276")
+	titleStyle          = lipgloss.NewStyle().Bold(true).Foreground(accentColor)
+	selectedOptionStyle = lipgloss.NewStyle().Background(accentColor).Foreground(ThemeColor("#FFFFFF", "#21170F"))
+	mutedStyle          = lipgloss.NewStyle().Foreground(ThemeColor("#62656D", "#9297A3"))
+	chatStyle           = lipgloss.NewStyle().Foreground(ThemeColor("#24282F", "#D4D7DD")).Background(ThemeColor("#EEF1F5", "#313438"))
+	toolStyle           = lipgloss.NewStyle().Foreground(ThemeColor("#555963", "#B8B8B8"))
+	thoughtStyle        = lipgloss.NewStyle().Foreground(lipgloss.Color("#929292")).Italic(true)
 )

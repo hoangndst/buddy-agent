@@ -46,8 +46,12 @@ func Load() (*Config, error) {
 		absWorkspace = workspace
 	}
 
-	maxSteps, err := strconv.Atoi(getEnv("BUDDY_MAX_STEPS", "30"))
-	if err != nil || maxSteps <= 0 {
+	rawSteps := strings.TrimSpace(os.Getenv("BUDDY_MAX_STEPS"))
+	if rawSteps == "" {
+		rawSteps = "0"
+	}
+	maxSteps, err := strconv.Atoi(rawSteps)
+	if err != nil || maxSteps < 0 {
 		maxSteps = 30
 	}
 

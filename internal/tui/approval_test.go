@@ -44,7 +44,7 @@ func TestApprovalModalKeepsActionsVisibleAtCompactSizes(t *testing.T) {
 		if size.height < 6 && !strings.Contains(view, "Resize") {
 			t.Fatal(view)
 		}
-		if size.height >= 6 && !strings.Contains(ansi.Strip(view), "1 2 3 4") && !strings.Contains(ansi.Strip(view), "1 Allow once") {
+		if size.height >= 6 && !strings.Contains(ansi.Strip(view), "1 2 3 4") && !strings.Contains(ansi.Strip(view), "1. Allow once") {
 			t.Errorf("%dx%d approval view hid decision keys: %q", size.width, size.height, view)
 		}
 		if len(strings.Split(view, "\n")) > size.height {
@@ -66,7 +66,7 @@ func TestApprovalModalShowsSafeBashCommandAndScope(t *testing.T) {
 	if !strings.Contains(view, command) {
 		t.Fatalf("approval preview omitted actual command %q: %q", command, view)
 	}
-	if !strings.Contains(view, "1 Allow once") || !strings.Contains(view, "2 same command this session") {
+	if !strings.Contains(view, "1. Allow once") || !strings.Contains(view, "Same command this session") {
 		t.Fatalf("approval scope was unclear: %q", view)
 	}
 	if strings.Contains(view, `{"command":`) {
@@ -79,7 +79,7 @@ func TestApprovalModalShowsSafeBashCommandAndScope(t *testing.T) {
 	if !strings.Contains(view, "$ echo first\\nsecond") {
 		t.Fatalf("compact approval omitted command preview: %q", view)
 	}
-	if !strings.Contains(view, "same command this session") {
+	if !strings.Contains(view, "Same command this session") {
 		t.Fatalf("compact approval omitted session scope: %q", view)
 	}
 }
@@ -88,7 +88,7 @@ func TestApprovalModalExplainsReadToolSessionScope(t *testing.T) {
 	request := ApprovalRequest{Tool: "read_file", ArgumentsJSON: `{"path":"src/main.go"}`, AllowSession: true}
 	modal := NewApprovalModal(request.ArgumentsJSON, 80, 12)
 	view := ansi.Strip(modal.View(request, 80, 12))
-	if !strings.Contains(view, "2 this read tool on any path this session") {
+	if !strings.Contains(view, "This read tool on any path this session") {
 		t.Fatalf("read-tool session scope was unclear: %q", view)
 	}
 }
@@ -199,5 +199,22 @@ func TestApprovalResizeBlocksHiddenCommand(t *testing.T) {
 		if _, done, _ := m.HandleKey(tea.KeyPressMsg{Code: k, Text: string(k)}, req); done {
 			t.Fatal("approved hidden arguments")
 		}
+	}
+}
+
+func TestApprovalMenuWithoutSessionGrant(t *testing.T) {
+	req := ApprovalRequest{Tool: "write_file", ArgumentsJSON: "{}"}
+	m := NewApprovalModal("{}", 80, 24)
+	view := ansi.Strip(m.View(req, 80, 12))
+	if !strings.Contains(view, "3. Deny") || !strings.Contains(view, "4. Edit arguments") {
+		t.Fatal(view)
+	}
+	if _, done, _ := m.HandleKey(tea.KeyPressMsg{Code: '2', Text: "2"}, req); done {
+		t.Fatal("accepted hidden session shortcut")
+	}
+	m.HandleKey(tea.KeyPressMsg{Code: tea.KeyDown}, req)
+	choice, done, _ := m.HandleKey(tea.KeyPressMsg{Code: tea.KeyEnter}, req)
+	if !done || choice == nil || choice.Decision != ApprovalDeny {
+		t.Fatal("Enter did not deny the selected request")
 	}
 }

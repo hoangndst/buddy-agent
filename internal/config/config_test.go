@@ -22,8 +22,8 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.ReasoningEffort != "" {
 		t.Errorf("expected default ReasoningEffort empty, got %s", cfg.ReasoningEffort)
 	}
-	if cfg.MaxSteps != 30 {
-		t.Errorf("expected default MaxSteps 30, got %d", cfg.MaxSteps)
+	if cfg.MaxSteps != 0 {
+		t.Errorf("expected default MaxSteps 0, got %d", cfg.MaxSteps)
 	}
 	if cfg.MaxOutputChars != 10000 {
 		t.Errorf("expected default MaxOutputChars 10000, got %d", cfg.MaxOutputChars)
@@ -260,6 +260,16 @@ func TestIsLocalEndpoint(t *testing.T) {
 		actual := IsLocalEndpoint(tc.url)
 		if actual != tc.expected {
 			t.Errorf("IsLocalEndpoint(%q) = %v, expected %v", tc.url, actual, tc.expected)
+		}
+	}
+}
+
+func TestStepLimit(t *testing.T) {
+	for raw, want := range map[string]int{"": 0, "  ": 0, "0": 0, "12": 12, "-1": 30, "invalid": 30} {
+		t.Setenv("BUDDY_MAX_STEPS", raw)
+		cfg, err := Load()
+		if err != nil || cfg.MaxSteps != want {
+			t.Fatalf("budget %q: got %+v, %v, want %d", raw, cfg, err, want)
 		}
 	}
 }

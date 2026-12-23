@@ -19,11 +19,13 @@ Buddy Agent automatically loads a `.env` file in the working directory on startu
 | `BUDDY_SOCKET_PATH` | [Platform default](daemon.md#socket-management--locking) | Unix domain socket path for daemon IPC. |
 | `BUDDY_DB_PATH` | `~/.buddy/history.db` | Path to the SQLite trajectory database. |
 | `BUDDY_WORKSPACE` | `.` | Target workspace directory. |
-| `BUDDY_MAX_STEPS` | `30` | Maximum steps per turn. |
+| `BUDDY_MAX_STEPS` | `0` | Unset, blank or zero allows unlimited main-agent steps. A positive integer caps each turn. Invalid or negative values fall back to 30. |
 | `BUDDY_MAX_CONTEXT_TOKENS` | `64000` (cloud) / `16384` (local) | Context token limit before compaction triggers. |
 | `BUDDY_MAX_OUTPUT_CHARS` | `25000` | Tool output truncation limit. |
 | `BUDDY_WORKING_TAIL_SIZE` | `10` | Active turn blocks retained before compaction. |
 | `BUDDY_DEBUG` | `false` | Enable verbose debug logging. |
+
+Uncapped turns can keep consuming tokens until completion or interruption. Press Esc in chat to interrupt. Buddy stops short cycles of identical tool calls and results after four repetitions. Delegated agents retain separate step limits.
 
 ### Example `.env` File
 
@@ -34,7 +36,7 @@ BUDDY_MODEL=gpt-4o
 BUDDY_BASE_URL=https://api.openai.com/v1
 
 # Execution Constraints
-BUDDY_MAX_STEPS=30
+BUDDY_MAX_STEPS=0
 BUDDY_MAX_CONTEXT_TOKENS=64000
 BUDDY_MAX_OUTPUT_CHARS=25000
 

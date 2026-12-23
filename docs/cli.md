@@ -58,10 +58,12 @@ To approve edits and run isolated shell commands without tool networking on supp
 buddy --sandbox workspace-write --approval on-request --network disabled "Update the tests"
 ```
 
+`--yolo` selects full host filesystem and network access and runs tool calls without approval prompts. It cannot be combined with `--sandbox`, `--approval` or `--network`; it also cannot be used with `buddy resume`, which keeps the resumed session's existing policy. Project MCP configuration still requires its normal project trust approval.
+
 | Flag | Default | Behavior |
 |---|---|---|
 | `--sandbox` | `full-access` | `read-only` allows native reads, listings and search. `workspace-write` adds native file writes and edits. `full-access` permits host tools when the other settings allow them. |
-| `--approval` | `always` | `always` uses the existing approval flow. `on-request` automatically allows native reads, listings and searches. `never` allows only those read operations and never prompts. |
+| `--approval` | `always` | `always` uses the existing approval flow. `on-request` automatically allows native reads, listings and searches. `never` allows only those read operations and never prompts. `yolo` is reserved for `--yolo`. |
 | `--network` | `enabled` | `disabled` removes tools capable of arbitrary network access. The model provider still receives requests and can receive file contents. |
 
 Delegated work requires approval and inherits the parent tool restrictions. Native file tools use workspace-rooted paths. Writes replace regular files and can change inode identity. Buddy continues writing its own history and runtime state.

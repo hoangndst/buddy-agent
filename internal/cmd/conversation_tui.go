@@ -18,7 +18,6 @@ import (
 	"time"
 	"unicode"
 
-	"charm.land/bubbles/v2/textarea"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -58,6 +57,7 @@ type conversationTUI struct {
 	steers                 []string
 	errorText              string
 	noticeText             string
+	outputIncomplete       bool
 	workspaces             []protocol.ConversationWorkspace
 	conversations          []protocol.ConversationSummary
 	selectedWorkspace      string
@@ -67,6 +67,9 @@ type conversationTUI struct {
 	inspectionGeneration   uint64
 	outputLoading          bool
 	shimmerPhase           int
+	shimmerPending         bool
+	shimmerStart           time.Time
+	interruptOnStart       bool
 }
 
 type linkOpenedMsg struct {
@@ -577,29 +580,52 @@ func isConversationNotFound(err error) bool {
 	return errors.As(err, &rpcErr) && rpcErr.Code == protocol.ErrCodeSessionNotFound
 }
 
-type shimmerTickMsg struct{}
+type shimmerTickMsg time.Time
 
-func shimmerTick() tea.Cmd {
-	return tea.Tick(120*time.Millisecond, func(time.Time) tea.Msg { return shimmerTickMsg{} })
+// Keep a single timer across submissions, reconnects and approval pauses.
+func (m *conversationTUI) scheduleShimmer(cmd tea.Cmd) tea.Cmd {
+	if m.state != "running" && !m.startPending && m.state != "awaiting_approval" {
+		m.shimmerStart = time.Time{}
+		m.shimmerPhase = 0
+		return cmd
+	}
+	if m.shimmerStart.IsZero() {
+		m.shimmerStart = time.Now()
+	}
+	if m.hasPendingApproval() || m.state == "awaiting_approval" || m.ui.HasInspection() || m.ui.HasPicker() || m.ui.TranscriptSelectionInProgress() || m.ui.Width < 10 || m.ui.Height < 3 {
+		return cmd
+	}
+	if m.shimmerPending {
+		return cmd
+	}
+	m.shimmerPending = true
+	return tea.Batch(cmd, tea.Tick(60*time.Millisecond, func(now time.Time) tea.Msg { return shimmerTickMsg(now) }))
 }
 
 func (m *conversationTUI) Init() tea.Cmd {
 	m.ensureUIModel()
+	cmd := m.loadGitBranch()
 	if m.conversation != "" {
-		return tea.Batch(textarea.Blink, m.loadGitBranch(), m.watchEvent(), m.watchPermission(), shimmerTick())
+		cmd = tea.Batch(cmd, m.watchEvent(), m.watchPermission())
 	}
-	return tea.Batch(textarea.Blink, m.loadGitBranch())
+	return m.scheduleShimmer(cmd)
 }
 
 func (m *conversationTUI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	m.ensureUIModel()
-	switch msg := msg.(type) {
-	case shimmerTickMsg:
-		if m.state != "running" {
-			return m, nil
+	if tick, ok := msg.(shimmerTickMsg); ok {
+		m.shimmerPending = false
+		if !m.shimmerStart.IsZero() {
+			m.shimmerPhase = int(max(0, time.Time(tick).Sub(m.shimmerStart)) / (60 * time.Millisecond))
 		}
-		m.shimmerPhase = (m.shimmerPhase + 1) % 9
-		return m, shimmerTick()
+		return m, m.scheduleShimmer(nil)
+	}
+	model, cmd := m.update(msg)
+	return model, m.scheduleShimmer(cmd)
+}
+
+func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
 	case linkOpenedMsg:
 		if msg.err != nil {
 			m.errorText = "Could not open link: " + msg.err.Error()
@@ -731,6 +757,8 @@ func (m *conversationTUI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case conversationStartedMsg:
+		interrupt := m.interruptOnStart
+		m.interruptOnStart = false
 		if msg.err != nil {
 			m.startPending = false
 			m.errorText = msg.err.Error()
@@ -750,6 +778,9 @@ func (m *conversationTUI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.conversation = msg.result.ConversationID
 		m.state = "running"
 		cmds := []tea.Cmd{m.syncConversation(), m.watchPermission()}
+		if interrupt {
+			cmds = append(cmds, m.interruptTurn())
+		}
 		cmds = append(cmds, m.submitNextPendingStart())
 		return m, tea.Batch(cmds...)
 	case conversationSubmittedMsg:
@@ -983,6 +1014,15 @@ func (m *conversationTUI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			_, cmd := m.ui.Update(msg)
 			return m, cmd
 		}
+		if msg.String() == "esc" && m.ui.Composer.CompletionKind() == "" {
+			if m.startPending {
+				m.interruptOnStart = true
+				return m, nil
+			}
+			if m.state == "running" {
+				return m, m.interruptTurn()
+			}
+		}
 		_, cmd := m.ui.Update(msg)
 		return m, cmd
 	case tea.PasteMsg:
@@ -1009,6 +1049,9 @@ func (m *conversationTUI) handlePromptInput(input string) tea.Cmd {
 	m.pickerGeneration++
 	if text == "/status" {
 		body := m.policyView().Status(strconv.QuoteToGraphic(m.startParams.Model), strconv.QuoteToGraphic(m.workspace), m.standalone)
+		if m.outputIncomplete {
+			body += "\nHistory: Some live activity may be missing from the saved transcript."
+		}
 		m.appendBlock(TranscriptBlock{Kind: BlockSystemStatus, Role: "system", Body: body, CreatedAt: time.Now()})
 		return nil
 	}
@@ -1125,11 +1168,9 @@ func (m *conversationTUI) View() tea.View {
 	width, height := max(1, m.ui.Width), max(1, m.ui.Height)
 	emergency := width < 40 || height < 12
 	standard := width >= 80 && height >= 24
-	var header []string
-	welcomeScreen := !m.ui.HasPicker() && !m.ui.HasInspection() && !m.hasPendingApproval() &&
-		len(m.ui.Transcript.Blocks) == 0 && m.ui.StreamingText() == "" && m.state != "running"
-	if !emergency && !welcomeScreen {
-		header = m.headerLines(standard)
+	m.ui.State = m.state
+	if m.startPending {
+		m.ui.State = "running"
 	}
 	footer := m.renderBottom(emergency, standard)
 	status := "Connected"
@@ -1139,15 +1180,8 @@ func (m *conversationTUI) View() tea.View {
 	if m.errorText != "" {
 		status = "Needs attention"
 	}
-	m.ui.SetScreenContent(tui.ScreenContent{Header: header, Footer: footer, WelcomeStatus: status, Version: tui.BuildVersion()})
+	m.ui.SetScreenContent(tui.ScreenContent{Footer: footer, WelcomeStatus: status, Version: tui.BuildVersion()})
 	return m.ui.View()
-}
-
-func (m *conversationTUI) headerLines(standard bool) []string {
-	return tui.RenderHeader(tui.Header{
-		Width: m.ui.Width, Model: terminalText(m.startParams.Model), Workspace: terminalText(m.workspace),
-		GitBranch: terminalText(m.gitBranch), State: terminalText(m.state), Standard: standard,
-	})
 }
 
 func (m *conversationTUI) policyView() tui.PolicyView {
@@ -1176,12 +1210,12 @@ func (m *conversationTUI) renderBottom(emergency, standard bool) []string {
 		renderedError = errStyle.Render(terminalText(m.errorText))
 	}
 	return tui.RenderFooter(tui.Footer{
-		Policy: m.policyView(), ShimmerPhase: m.shimmerPhase,
+		Policy: m.policyView(), ShimmerPhase: m.shimmerPhase, ElapsedSeconds: m.shimmerPhase * 60 / 1000,
 		Width: m.ui.Width, Height: m.ui.Height, Emergency: emergency, Standard: standard,
 		PendingApproval: m.hasPendingApproval(), ApprovalView: approvalView, ApprovalKeys: approvalKeys,
 		Queued: queued, Steering: steering, Error: renderedError, Notice: terminalText(m.noticeText),
 		HasError: m.errorText != "", Completion: m.completionLines(), Composer: composer,
-		State: m.state, Standalone: m.standalone, TranscriptFocused: m.ui.TranscriptFocused,
+		State: m.ui.State, Model: terminalText(m.startParams.Model), Workspace: terminalText(m.workspace),
 	})
 }
 
@@ -1514,7 +1548,7 @@ func (m *conversationTUI) loadSync(result *protocol.ConversationSyncResult) {
 			}
 		}
 		for _, block := range m.ui.Transcript.Blocks {
-			if block.Kind == BlockActivityGroup {
+			if block.Kind == BlockActivityGroup && block.Work == nil {
 				cachedGroups[transcriptActivityKey(block.TurnID, block.Step)] = block
 				continue
 			}
@@ -1567,14 +1601,15 @@ func (m *conversationTUI) loadSync(result *protocol.ConversationSyncResult) {
 	m.lastSequence = result.EventWatermark
 	restoredBlocks := make([]TranscriptBlock, 0, len(result.Transcript))
 	m.queued, m.steers = nil, nil
-	if result.OutputIncomplete {
-		m.noticeText = "Restored saved history; some live activity details may be missing."
-	} else {
-		m.noticeText = ""
-	}
+	m.outputIncomplete = result.OutputIncomplete
+	m.noticeText = ""
 	// Replace the canonical blocks together so recovery keeps the reading offset.
 	usedActivitySteps := make(map[string]bool)
 	for _, entry := range result.Transcript {
+		createdAt, _ := time.Parse(time.RFC3339Nano, entry.CreatedAt)
+		if createdAt.IsZero() {
+			createdAt = time.Now()
+		}
 		if entry.Role == "user" {
 			restoredBlocks = append(restoredBlocks, TranscriptBlock{
 				ID:        newConversationID("block"),
@@ -1583,7 +1618,7 @@ func (m *conversationTUI) loadSync(result *protocol.ConversationSyncResult) {
 				Role:      "user",
 				Header:    "You",
 				Body:      entry.Content,
-				CreatedAt: time.Now(),
+				CreatedAt: createdAt,
 			})
 			if entry.Status == string(persistence.SubmissionQueued) {
 				m.queued = append(m.queued, entry.Content)
@@ -1601,7 +1636,7 @@ func (m *conversationTUI) loadSync(result *protocol.ConversationSyncResult) {
 					Role:      "assistant",
 					Header:    "Buddy",
 					Body:      entry.Content,
-					CreatedAt: time.Now(),
+					CreatedAt: createdAt,
 				})
 			}
 			key := transcriptActivityKey(entry.TurnID, entry.StepNumber)
@@ -1623,8 +1658,27 @@ func (m *conversationTUI) loadSync(result *protocol.ConversationSyncResult) {
 			ID: newConversationID("status"), Kind: BlockSystemStatus, Body: "Previous turn interrupted.", CreatedAt: time.Now(),
 		})
 	}
-	_, _ = m.ui.Update(tui.Event{Kind: tui.EventSnapshot, Blocks: restoredBlocks})
+	_, _ = m.ui.Update(tui.Event{Kind: tui.EventSnapshot, Blocks: tui.FoldTurns(restoredBlocks, restoredTurnTimings(result.Turns))})
 	m.syncUIRenderState()
+}
+
+func restoredTurnTimings(turns []protocol.ConversationTurnState) map[string]tui.TurnTiming {
+	timings := make(map[string]tui.TurnTiming)
+	for _, turn := range turns {
+		if turn.TurnID == "" || turn.FinishedAt == "" {
+			continue
+		}
+		startedAt, startErr := time.Parse(time.RFC3339Nano, turn.StartedAt)
+		finishedAt, finishErr := time.Parse(time.RFC3339Nano, turn.FinishedAt)
+		if startErr != nil || finishErr != nil {
+			continue
+		}
+		timings[turn.TurnID] = tui.TurnTiming{
+			StartedAt: startedAt, FinishedAt: finishedAt,
+			Failed: turn.Status == string(persistence.StatusFailed) || turn.Status == string(persistence.StatusInterrupted),
+		}
+	}
+	return timings
 }
 
 func transcriptActivityKey(turnID string, step int) string {
@@ -1752,13 +1806,6 @@ func (m *conversationTUI) viewportOverhead() int {
 	width, height := max(1, m.ui.Width), max(1, m.ui.Height)
 	emergency := width < 40 || height < 12
 	standard := width >= 80 && height >= 24
-	headerHeight := 0
-	if !emergency {
-		headerHeight = 1
-		if standard {
-			headerHeight = 2
-		}
-	}
 	composerHeight := max(1, m.ui.Composer.Editor.Height())
 	if standard && width >= 40 {
 		composerHeight += 2
@@ -1767,27 +1814,23 @@ func (m *conversationTUI) viewportOverhead() int {
 	if !emergency {
 		footerHeight = 1
 	}
-	overhead := headerHeight + footerHeight
-	if m.hasPendingApproval() && emergency {
+	if (m.state == "running" || m.startPending) && width >= 10 && height >= 3 {
+		footerHeight += 2
+	}
+	overhead := footerHeight
+	if m.hasPendingApproval() {
 		if height <= 1 {
 			return 1
 		}
 		modalHeight := min(max(2, height/2), max(2, height))
 		return lipgloss.Height(m.ui.ApprovalView(modalHeight))
 	}
-	if !m.hasPendingApproval() || !emergency {
-		overhead += composerHeight
+	overhead += composerHeight
+	if m.noticeText != "" {
+		overhead++
 	}
 	if len(m.queued)+len(m.steers)+len(m.pendingStart) > 0 {
 		overhead++
-	}
-	if m.hasPendingApproval() {
-		if height <= 1 {
-			overhead++
-		} else {
-			modalHeight := min(max(2, height/2), max(2, height))
-			overhead += lipgloss.Height(m.ui.ApprovalView(modalHeight))
-		}
 	}
 	if m.errorText != "" {
 		overhead++
@@ -2080,7 +2123,7 @@ func conversationResumeParams(workspace, conversationID string, start protocol.C
 }
 
 func readConversationSnapshot(cl conversationAPI, conversationID string) (*protocol.ConversationSyncResult, error) {
-	result, err := cl.SyncConversation(protocol.ConversationSyncParams{ConversationID: conversationID, PageSize: 100, OmitTurns: true})
+	result, err := cl.SyncConversation(protocol.ConversationSyncParams{ConversationID: conversationID, PageSize: 100})
 	if err != nil {
 		return nil, err
 	}
@@ -2149,6 +2192,7 @@ func buildConversationStartParams(f *cmdutil.Factory) (protocol.ConversationStar
 			workspace = cfg.WorkspaceDir
 		}
 		params.Model, params.MaxSteps = cfg.Model, cfg.MaxSteps
+		params.MaxStepsSet = true
 		params.MaxContextTokens, params.MaxOutputChars = cfg.MaxContextTokens, cfg.MaxOutputChars
 		params.WorkingTailSize = cfg.WorkingTailSize
 		reasoning := cfg.ReasoningEffort

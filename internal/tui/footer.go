@@ -2,6 +2,9 @@ package tui
 
 import (
 	"fmt"
+	"math"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"charm.land/lipgloss/v2"
@@ -22,9 +25,9 @@ type Footer struct {
 	Completion                 []string
 	Composer                   string
 	State                      string
-	Standalone                 bool
-	TranscriptFocused          bool
+	Model, Workspace           string
 	ShimmerPhase               int
+	ElapsedSeconds             int
 }
 
 // RenderFooter lays out status, approvals, completions, and the composer.
@@ -37,11 +40,11 @@ func RenderFooter(f Footer) []string {
 			}
 			return fitFooterRows(strings.Split(f.ApprovalView, "\n"), f.Height)
 		}
-		rows = append(rows, strings.Split(f.ApprovalView, "\n")...)
-		f.Completion = nil
-		if len(rows)+strings.Count(f.Composer, "\n")+8 > f.Height {
-			f.Composer = ""
+		rows = strings.Split(f.ApprovalView, "\n")
+		if f.Error != "" && len(rows) < f.Height {
+			rows = append(rows, f.Error)
 		}
+		return fitFooterRows(rows, f.Height)
 	}
 	if f.Queued+f.Steering > 0 {
 		rows = append(rows, mutedStyle.Render(fmt.Sprintf("%d queued · %d steering", f.Queued, f.Steering)))
@@ -56,50 +59,69 @@ func RenderFooter(f Footer) []string {
 	if f.Height <= 0 {
 		return rows
 	}
-	if !f.PendingApproval || !f.Emergency {
-		input := f.Composer
-		if f.PendingApproval {
-			input = mutedStyle.Render(input)
+	if f.State == "running" && f.Width >= 10 && f.Height >= 3 {
+		elapsed := fmt.Sprintf("%ds", f.ElapsedSeconds)
+		if f.ElapsedSeconds >= 60 {
+			elapsed = fmt.Sprintf("%dm %02ds", f.ElapsedSeconds/60, f.ElapsedSeconds%60)
 		}
-		if f.Standard {
-			rows = append(rows, mutedStyle.Render(strings.Repeat("─", max(1, f.Width))))
-		}
-		rows = append(rows, strings.Split(input, "\n")...)
-		if summary := f.Policy.summary(f.Width); !f.Emergency && summary != "" && len(rows)+2 <= f.Height {
-			rows = append(rows, mutedStyle.Render(summary))
-		} else if f.Standard {
-			rows = append(rows, mutedStyle.Render(strings.Repeat("─", max(1, f.Width))))
-		}
+		status := "• " + renderShimmer("Working", f.ShimmerPhase) + mutedStyle.Render(" ("+elapsed+" · esc to interrupt)")
+		rows = append(rows, ansi.Truncate(status, f.Width, "…"), "")
 	}
+	input := f.Composer
+	if f.Width >= 4 {
+		style := chatStyle.Width(f.Width)
+		if f.Standard {
+			style = style.Padding(1, 0)
+		}
+		input = style.Render(input)
+	}
+	rows = append(rows, strings.Split(input, "\n")...)
 	if !f.Emergency {
-		connection := "Connected"
-		if f.Standalone {
-			connection = "Standalone"
-		}
-		if f.HasError {
-			connection = "Needs attention"
-		}
-		footer := lipgloss.NewStyle().Foreground(ThemeColor("#387E61", "#78B99A")).Render("● "+connection) + "  " + mutedStyle.Render("? shortcuts · / commands")
-		if f.State == "running" {
-			footer = lipgloss.NewStyle().Foreground(ThemeColor("#387E61", "#78B99A")).Render("● "+connection) + "  " + renderShimmer("Working…", f.ShimmerPhase) + "  " + mutedStyle.Render("/interrupt · Ctrl+C detach")
-			if f.Standalone {
-				footer = strings.ReplaceAll(footer, "Ctrl+C detach", "Ctrl+C stop")
-			}
-		} else if f.Standard {
-			extra := "Enter send · Shift+Enter newline · Alt+C copy last · drag select/copy · Ctrl+C detach"
-			if f.Standalone {
-				extra = strings.ReplaceAll(extra, "Ctrl+C detach", "Ctrl+C stop")
-			}
-			footer += mutedStyle.Render("  " + extra)
-		}
-		if f.PendingApproval {
-			footer = "Approval · " + f.ApprovalKeys
-		} else if f.Standard && f.TranscriptFocused {
-			footer = "Transcript · ↑/↓ select · Enter inspect · PgUp/PgDn scroll · F6 composer"
-		}
-		rows = append(rows, mutedStyle.Render(ansi.Truncate(footer, max(1, f.Width), "…")))
+		rows = append(rows, statusLine(f))
 	}
 	return fitFooterRows(rows, max(1, f.Height))
+}
+
+func statusLine(f Footer) string {
+	dot := ThemeColor("#23744D", "#78C79D")
+	if f.State == "running" || f.State == "restoring" || f.State == "awaiting_approval" {
+		dot = ThemeColor("#916400", "#EFC36E")
+	}
+	red := ThemeColor("#B42336", "#FF8088")
+	if f.HasError || f.State == "failed" {
+		dot = red
+	}
+	model := strings.Join(strings.Fields(cleanText(f.Model)), " ")
+	if model == "" {
+		model = "default"
+	}
+	dir := strings.NewReplacer("\n", " ", "\t", " ").Replace(cleanText(f.Workspace))
+	if dir == "" {
+		dir = "."
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" && (dir == home || strings.HasPrefix(dir, home+string(filepath.Separator))) {
+		dir = "~" + strings.TrimPrefix(dir, home)
+	}
+	mode := f.Policy.Approval
+	color := ThemeColor("#2366A2", "#91BFFF")
+	switch mode {
+	case "yolo":
+		color = red
+	case "never":
+		mode = "read-only"
+	case "always", "":
+		mode = "ask"
+	case "on-request":
+		color = ThemeColor("#946100", "#EFC36E")
+	}
+	sep := mutedStyle.Render(" · ")
+	budget := max(1, f.Width-2-6-ansi.StringWidth(mode))
+	if ansi.StringWidth(model)+ansi.StringWidth(dir) > budget {
+		dir = filepath.Base(dir)
+	}
+	model = ansi.Truncate(model, max(1, budget-min(8, ansi.StringWidth(dir))), "…")
+	dir = ansi.Truncate(dir, max(1, budget-ansi.StringWidth(model)), "…")
+	return lipgloss.NewStyle().Foreground(dot).Render("●") + " " + lipgloss.NewStyle().Bold(true).Foreground(ThemeColor("#785320", "#F5DEAF")).Render(model) + sep + lipgloss.NewStyle().Foreground(ThemeColor("#397237", "#A3DFA0")).Render(dir) + sep + lipgloss.NewStyle().Bold(true).Foreground(color).Render(mode)
 }
 
 func fitFooterRows(rows []string, height int) []string {
@@ -114,17 +136,22 @@ func fitFooterRows(rows []string, height int) []string {
 
 // renderShimmer adds a small moving highlight to the active status label.
 func renderShimmer(text string, phase int) string {
-	base := lipgloss.NewStyle().Bold(true).Foreground(ThemeColor("#A94721", "#EFA276"))
-	highlight := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#FFF1C2"))
+	shades := []lipgloss.Style{}
+	for _, pair := range [][2]string{{"#111827", "#FFFFFF"}, {"#253247", "#E4EBF5"}, {"#404E61", "#C7D3E4"}, {"#58677A", "#AAB9CE"}, {"#707C8B", "#8996A8"}} {
+		shades = append(shades, lipgloss.NewStyle().Bold(true).Foreground(ThemeColor(pair[0], pair[1])))
+	}
 	runes := []rune(text)
+	center := float64(phase%32)*float64(len(runes)+8)/32 - 4
 	var out strings.Builder
-	for i, r := range runes {
-		distance := (i - phase + len(runes)) % len(runes)
-		if distance < 2 {
-			out.WriteString(highlight.Render(string(r)))
-		} else {
-			out.WriteString(base.Render(string(r)))
+	for i := 0; i < len(runes); {
+		shade := func(j int) int { return min(len(shades)-1, int(math.Abs(float64(j)-center)*1.5)) }
+		level := shade(i)
+		j := i + 1
+		for j < len(runes) && shade(j) == level {
+			j++
 		}
+		out.WriteString(shades[level].Render(string(runes[i:j])))
+		i = j
 	}
 	return out.String()
 }

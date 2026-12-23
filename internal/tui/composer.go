@@ -1,13 +1,13 @@
 package tui
 
 import (
+	"math"
 	"os"
 	"strings"
 
 	"charm.land/bubbles/v2/key"
 	"charm.land/bubbles/v2/textarea"
 	tea "charm.land/bubbletea/v2"
-	"github.com/charmbracelet/x/ansi"
 )
 
 // Composer owns prompt editing, history navigation, and inline completion.
@@ -29,8 +29,19 @@ func NewComposer(history *InputHistoryRing) *Composer {
 	input := textarea.New()
 	input.ShowLineNumbers = false
 	input.Placeholder = "Ask Buddy anything…"
-	input.SetHeight(1)
-	input.SetStyles(textarea.DefaultStyles(true))
+	// Let the editor grow before it scrolls. Keep the draft limit independent
+	// of the number of rows available on screen.
+	input.DynamicHeight = true
+	input.MaxContentHeight = math.MaxInt
+	styles := textarea.DefaultStyles(!isLightTerminal())
+	styles.Cursor.Blink = false
+	styles.Focused.EndOfBuffer = chatStyle
+	styles.Focused.Text = chatStyle
+	styles.Focused.CursorLine = chatStyle
+	styles.Focused.Prompt = chatStyle
+	styles.Focused.Placeholder = chatStyle.Foreground(ThemeColor("#596675", "#AAB5C5"))
+	styles.Blurred = styles.Focused
+	input.SetStyles(styles)
 	input.Prompt = "› "
 	input.SetVirtualCursor(true)
 	input.KeyMap.InsertNewline = key.NewBinding(key.WithKeys("shift+enter"), key.WithHelp("shift+enter", "new line"))
@@ -42,24 +53,26 @@ func NewComposer(history *InputHistoryRing) *Composer {
 
 // Resize updates the editor width and bounds its height to the terminal.
 func (c *Composer) Resize(width, terminalHeight int) {
-	c.Editor.SetWidth(max(1, width-4))
-	maxRows := 5
+	width = max(1, width)
+	gutter := min(2, width-1)
+	c.Editor.SetPromptFunc(gutter, func(info textarea.PromptInfo) string {
+		if info.LineNumber == 0 && gutter > 0 {
+			return "›" + strings.Repeat(" ", gutter-1)
+		}
+		return strings.Repeat(" ", gutter)
+	})
+
+	maxRows := min(12, terminalHeight/3)
 	if width < 80 || terminalHeight < 24 {
 		maxRows = 3
 	}
-	if width < 40 || terminalHeight < 12 {
+	if terminalHeight < 12 {
 		maxRows = 1
+	} else if width < 40 {
+		maxRows = 2
 	}
-	rows := 1
-	if strings.TrimSpace(c.Editor.Value()) != "" {
-		editorWidth := max(1, c.Editor.Width())
-		rows = 0
-		for _, line := range strings.Split(c.Editor.Value(), "\n") {
-			rows += max(1, (ansi.StringWidth(line)+editorWidth-1)/editorWidth)
-		}
-		rows = min(maxRows, max(1, rows))
-	}
-	c.Editor.SetHeight(rows)
+	c.Editor.MaxHeight = maxRows
+	c.Editor.SetWidth(max(1, width-1))
 }
 
 // SetValue replaces the draft, moves the cursor to its end, and resizes.

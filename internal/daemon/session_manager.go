@@ -119,7 +119,7 @@ func conversationRestoreParams(workspace, dbPath string, record *persistence.Ses
 	return protocol.SessionStartParams{
 		Policy: supplied.Policy, Task: record.Task, WorkspaceDir: workspace, DBPath: dbPath, Model: profile.Model, BaseURL: profile.BaseURL,
 		APIType: profile.APIType, APIKey: key, CredentialSource: profile.CredentialSource,
-		ReasoningEffort: &effort, MaxSteps: profile.MaxSteps, MaxContextTokens: profile.MaxContextTokens,
+		ReasoningEffort: &effort, MaxSteps: profile.MaxSteps, MaxStepsSet: true, MaxContextTokens: profile.MaxContextTokens,
 		MaxOutputChars: profile.MaxOutputChars, WorkingTailSize: profile.WorkingTailSize,
 		MCPConfig: supplied.MCPConfig, Env: supplied.Env,
 	}, profile, blocked
@@ -346,7 +346,7 @@ func (sm *SessionManager) StartConversation(ctx context.Context, params protocol
 	conversationID := generateWorkerID("conv")
 	startParams := protocol.SessionStartParams{
 		Policy: params.Policy, Task: params.Prompt, WorkspaceDir: requestedWorkspace, Model: params.Model,
-		ReasoningEffort: params.ReasoningEffort, MaxSteps: params.MaxSteps,
+		ReasoningEffort: params.ReasoningEffort, MaxSteps: params.MaxSteps, MaxStepsSet: params.MaxStepsSet,
 		MaxContextTokens: params.MaxContextTokens, MaxOutputChars: params.MaxOutputChars,
 		WorkingTailSize: params.WorkingTailSize, BaseURL: params.BaseURL, APIKey: params.APIKey,
 		APIType: params.APIType, MCPConfig: params.MCPConfig, DBPath: params.DBPath, Env: params.Env,

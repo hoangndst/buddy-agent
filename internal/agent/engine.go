@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"strings"
 	"time"
@@ -311,7 +312,7 @@ func NewEngine(
 	handler EventHandler,
 	opts ...EngineOption,
 ) *Engine {
-	if maxSteps <= 0 {
+	if maxSteps < 0 {
 		maxSteps = 30
 	}
 	if handler == nil {
@@ -504,7 +505,7 @@ func (e *Engine) RunConversationTurn(
 		}
 		return "", err
 	}
-	return e.executeLoop(ctx, sessionID, conversationTurnID, session, startStep, startStep+stepBudget-1, initialUsage)
+	return e.executeLoop(ctx, sessionID, conversationTurnID, session, startStep, lastStep(startStep, stepBudget), initialUsage)
 }
 
 // Resume restores an interrupted or failed session from persistence and continues execution.
@@ -642,8 +643,8 @@ func (e *Engine) Resume(ctx context.Context, sessionID string, maxStepsOverride 
 
 	totalMaxSteps := sessionRec.MaxSteps
 	if maxStepsOverride > 0 {
-		totalMaxSteps = startStep - 1 + maxStepsOverride
-	} else if startStep > totalMaxSteps {
+		totalMaxSteps = lastStep(startStep, maxStepsOverride)
+	} else if totalMaxSteps > 0 && startStep > totalMaxSteps {
 		totalMaxSteps = startStep + 10
 	}
 
@@ -672,6 +673,17 @@ func (e *Engine) Resume(ctx context.Context, sessionID string, maxStepsOverride 
 	}
 
 	return e.executeLoop(ctx, sessionRec.ID, "", session, startStep, totalMaxSteps, sessionRec.TokenUsage)
+}
+
+// A zero budget has no end step, even when continuing a saved conversation.
+func lastStep(start, budget int) int {
+	if budget == 0 {
+		return 0
+	}
+	if budget > math.MaxInt-(start-1) {
+		return math.MaxInt
+	}
+	return start - 1 + budget
 }
 
 func (e *Engine) executeLoop(
@@ -712,7 +724,8 @@ func (e *Engine) executeLoop(
 		}
 	}()
 
-	for step := startStep; step <= totalMaxSteps; step++ {
+	var guard stallGuard
+	for step := startStep; totalMaxSteps == 0 || step <= totalMaxSteps; step++ {
 		session.SetCurrentStep(step)
 		select {
 		case <-ctx.Done():
@@ -1121,6 +1134,15 @@ func (e *Engine) executeLoop(
 		}
 		if toolAuthorizationErr != nil {
 			return "", toolAuthorizationErr
+		}
+
+		if totalMaxSteps == 0 && guard.observe(genResp.ToolCalls, toolResults) {
+			err := errors.New("stopped because the same tool calls returned identical results repeatedly without progress")
+			e.eventHandler(Event{Type: EventError, Step: step, Error: err})
+			if e.store != nil && sessionID != "" {
+				_ = e.store.UpdateSessionStatus(ctx, sessionID, persistence.StatusFailed, step, getBillingUsage(), err.Error())
+			}
+			return "", err
 		}
 
 		// Watermark check: execute staged micro-pruning or macro-distillation

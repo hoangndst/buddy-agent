@@ -28,22 +28,23 @@ const (
 // TranscriptBlock is the canonical UI transcript entry. Body keeps source text
 // so it can be reflowed after terminal resize and copied without presentation codes.
 type TranscriptBlock struct {
-	ID        string
-	TurnID    string
-	ParentID  string
-	GroupID   string
-	Step      int
-	Kind      BlockKind
-	Role      string
-	Header    string
-	Body      string
-	Streaming bool
-	Collapsed bool
-	Completed bool
+	Work              *TurnTiming
+	ID                string
+	TurnID            string
+	ParentID          string
+	GroupID           string
+	Step              int
+	Kind              BlockKind
+	Role              string
+	Header            string
+	Body              string
+	Streaming         bool
+	Collapsed         bool
+	Completed         bool
 	OmittedActivities int
-	Depth     int
-	CreatedAt time.Time
-	Activity  *Activity
+	Depth             int
+	CreatedAt         time.Time
+	Activity          *Activity
 }
 
 // Activity contains only allowlisted presentation data for a tool invocation.

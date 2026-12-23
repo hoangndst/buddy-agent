@@ -28,6 +28,7 @@ import (
 	core "github.com/hoangndst/buddy-agent/internal/mcp"
 	"github.com/hoangndst/buddy-agent/internal/memory"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
+	"github.com/hoangndst/buddy-agent/internal/policy"
 	"github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
 	"github.com/spf13/cobra"
@@ -49,6 +50,7 @@ func NewRootCmd(source *cmdutil.Factory) *cobra.Command {
 	var standalone bool
 	var socketPath string
 	var continueConversation bool
+	var yolo bool
 
 	rootCmd := &cobra.Command{
 		Use:   "buddy [task]",
@@ -77,11 +79,23 @@ three-partition context memory compaction, and Model Context Protocol (MCP) inte
 	rootCmd.PersistentFlags().BoolVar(&standalone, "standalone", false, "Run tasks and conversations in-process without the background daemon")
 	rootCmd.PersistentFlags().StringVar(&socketPath, "socket", "", "Path to the Unix domain socket")
 	rootCmd.Flags().BoolVar(&continueConversation, "continue", false, "Continue the latest conversation in the current workspace")
+	rootCmd.PersistentFlags().BoolVar(&yolo, "yolo", false, "Run with full host access and no tool approval prompts")
 
 	rootCmd.PersistentFlags().StringVar(&f.Policy.Sandbox, "sandbox", f.Policy.Sandbox, "Tool filesystem policy (read-only, workspace-write, full-access)")
 	rootCmd.PersistentFlags().StringVar(&f.Policy.Approval, "approval", f.Policy.Approval, "Tool approval (always, on-request, never)")
 	rootCmd.PersistentFlags().StringVar(&f.Policy.Network, "network", f.Policy.Network, "Tool network access (disabled, enabled)")
 	rootCmd.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
+		if yolo {
+			for _, flag := range []string{"sandbox", "approval", "network"} {
+				if cmd.Flags().Changed(flag) {
+					return fmt.Errorf("--yolo cannot be combined with --%s", flag)
+				}
+			}
+			if cmd != rootCmd {
+				return fmt.Errorf("--yolo is available only for buddy tasks and chat")
+			}
+			f.Policy = policy.Policy{Sandbox: "full-access", Approval: "yolo", Network: "enabled"}
+		}
 		for _, flag := range []string{"sandbox", "approval", "network"} {
 			if cmd.Flags().Changed(flag) {
 				if cmd != rootCmd && cmd.Name() != "resume" {
@@ -91,6 +105,9 @@ three-partition context memory compaction, and Model Context Protocol (MCP) inte
 					return fmt.Errorf("--%s cannot be empty", flag)
 				}
 			}
+		}
+		if cmd.Flags().Changed("approval") && f.Policy.Approval == "yolo" {
+			return fmt.Errorf("--approval yolo is reserved for --yolo")
 		}
 		return f.Policy.Validate()
 	}
@@ -410,6 +427,7 @@ func runTaskWithConnector(ctx context.Context, f *cmdutil.Factory, args []string
 				WorkspaceDir:     workspaceDir,
 				Model:            model,
 				MaxSteps:         maxSteps,
+				MaxStepsSet:      cfg != nil,
 				MaxContextTokens: maxContextTokens,
 				MaxOutputChars:   maxOutputChars,
 				WorkingTailSize:  workingTailSize,

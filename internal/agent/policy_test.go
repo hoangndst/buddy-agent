@@ -52,3 +52,21 @@ func TestUnrestrictedShellRejectedByRestrictedEngine(t *testing.T) {
 		t.Fatal("unrestricted shell allowed")
 	}
 }
+
+func TestYoloBypassesPromptOnlyWithFullAccess(t *testing.T) {
+	p := policy.Policy{Sandbox: "full-access", Approval: "yolo", Network: "enabled"}
+	reg := tools.NewRegistry(1000)
+	reg.Register(tools.NewBashTool(t.TempDir(), 0, tools.WithShellPolicy(p)))
+	e := NewEngine(nil, "test", 1, reg, nil, nil, WithExecutionPolicy(p))
+	e.SetToolInterceptor(func(context.Context, string, json.RawMessage) (bool, json.RawMessage, error) {
+		t.Fatal("unexpected approval in yolo mode")
+		return false, nil, nil
+	})
+	if ok, _, err := e.toolInterceptor(t.Context(), "bash", json.RawMessage(`{"command":"pwd"}`)); !ok || err != nil {
+		t.Fatalf("allowed=%v err=%v", ok, err)
+	}
+	p.Network = "disabled"
+	if p.Validate() == nil {
+		t.Fatal("accepted incompatible policy")
+	}
+}

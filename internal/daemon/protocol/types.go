@@ -79,6 +79,7 @@ type SessionStartParams struct {
 	Model            string        `json:"model,omitempty"`
 	ReasoningEffort  *string       `json:"reasoning_effort,omitempty"`
 	MaxSteps         int           `json:"max_steps,omitempty"`
+	MaxStepsSet      bool          `json:"max_steps_set,omitempty"` // Distinguish an uncapped client from an omitted budget.
 	MaxContextTokens int           `json:"max_context_tokens,omitempty"`
 	MaxOutputChars   int           `json:"max_output_chars,omitempty"`
 	WorkingTailSize  int           `json:"working_tail_size,omitempty"`
@@ -108,6 +109,7 @@ type ConversationStartParams struct {
 	Model            string        `json:"model,omitempty"`
 	ReasoningEffort  *string       `json:"reasoning_effort,omitempty"`
 	MaxSteps         int           `json:"max_steps,omitempty"`
+	MaxStepsSet      bool          `json:"max_steps_set,omitempty"` // Distinguish an uncapped client from an omitted budget.
 	MaxContextTokens int           `json:"max_context_tokens,omitempty"`
 	MaxOutputChars   int           `json:"max_output_chars,omitempty"`
 	WorkingTailSize  int           `json:"working_tail_size,omitempty"`

@@ -431,7 +431,7 @@ func TestConversationPromptSubmissionThroughRealPTY(t *testing.T) {
 func TestConversationBashApprovalDeniedThroughRealPTY(t *testing.T) {
 	child := startPTYChild(t, "approval")
 	child.waitOutput(t, "echo pty-approval")
-	child.waitOutput(t, "3 Deny")
+	child.waitOutput(t, "3. Deny")
 	child.writeInput(t, "3")
 	response := child.waitReport(t, "permission-response", nil)
 	want := "pty-request:" + string(protocol.DecisionDeny) + ":pty-conversation:pty-turn"
@@ -480,7 +480,7 @@ func TestTerminalToolApprovalPTY(t *testing.T) {
 
 func TestPolicyStatusThroughRealPTY(t *testing.T) {
 	child := startPTYChild(t, "conversation")
-	child.waitOutput(t, "full-access")
+	child.waitOutput(t, "ask")
 	child.writeInput(t, "/status\r")
 	child.waitOutput(t, "Session status")
 	child.waitOutput(t, "Host shell")

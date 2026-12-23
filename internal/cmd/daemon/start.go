@@ -197,7 +197,7 @@ func buildEngineForSession(
 		model = params.Model
 	}
 	maxSteps := cfg.MaxSteps
-	if params.MaxSteps > 0 {
+	if params.MaxSteps > 0 || (params.MaxStepsSet && params.MaxSteps == 0) {
 		maxSteps = params.MaxSteps
 	}
 	effort := cfg.ReasoningEffort

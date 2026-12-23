@@ -27,13 +27,16 @@ func (p Policy) Defaults() Policy {
 // Validate rejects unsupported settings.
 func (p Policy) Validate() error {
 	p = p.Defaults()
+	if p.Approval == "yolo" && (p.Sandbox != "full-access" || p.Network != "enabled") {
+		return fmt.Errorf("yolo requires full-access sandbox and enabled network")
+	}
 	switch p.Sandbox {
 	case "read-only", "workspace-write", "full-access":
 	default:
 		return fmt.Errorf("invalid sandbox %q (read-only, workspace-write, full-access)", p.Sandbox)
 	}
 	switch p.Approval {
-	case "always", "on-request", "never":
+	case "always", "on-request", "never", "yolo":
 	default:
 		return fmt.Errorf("invalid approval %q (always, on-request, never)", p.Approval)
 	}
@@ -50,4 +53,10 @@ func (p Policy) Validate() error {
 func (p Policy) ExternalTools() bool {
 	p = p.Defaults()
 	return p.Validate() == nil && p.Sandbox == "full-access" && p.Network == "enabled" && p.Approval != "never"
+}
+
+// FullAccess reports whether tool calls bypass approval while retaining host access.
+func (p Policy) FullAccess() bool {
+	p = p.Defaults()
+	return p.Approval == "yolo" && p.Sandbox == "full-access" && p.Network == "enabled"
 }

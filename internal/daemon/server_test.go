@@ -255,7 +255,7 @@ func TestSessionManager_StartConversationAndQueueSubmissions(t *testing.T) {
 			t.Fatal(err)
 		}
 		git("add", "dirty.txt")
-		git("commit", "-qm", "base")
+		git("commit", "--no-gpg-sign", "-qm", "base")
 		if err := os.WriteFile(filepath.Join(workspace, "dirty.txt"), []byte("pre-existing change\n"), 0600); err != nil {
 			t.Fatal(err)
 		}
