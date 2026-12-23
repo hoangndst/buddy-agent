@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/hoangndst/buddy-agent/internal/execenv"
@@ -106,7 +107,7 @@ func (b *BashTool) Parameters() any {
 	}
 }
 
-// ParseBashCommand accepts a lowercase command field and rejects unknown JSON fields.
+// ParseBashCommand extracts a command string and ignores unrelated model metadata fields.
 func ParseBashCommand(raw json.RawMessage) (string, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	token, err := dec.Token()
@@ -121,8 +122,18 @@ func ParseBashCommand(raw json.RawMessage) (string, error) {
 			return "", err
 		}
 		key, ok := token.(string)
-		if !ok || key != "command" {
-			return "", fmt.Errorf("unexpected bash argument field %q", key)
+		if !ok {
+			return "", errors.New("bash argument field name must be a string")
+		}
+		if key != "command" {
+			if strings.EqualFold(key, "command") {
+				return "", fmt.Errorf("ambiguous bash command field %q", key)
+			}
+			var ignored json.RawMessage
+			if err := dec.Decode(&ignored); err != nil {
+				return "", err
+			}
+			continue
 		}
 		var value any
 		if err := dec.Decode(&value); err != nil {

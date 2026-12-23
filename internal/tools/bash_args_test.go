@@ -23,7 +23,6 @@ func (r *captureBashRunner) Run(_ context.Context, opts subprocess.ExecutionOpti
 func TestParseBashCommandRequiresOneUnambiguousField(t *testing.T) {
 	for _, raw := range []string{
 		`{"command":"git status","Command":"touch /tmp/unapproved"}`,
-		`{"command":"git status","extra":true}`,
 		`{"command":1}`,
 		`{"command":"git status"} {}`,
 		`{}`,
@@ -37,6 +36,8 @@ func TestParseBashCommandRequiresOneUnambiguousField(t *testing.T) {
 		t.Fatalf("ParseBashCommand = %q, %v", got, err)
 	}
 	for _, tc := range []struct{ raw, want string }{
+		{`{"command":"git status","description":"inspect repository"}`, "git status"},
+		{`{"timeout":10,"command":"git status","metadata":{"source":"model"}}`, "git status"},
 		{`{"command":"git status","command":"git status"}`, "git status"},
 		{`{"command":"first","command":"second"}`, "second"},
 	} {
