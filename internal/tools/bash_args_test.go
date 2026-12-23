@@ -37,6 +37,11 @@ func TestParseBashCommandRequiresOneUnambiguousField(t *testing.T) {
 	if got, err := ParseBashCommand(json.RawMessage(`{"command":"git status"}`)); err != nil || got != "git status" {
 		t.Fatalf("ParseBashCommand = %q, %v", got, err)
 	}
+	for _, raw := range []string{`{"command":"git status","command":"git status"}`} {
+		if got, err := ParseBashCommand(json.RawMessage(raw)); err != nil || got != "git status" {
+			t.Fatalf("repeated identical command = %q, %v", got, err)
+		}
+	}
 }
 
 func TestBashToolRejectsAmbiguousArgumentsBeforeExecution(t *testing.T) {

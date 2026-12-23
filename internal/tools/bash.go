@@ -106,7 +106,7 @@ func (b *BashTool) Parameters() any {
 	}
 }
 
-// ParseBashCommand accepts exactly one lowercase command field and rejects ambiguous JSON.
+// ParseBashCommand accepts a lowercase command field and rejects conflicting or unknown JSON fields.
 func ParseBashCommand(raw json.RawMessage) (string, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	token, err := dec.Token()
@@ -124,18 +124,18 @@ func ParseBashCommand(raw json.RawMessage) (string, error) {
 		if !ok || key != "command" {
 			return "", fmt.Errorf("unexpected bash argument field %q", key)
 		}
-		if commandSeen {
-			return "", errors.New("duplicate bash command field")
-		}
 		var value any
 		if err := dec.Decode(&value); err != nil {
 			return "", err
 		}
-		var okString bool
-		command, okString = value.(string)
+		text, okString := value.(string)
 		if !okString {
 			return "", errors.New("bash command field must be a string")
 		}
+		if commandSeen && command != text {
+			return "", errors.New("conflicting duplicate bash command fields")
+		}
+		command = text
 		commandSeen = true
 	}
 	closing, err := dec.Token()
