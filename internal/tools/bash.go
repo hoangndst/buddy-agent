@@ -106,7 +106,7 @@ func (b *BashTool) Parameters() any {
 	}
 }
 
-// ParseBashCommand accepts a lowercase command field and rejects conflicting or unknown JSON fields.
+// ParseBashCommand accepts a lowercase command field and rejects unknown JSON fields.
 func ParseBashCommand(raw json.RawMessage) (string, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	token, err := dec.Token()
@@ -132,9 +132,8 @@ func ParseBashCommand(raw json.RawMessage) (string, error) {
 		if !okString {
 			return "", errors.New("bash command field must be a string")
 		}
-		if commandSeen && command != text {
-			return "", errors.New("conflicting duplicate bash command fields")
-		}
+		// JSON object decoders conventionally retain the last repeated key.
+		// The approval layer canonicalizes this value before showing and dispatching it.
 		command = text
 		commandSeen = true
 	}

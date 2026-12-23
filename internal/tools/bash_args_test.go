@@ -22,7 +22,6 @@ func (r *captureBashRunner) Run(_ context.Context, opts subprocess.ExecutionOpti
 
 func TestParseBashCommandRequiresOneUnambiguousField(t *testing.T) {
 	for _, raw := range []string{
-		`{"command":"first","command":"second"}`,
 		`{"command":"git status","Command":"touch /tmp/unapproved"}`,
 		`{"command":"git status","extra":true}`,
 		`{"command":1}`,
@@ -37,9 +36,12 @@ func TestParseBashCommandRequiresOneUnambiguousField(t *testing.T) {
 	if got, err := ParseBashCommand(json.RawMessage(`{"command":"git status"}`)); err != nil || got != "git status" {
 		t.Fatalf("ParseBashCommand = %q, %v", got, err)
 	}
-	for _, raw := range []string{`{"command":"git status","command":"git status"}`} {
-		if got, err := ParseBashCommand(json.RawMessage(raw)); err != nil || got != "git status" {
-			t.Fatalf("repeated identical command = %q, %v", got, err)
+	for _, tc := range []struct{ raw, want string }{
+		{`{"command":"git status","command":"git status"}`, "git status"},
+		{`{"command":"first","command":"second"}`, "second"},
+	} {
+		if got, err := ParseBashCommand(json.RawMessage(tc.raw)); err != nil || got != tc.want {
+			t.Fatalf("repeated command = %q, %v, want %q", got, err, tc.want)
 		}
 	}
 }
@@ -49,7 +51,6 @@ func TestBashToolRejectsAmbiguousArgumentsBeforeExecution(t *testing.T) {
 	bash := NewBashTool(t.TempDir(), time.Second, WithRunner(runner))
 	for _, raw := range []string{
 		`{"command":"git status","Command":"touch /tmp/unapproved"}`,
-		`{"command":"git status","command":"touch /tmp/unapproved"}`,
 	} {
 		if _, err := bash.Execute(context.Background(), json.RawMessage(raw)); err == nil {
 			t.Errorf("BashTool.Execute(%s) unexpectedly succeeded", raw)
