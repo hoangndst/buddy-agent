@@ -180,6 +180,7 @@ func TestLinuxSandboxRejectsNestedMount(t *testing.T) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bubblewrap, "--unshare-all", "--unshare-user", "--disable-userns",
 		"--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+		"--tmpfs", "/tmp", "--setenv", "TMPDIR", "/tmp", "--unsetenv", "GOCOVERDIR",
 		"--proc", "/proc", "--dev", "/dev", "--tmpfs", "/workspace", "--tmpfs", "/workspace/nested",
 		"--ro-bind", binary, "/check", "--setenv", "BUDDY_TEST_NESTED_MOUNT", "1",
 		"--", "/check", "-test.run=^TestLinuxSandboxRejectsNestedMount$")

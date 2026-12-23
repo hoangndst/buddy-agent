@@ -71,7 +71,7 @@ func TestCLIRestrictedShellUnavailableDoesNotFallBackToHost(t *testing.T) {
 		}
 		args := append(base, "--ro-bind", mask, "/usr/bin/bwrap", "--ro-bind", self, "/check",
 			"--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
-			"--setenv", "TMPDIR", "/tmp", "--setenv", "HOME", "/tmp", "--setenv", "BUDDY_MASKED_LAUNCHER", "1",
+			"--unsetenv", "GOCOVERDIR", "--setenv", "TMPDIR", "/tmp", "--setenv", "HOME", "/tmp", "--setenv", "BUDDY_MASKED_LAUNCHER", "1",
 			"--chdir", "/tmp", "--", "/check", "-test.run=^TestCLIRestrictedShellUnavailableDoesNotFallBackToHost$")
 		if out, err := exec.CommandContext(ctx, "/usr/bin/bwrap", args...).CombinedOutput(); err != nil {
 			t.Fatalf("CLI without launcher: %v %s", err, out)
