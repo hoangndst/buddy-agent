@@ -109,9 +109,10 @@ func parseTableRow(line string) ([]string, bool) {
 			for i+n < len(line) && line[i+n] == '`' {
 				n++
 			}
-			if codeTicks == 0 {
+			switch codeTicks {
+			case 0:
 				codeTicks = n
-			} else if codeTicks == n {
+			case n:
 				codeTicks = 0
 			}
 			b.WriteString(line[i : i+n])
