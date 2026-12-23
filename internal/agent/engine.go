@@ -14,6 +14,7 @@ import (
 	"github.com/hoangndst/buddy-agent/internal/history"
 	"github.com/hoangndst/buddy-agent/internal/memory"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
+	"github.com/hoangndst/buddy-agent/internal/policy"
 	"github.com/hoangndst/buddy-agent/internal/tools"
 	"github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
@@ -194,6 +195,7 @@ type Engine struct {
 	registry                 *tools.Registry
 	memoryMgr                *memory.Manager
 	eventHandler             EventHandler
+	policy                   policy.Policy
 	toolInterceptor          ToolInterceptor
 	store                    persistence.Store
 	workspaceDir             string
@@ -221,6 +223,7 @@ func (e *Engine) SetConversationBoundaryHook(hook func(context.Context, string, 
 
 // SetToolInterceptor installs the tool authorization callback on this engine and its subagent tool.
 func (e *Engine) SetToolInterceptor(interceptor ToolInterceptor) {
+	interceptor = e.authorize(interceptor)
 	e.toolInterceptor = interceptor
 	if e.registry != nil {
 		if tool, ok := e.registry.Get("invoke_subagent"); ok {
@@ -958,6 +961,12 @@ func (e *Engine) executeLoop(
 					args = modifiedArgs
 					tc.Arguments = string(modifiedArgs)
 				}
+			}
+			// An approval may race cancellation, including a child deadline.
+			if err := ctx.Err(); err != nil {
+				toolAuthorizationErr = err
+				genResp.ToolCalls = genResp.ToolCalls[:i]
+				break
 			}
 			activityTurnID := conversationTurnID
 			if activityTurnID == "" {

@@ -2,7 +2,6 @@
 package cmd
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -10,6 +9,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -24,10 +24,10 @@ import (
 	sessioncmd "github.com/hoangndst/buddy-agent/internal/cmd/session"
 	"github.com/hoangndst/buddy-agent/internal/cmdutil"
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
+	"github.com/hoangndst/buddy-agent/internal/execenv"
 	core "github.com/hoangndst/buddy-agent/internal/mcp"
 	"github.com/hoangndst/buddy-agent/internal/memory"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
-	"github.com/hoangndst/buddy-agent/internal/tools"
 	"github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
 	"github.com/spf13/cobra"
@@ -42,7 +42,10 @@ var (
 )
 
 // NewRootCmd constructs the primary buddy-agent root command tree.
-func NewRootCmd(f *cmdutil.Factory) *cobra.Command {
+func NewRootCmd(source *cmdutil.Factory) *cobra.Command {
+	local := *source
+	local.Policy = source.Policy.Defaults()
+	f := &local
 	var standalone bool
 	var socketPath string
 	var continueConversation bool
@@ -74,6 +77,23 @@ three-partition context memory compaction, and Model Context Protocol (MCP) inte
 	rootCmd.PersistentFlags().BoolVar(&standalone, "standalone", false, "Run tasks and conversations in-process without the background daemon")
 	rootCmd.PersistentFlags().StringVar(&socketPath, "socket", "", "Path to the Unix domain socket")
 	rootCmd.Flags().BoolVar(&continueConversation, "continue", false, "Continue the latest conversation in the current workspace")
+
+	rootCmd.PersistentFlags().StringVar(&f.Policy.Sandbox, "sandbox", f.Policy.Sandbox, "Tool filesystem policy (read-only, workspace-write, full-access)")
+	rootCmd.PersistentFlags().StringVar(&f.Policy.Approval, "approval", f.Policy.Approval, "Tool approval (always, on-request, never)")
+	rootCmd.PersistentFlags().StringVar(&f.Policy.Network, "network", f.Policy.Network, "Tool network access (disabled, enabled)")
+	rootCmd.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
+		for _, flag := range []string{"sandbox", "approval", "network"} {
+			if cmd.Flags().Changed(flag) {
+				if cmd != rootCmd && cmd.Name() != "resume" {
+					return fmt.Errorf("--%s applies only to new tasks and conversation or session starts", flag)
+				}
+				if cmd.Flags().Lookup(flag).Value.String() == "" {
+					return fmt.Errorf("--%s cannot be empty", flag)
+				}
+			}
+		}
+		return f.Policy.Validate()
+	}
 
 	rootCmd.AddCommand(mcpcmd.NewCmdMCP(f))
 	rootCmd.AddCommand(doc.NewCmdDoc(f))
@@ -131,7 +151,7 @@ func absolutizePATHEntries(env []string, baseDir string) ([]string, error) {
 		return nil, err
 	}
 
-	resolved := append([]string(nil), env...)
+	resolved := slices.Clone(env)
 	for i, envVar := range resolved {
 		key, value, ok := strings.Cut(envVar, "=")
 		if !ok || key != "PATH" && (runtime.GOOS != "windows" || !strings.EqualFold(key, "PATH")) {
@@ -153,6 +173,9 @@ func absolutizePATHEntries(env []string, baseDir string) ([]string, error) {
 }
 
 func setupEngine(ctx context.Context, f *cmdutil.Factory) (*agent.Engine, func(), error) {
+	if err := f.Policy.Validate(); err != nil {
+		return nil, nil, err
+	}
 	cfg, err := f.ConfigLoader()
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to load configuration: %w", err)
@@ -181,31 +204,25 @@ func setupEngine(ctx context.Context, f *cmdutil.Factory) (*agent.Engine, func()
 
 	// Initialize Memory & Native Tools
 	memMgr := memory.NewManager(cfg.WorkspaceDir)
-	reg := tools.NewRegistry(cfg.MaxOutputChars)
 
 	var callerEnv []string
 	if f.Environ != nil {
-		callerEnv = f.Environ()
+		callerEnv = execenv.Filter(f.Environ())
 	}
-	var bashOpts []tools.BashToolOption
-	bashOpts = append(bashOpts, tools.WithMaxOutputBytes(cfg.MaxOutputChars))
-	if len(callerEnv) > 0 {
-		bashOpts = append(bashOpts, tools.WithEnv(callerEnv))
-	}
-	reg.Register(tools.NewBashTool(cfg.WorkspaceDir, 60*time.Second, bashOpts...))
-	reg.Register(tools.NewReadFileTool(cfg.WorkspaceDir))
-	reg.Register(tools.NewListDirectoryTool(cfg.WorkspaceDir))
-	reg.Register(tools.NewSearchFilesTool(cfg.WorkspaceDir))
-	reg.Register(tools.NewWriteFileTool(cfg.WorkspaceDir))
-	reg.Register(tools.NewEditFileTool(cfg.WorkspaceDir))
-	reg.Register(tools.NewSaveMemoryTool(memMgr))
-	reg.Register(tools.NewCreateSkillTool(memMgr))
+	reg := cmdutil.NativeTools(f.Policy, cfg.WorkspaceDir, cfg.MaxOutputChars, callerEnv, memMgr)
 
 	// Initialize MCP Client Engine and discover tools
 	cleanupFunc := func() {}
-	wd, _ := f.WorkDir()
+	wd := cfg.WorkspaceDir
+	if wd == "" {
+		wd, _ = f.WorkDir()
+	}
 	home, _ := f.UserHome()
-	mcpCfg, mcpErr := f.MCPConfigLoader(wd, home)
+	var mcpCfg *core.Config
+	var mcpErr error
+	if f.Policy.ExternalTools() && f.MCPConfigLoader != nil {
+		mcpCfg, mcpErr = f.MCPConfigLoader(wd, home)
+	}
 	if mcpErr == nil && mcpCfg != nil && len(mcpCfg.MCPServers) > 0 {
 		mcpMgr := f.NewClientManager(mcpCfg, callerEnv)
 		_ = mcpMgr.StartAll(ctx)
@@ -292,7 +309,9 @@ func setupEngine(ctx context.Context, f *cmdutil.Factory) (*agent.Engine, func()
 		IsLocal:          cfg.IsLocal,
 		MaxContextTokens: cfg.MaxContextTokens,
 	})
-	reg.Register(subTool)
+	if f.Policy.Defaults().Approval != "never" {
+		reg.Register(subTool)
+	}
 
 	engine := agent.NewEngine(
 		prov,
@@ -306,6 +325,8 @@ func setupEngine(ctx context.Context, f *cmdutil.Factory) (*agent.Engine, func()
 		agent.WithIsLocal(cfg.IsLocal),
 		agent.WithReasoningEffort(cfg.ReasoningEffort),
 		agent.WithStore(store),
+		agent.WithExecutionPolicy(f.Policy),
+		agent.WithToolInterceptor(localToolApproval(f.IOStreams)),
 		agent.WithWorkspaceDir(cfg.WorkspaceDir),
 	)
 
@@ -313,10 +334,14 @@ func setupEngine(ctx context.Context, f *cmdutil.Factory) (*agent.Engine, func()
 }
 
 func runTask(ctx context.Context, f *cmdutil.Factory, args []string, standalone bool, socketPath string) error {
+	return runTaskWithConnector(ctx, f, args, standalone, socketPath, client.ConnectOrSpawn)
+}
+
+func runTaskWithConnector(ctx context.Context, f *cmdutil.Factory, args []string, standalone bool, socketPath string, connect func(string) (*client.Client, error)) error {
 	task := strings.Join(args, " ")
 	if !standalone {
 		// Attempt to execute via background daemon
-		cl, err := client.ConnectOrSpawn(socketPath)
+		cl, err := connect(socketPath)
 		if err == nil {
 			defer func() { _ = cl.Close() }()
 			cfg, _ := f.ConfigLoader()
@@ -356,13 +381,13 @@ func runTask(ctx context.Context, f *cmdutil.Factory, args []string, standalone 
 				effectiveDir, _ = f.WorkDir()
 			}
 			var mcpCfg *core.Config
-			if f.MCPConfigLoader != nil {
+			if f.Policy.ExternalTools() && f.MCPConfigLoader != nil {
 				home, _ := f.UserHome()
 				mcpCfg, _ = f.MCPConfigLoader(effectiveDir, home)
 			}
 			var callerEnv []string
 			if f.Environ != nil {
-				callerEnv = f.Environ()
+				callerEnv = execenv.Filter(f.Environ())
 			}
 			callerDir := ""
 			if f.WorkDir != nil {
@@ -380,6 +405,7 @@ func runTask(ctx context.Context, f *cmdutil.Factory, args []string, standalone 
 				return fmt.Errorf("failed to resolve caller PATH entries: %w", err)
 			}
 			sessionID, startErr := cl.StartSession(protocol.SessionStartParams{
+				Policy:           f.Policy,
 				Task:             task,
 				WorkspaceDir:     workspaceDir,
 				Model:            model,
@@ -418,21 +444,13 @@ func runTask(ctx context.Context, f *cmdutil.Factory, args []string, standalone 
 }
 
 func streamClientEvents(ctx context.Context, f *cmdutil.Factory, cl *client.Client, sessionID string) error {
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
-
-	inputScanner := bufio.NewScanner(f.IOStreams.In)
+	ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 	permCh := cl.Permissions()
 	eventsCh := cl.Events()
 
 	for {
 		select {
-		case <-sigCh:
-			_, _ = fmt.Fprintf(f.IOStreams.Out, "\nDetaching from session %s. Task continues in background.\nRun 'buddy attach %s' to reconnect.\n", sessionID, sessionID)
-			_ = cl.DetachSession(sessionID)
-			return nil
-
 		case <-ctx.Done():
 			_, _ = fmt.Fprintf(f.IOStreams.Out, "\nDetaching from session %s. Task continues in background.\nRun 'buddy attach %s' to reconnect.\n", sessionID, sessionID)
 			_ = cl.DetachSession(sessionID)
@@ -443,16 +461,13 @@ func streamClientEvents(ctx context.Context, f *cmdutil.Factory, cl *client.Clie
 				permCh = nil
 				continue
 			}
-			_, _ = fmt.Fprintf(f.IOStreams.Out, "\n%s Tool %s requests permission with arguments: %+v\nAllow? [y/N]: ",
-				toolStyle.Render("⚡ [PERMISSION REQUIRED]"), req.Tool, req.Arguments)
-			decision := "deny"
-			if inputScanner.Scan() {
-				text := strings.TrimSpace(strings.ToLower(inputScanner.Text()))
-				if text == "y" || text == "yes" {
-					decision = "allow"
-				}
+			decision := terminalDecision(ctx, f.IOStreams, req.Tool, req.Arguments)
+			if ctx.Err() != nil {
+				continue
 			}
-			_ = cl.RespondPermission(req.RequestID, decision)
+			if err := cl.RespondPermission(req.RequestID, string(decision)); err != nil {
+				return fmt.Errorf("respond to tool approval: %w", err)
+			}
 
 		case evt, ok := <-eventsCh:
 			if !ok {

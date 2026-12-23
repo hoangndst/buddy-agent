@@ -20,8 +20,10 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/creack/pty"
+	"github.com/hoangndst/buddy-agent/internal/client"
 	"github.com/hoangndst/buddy-agent/internal/cmdutil"
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
+	"github.com/hoangndst/buddy-agent/internal/policy"
 	"github.com/hoangndst/buddy-agent/internal/tui"
 	"golang.org/x/term"
 )
@@ -116,12 +118,25 @@ func (w *failAfterAltPTYWriter) Write(p []byte) (int, error) {
 type ptyConversationAPI struct{ conversationAPITestDouble }
 
 func (ptyConversationAPI) Capabilities() (*protocol.DaemonCapabilitiesResult, error) {
-	return &protocol.DaemonCapabilitiesResult{Methods: []string{
+	return &protocol.DaemonCapabilitiesResult{ExecutionPolicy: true, Methods: []string{
 		protocol.MethodConversationStart, protocol.MethodConversationResume,
 		protocol.MethodConversationSubmit, protocol.MethodConversationSync,
 		protocol.MethodConversationList, protocol.MethodConversationWorkspaces,
 		protocol.MethodTurnInterrupt,
 	}}, nil
+}
+
+type ptyApprovalAPI struct {
+	ptyConversationAPI
+	requests chan protocol.PermissionRequestNotification
+}
+
+func (a *ptyApprovalAPI) PermissionRequests() <-chan protocol.PermissionRequestNotification {
+	return a.requests
+}
+func (a *ptyApprovalAPI) RespondConversationPermissionParams(params protocol.PermissionRespondParams) error {
+	reportPTY(ptyReport{Type: "permission-response", Value: params.RequestID + ":" + string(params.Decision) + ":" + params.ConversationID + ":" + params.TurnID})
+	return nil
 }
 
 func (ptyConversationAPI) ResumeConversation(protocol.ConversationResumeParams) (*protocol.ConversationResumeResult, error) {
@@ -180,6 +195,26 @@ func TestConversationTUIPTYChild(t *testing.T) {
 	case "conversation":
 		factory := &cmdutil.Factory{IOStreams: &cmdutil.IOStreams{In: os.Stdin, Out: os.Stdout, ErrOut: io.Discard}}
 		runErr = runConversationTUIWithAPI(ctx, factory, &ptyConversationAPI{}, protocol.ConversationStartParams{Model: "pty-test"}, ".", true, false)
+	case "approval":
+		factory := &cmdutil.Factory{IOStreams: &cmdutil.IOStreams{In: os.Stdin, Out: os.Stdout, ErrOut: io.Discard}}
+		api := &ptyApprovalAPI{requests: make(chan protocol.PermissionRequestNotification, 1)}
+		api.requests <- protocol.PermissionRequestNotification{RequestID: "pty-request", SessionID: "pty-session", ConversationID: "pty-conversation", TurnID: "pty-turn", Tool: "bash", Arguments: map[string]any{"command": "echo pty-approval"}}
+		runErr = runConversationTUIWithAPI(ctx, factory, api, protocol.ConversationStartParams{Model: "pty-test"}, ".", true, false)
+	case "daemon-approval":
+		factory := &cmdutil.Factory{IOStreams: &cmdutil.IOStreams{In: os.Stdin, Out: os.Stdout, ErrOut: io.Discard}}
+		api, err := client.Connect(os.Getenv("BUDDY_TEST_SOCKET"))
+		if err != nil {
+			runErr = err
+			break
+		}
+		params := protocol.ConversationStartParams{
+			StartID: "pty-start", SubmissionID: "pty-submission", Prompt: "make the marker",
+			WorkspaceDir: os.Getenv("BUDDY_TEST_WORKSPACE"), Model: "pty-scripted",
+			DBPath: os.Getenv("BUDDY_TEST_DB"),
+			Policy: policy.Policy{Sandbox: "full-access", Approval: "on-request", Network: "enabled"},
+		}
+		runErr = runConversationTUIWithAPI(ctx, factory, api, params, params.WorkspaceDir, false, false)
+		_ = api.Close()
 	default:
 		t.Fatalf("unknown PTY scenario %q", scenario)
 	}
@@ -206,6 +241,10 @@ type ptyChild struct {
 }
 
 func startPTYChild(t *testing.T, scenario string) *ptyChild {
+	return startPTYChildWithEnv(t, scenario, nil)
+}
+
+func startPTYChildWithEnv(t *testing.T, scenario string, extraEnv map[string]string) *ptyChild {
 	t.Helper()
 	executable, err := os.Executable()
 	if err != nil {
@@ -221,6 +260,9 @@ func startPTYChild(t *testing.T, scenario string) *ptyChild {
 	}
 	cmd := exec.Command(executable, "-test.run=^TestConversationTUIPTYChild$")
 	cmd.Env = append(os.Environ(), ptyHelperEnv+"="+scenario, "BUDDY_HISTORY_FILE="+t.TempDir()+"/history.jsonl")
+	for key, value := range extraEnv {
+		cmd.Env = append(cmd.Env, key+"="+value)
+	}
 	cmd.ExtraFiles = []*os.File{statusW, controlR}
 	master, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: 80, Rows: 24})
 	_ = statusW.Close()
@@ -386,5 +428,65 @@ func TestConversationPromptSubmissionThroughRealPTY(t *testing.T) {
 	}
 }
 
+func TestConversationBashApprovalDeniedThroughRealPTY(t *testing.T) {
+	child := startPTYChild(t, "approval")
+	child.waitOutput(t, "echo pty-approval")
+	child.waitOutput(t, "3 Deny")
+	child.writeInput(t, "3")
+	response := child.waitReport(t, "permission-response", nil)
+	want := "pty-request:" + string(protocol.DecisionDeny) + ":pty-conversation:pty-turn"
+	if response.Value != want {
+		t.Fatalf("permission response = %q, want %q", response.Value, want)
+	}
+	child.writeInput(t, string([]byte{3}))
+	done := child.waitReport(t, "done", nil)
+	if done.Error != "" || !done.Restored {
+		t.Fatalf("conversation TUI did not exit cleanly: %+v", done)
+	}
+}
+
 var _ conversationAPI = (*ptyConversationAPI)(nil)
 var _ tea.Model = ptyProbeModel{}
+
+func TestTerminalToolApprovalPTY(t *testing.T) {
+	for _, reply := range []string{"yes\n", "n\n", ""} {
+		master, slave, err := pty.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = master.Close() }()
+		defer func() { _ = slave.Close() }()
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		result := make(chan protocol.PermissionDecision, 1)
+		go func() {
+			result <- terminalDecision(ctx, &cmdutil.IOStreams{In: slave, Out: slave}, "bash", map[string]any{"command": "echo test"})
+		}()
+		if reply == "" {
+			cancel()
+		} else if _, err := master.WriteString(reply); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case decision := <-result:
+			if (decision == protocol.DecisionAllowOnce) != (reply == "yes\n") {
+				t.Fatalf("reply %q got %v", reply, decision)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("approval prompt blocked")
+		}
+	}
+}
+
+func TestPolicyStatusThroughRealPTY(t *testing.T) {
+	child := startPTYChild(t, "conversation")
+	child.waitOutput(t, "full-access")
+	child.writeInput(t, "/status\r")
+	child.waitOutput(t, "Session status")
+	child.waitOutput(t, "Host shell")
+	child.writeInput(t, string([]byte{3}))
+	done := child.waitReport(t, "done", nil)
+	if done.Error != "" || !done.Restored {
+		t.Fatalf("terminal cleanup: %+v", done)
+	}
+}

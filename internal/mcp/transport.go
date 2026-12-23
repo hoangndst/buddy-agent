@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hoangndst/buddy-agent/internal/execenv"
 	"github.com/hoangndst/buddy-agent/internal/tools/subprocess"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -159,10 +160,10 @@ func buildStdioCommand(srv ServerConfig, baseEnv ...[]string) (*exec.Cmd, subpro
 	}
 
 	var initialEnv []string
-	if len(baseEnv) > 0 && baseEnv[0] != nil {
-		initialEnv = baseEnv[0]
+	if len(baseEnv) > 0 {
+		initialEnv = execenv.Filter(baseEnv[0])
 	} else {
-		initialEnv = os.Environ()
+		initialEnv = execenv.Filter(nil)
 	}
 
 	// Merge environment: start with base environment, override with srv.Env
@@ -217,7 +218,8 @@ func buildStdioCommand(srv ServerConfig, baseEnv ...[]string) (*exec.Cmd, subpro
 		cmd.Dir = srv.Cwd
 	}
 
-	var mergedEnv []string
+	// A nil Cmd.Env silently restores the full process environment.
+	mergedEnv := make([]string, 0, len(envMap))
 	for k, v := range envMap {
 		mergedEnv = append(mergedEnv, fmt.Sprintf("%s=%s", k, v))
 	}
@@ -245,9 +247,8 @@ type SupervisedCommandTransport struct {
 }
 
 // NewStdioTransport creates a supervised stdio command transport with optional base environment merging.
-// When baseEnv is provided and non-nil, it starts with baseEnv instead of os.Environ(),
-// overlaying srv.Env onto it (preserving explicit server-level overrides). If baseEnv
-// is not provided or nil, it falls back to os.Environ().
+// The base environment (current process if omitted or nil) is filtered
+// before applying explicit server overrides.
 func NewStdioTransport(srv ServerConfig, baseEnv ...[]string) (*SupervisedCommandTransport, error) {
 	cmd, sup, stderrBuf, err := buildStdioCommand(srv, baseEnv...)
 	if err != nil {

@@ -3,10 +3,12 @@ package tools
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -72,8 +74,13 @@ func (r *ReadFileTool) Execute(_ context.Context, raw json.RawMessage) (string, 
 	if err != nil {
 		return "", err
 	}
+	root, err := os.OpenRoot(r.workspace)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = root.Close() }()
 
-	info, err := os.Stat(targetPath)
+	info, err := root.Stat(targetPath)
 	if err != nil {
 		return "", fmt.Errorf("failed to open file: %w", err)
 	}
@@ -81,7 +88,10 @@ func (r *ReadFileTool) Execute(_ context.Context, raw json.RawMessage) (string, 
 		return fmt.Sprintf("Path %q is a directory. Use list_directory to inspect its contents.", input.Path), nil
 	}
 
-	file, err := os.Open(targetPath)
+	if !info.Mode().IsRegular() {
+		return "", errors.New("expected a regular file")
+	}
+	file, err := root.Open(targetPath)
 	if err != nil {
 		return "", fmt.Errorf("failed to open file: %w", err)
 	}
@@ -186,13 +196,18 @@ func (w *WriteFileTool) Execute(_ context.Context, raw json.RawMessage) (string,
 	if err != nil {
 		return "", err
 	}
+	root, err := os.OpenRoot(w.workspace)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = root.Close() }()
 
 	dir := filepath.Dir(targetPath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := root.MkdirAll(dir, 0755); err != nil {
 		return "", fmt.Errorf("failed to create directory: %w", err)
 	}
 
-	if err := os.WriteFile(targetPath, []byte(input.Content), 0644); err != nil {
+	if err := replaceFile(root, targetPath, []byte(input.Content)); err != nil {
 		return "", fmt.Errorf("failed to write file: %w", err)
 	}
 
@@ -262,8 +277,20 @@ func (e *EditFileTool) Execute(_ context.Context, raw json.RawMessage) (string, 
 	if err != nil {
 		return "", err
 	}
+	root, err := os.OpenRoot(e.workspace)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = root.Close() }()
 
-	data, err := os.ReadFile(targetPath)
+	info, err := root.Lstat(targetPath)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", errors.New("expected a regular file")
+	}
+	data, err := root.ReadFile(targetPath)
 	if err != nil {
 		return "", fmt.Errorf("failed to read file: %w", err)
 	}
@@ -274,7 +301,7 @@ func (e *EditFileTool) Execute(_ context.Context, raw json.RawMessage) (string, 
 	}
 
 	newContent := strings.Replace(content, input.Target, input.Replacement, 1)
-	if err := os.WriteFile(targetPath, []byte(newContent), 0644); err != nil {
+	if err := replaceFile(root, targetPath, []byte(newContent)); err != nil {
 		return "", fmt.Errorf("failed to save edited file: %w", err)
 	}
 
@@ -333,8 +360,13 @@ func (l *ListDirectoryTool) Execute(_ context.Context, raw json.RawMessage) (str
 	if err != nil {
 		return "", err
 	}
+	root, err := os.OpenRoot(l.workspace)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = root.Close() }()
 
-	entries, err := os.ReadDir(targetPath)
+	entries, err := fs.ReadDir(root.FS(), filepath.ToSlash(targetPath))
 	if err != nil {
 		return "", fmt.Errorf("failed to read directory: %w", err)
 	}
@@ -426,19 +458,23 @@ func (s *SearchFilesTool) Execute(_ context.Context, raw json.RawMessage) (strin
 	if err != nil {
 		return "", err
 	}
+	root, err := os.OpenRoot(s.workspace)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = root.Close() }()
 
-	absWorkspace, _ := filepath.Abs(s.workspace)
-	cleanStart := filepath.Clean(startPath)
+	cleanStart := filepath.ToSlash(startPath)
 	var sb strings.Builder
 	count := 0
 
-	walkErr := filepath.Walk(startPath, func(path string, info os.FileInfo, err error) error {
+	walkErr := fs.WalkDir(root.FS(), cleanStart, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil || count >= maxResults {
 			return nil
 		}
-		if info.IsDir() {
-			if filepath.Clean(path) != cleanStart {
-				name := info.Name()
+		if entry.IsDir() {
+			if path != cleanStart {
+				name := entry.Name()
 				if strings.HasPrefix(name, ".") || name == "node_modules" || name == "vendor" || name == "bin" {
 					return filepath.SkipDir
 				}
@@ -446,12 +482,13 @@ func (s *SearchFilesTool) Execute(_ context.Context, raw json.RawMessage) (strin
 			return nil
 		}
 		// Skip binary files or large files > 2MB
-		if info.Size() > 2*1024*1024 || info.Size() == 0 {
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() || info.Size() > 2*1024*1024 || info.Size() == 0 {
 			return nil
 		}
 
-		relPath, _ := filepath.Rel(absWorkspace, path)
-		f, err := os.Open(path)
+		relPath := filepath.FromSlash(path)
+		f, err := root.Open(relPath)
 		if err != nil {
 			return nil
 		}
@@ -551,9 +588,38 @@ func resolvePath(workspace, path string) (string, error) {
 	}
 
 	rel, err := filepath.Rel(absWorkspace, target)
-	if err != nil || strings.HasPrefix(rel, "..") || rel == ".." {
+	if err != nil || !filepath.IsLocal(rel) {
 		return "", fmt.Errorf("access denied: path %q is outside workspace directory", path)
 	}
 
-	return target, nil
+	return rel, nil
+}
+
+// Replace within the root rather than truncating a potentially hard-linked inode.
+func replaceFile(root *os.Root, path string, data []byte) error {
+	mode := os.FileMode(0644)
+	info, err := root.Lstat(path)
+	if err == nil {
+		if !info.Mode().IsRegular() {
+			return errors.New("expected a regular file")
+		}
+		mode = info.Mode().Perm()
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	name := filepath.Join(filepath.Dir(path), ".buddy-write-"+rand.Text())
+	tmp, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Remove(name) }()
+	_, writeErr := tmp.Write(data)
+	closeErr := tmp.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return root.Rename(name, path)
 }

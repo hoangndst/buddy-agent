@@ -47,6 +47,24 @@ jobs:
       - name: Run unit tests with race detection
         run: go test -v -race -covermode=atomic -coverprofile=coverage.out ./...
 
+  platform-policy:
+    name: Native policy checks (${{ matrix.runner }})
+    strategy:
+      matrix:
+        runner: [macos-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+      - name: Check daemon identity, recovery and MCP permissions
+        run: |
+          umask 002
+          go test -count=1 ./internal/daemon/security ./internal/daemon ./internal/client ./internal/mcp ./internal/cmd/daemon \
+            -run 'PeerCredentials|SocketManager|PolicyRecovery|Trust|RevokedMCP'
+
   build:
     name: Build Binaries
     runs-on: ubuntu-latest

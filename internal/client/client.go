@@ -14,6 +14,8 @@ import (
 
 	"github.com/hoangndst/buddy-agent/internal/daemon"
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
+	"github.com/hoangndst/buddy-agent/internal/daemon/security"
+	"github.com/hoangndst/buddy-agent/internal/policy"
 )
 
 // Client coordinates communication with a local buddy-agent background daemon over Unix domain socket.
@@ -33,6 +35,8 @@ type Client struct {
 	closed                atomic.Bool
 }
 
+var errUntrustedDaemon = errors.New("cannot verify daemon identity")
+
 // Connect attempts to establish a connection to an active daemon at sockPath.
 func Connect(sockPath string) (*Client, error) {
 	if sockPath == "" {
@@ -42,6 +46,11 @@ func Connect(sockPath string) (*Client, error) {
 	conn, err := net.DialTimeout("unix", sockPath, 200*time.Millisecond)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to daemon at %s: %w", sockPath, err)
+	}
+
+	if err := security.VerifyPeerCredentials(conn); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("%w: %v", errUntrustedDaemon, err)
 	}
 
 	c := &Client{
@@ -72,6 +81,9 @@ func ConnectOrSpawn(sockPath string) (*Client, error) {
 		return c, nil
 	}
 
+	if errors.Is(err, errUntrustedDaemon) {
+		return nil, err
+	}
 	// 2. Spawn daemon process in detached background mode
 	execPath, err := os.Executable()
 	if err != nil {
@@ -97,6 +109,9 @@ func ConnectOrSpawn(sockPath string) (*Client, error) {
 		c, err := Connect(sockPath)
 		if err == nil {
 			return c, nil
+		}
+		if errors.Is(err, errUntrustedDaemon) {
+			return nil, err
 		}
 		if sleepInterval < 100*time.Millisecond {
 			sleepInterval *= 2
@@ -278,6 +293,9 @@ func (c *Client) StopDaemon() error {
 
 // StartSession initiates a new agent task.
 func (c *Client) StartSession(params protocol.SessionStartParams) (string, error) {
+	if err := c.validatePolicy(params.Policy); err != nil {
+		return "", err
+	}
 	resp, err := c.call(protocol.MethodSessionStart, params)
 	if err != nil {
 		return "", err
@@ -291,6 +309,9 @@ func (c *Client) StartSession(params protocol.SessionStartParams) (string, error
 
 // StartConversation creates a durable interactive conversation.
 func (c *Client) StartConversation(params protocol.ConversationStartParams) (*protocol.ConversationStartResult, error) {
+	if err := c.validatePolicy(params.Policy); err != nil {
+		return nil, err
+	}
 	resp, err := c.call(protocol.MethodConversationStart, params)
 	if err != nil {
 		return nil, err
@@ -304,6 +325,9 @@ func (c *Client) StartConversation(params protocol.ConversationStartParams) (*pr
 
 // ResumeConversation attaches to a conversation and returns its current state.
 func (c *Client) ResumeConversation(params protocol.ConversationResumeParams) (*protocol.ConversationResumeResult, error) {
+	if err := c.validatePolicy(params.Policy); err != nil {
+		return nil, err
+	}
 	resp, err := c.call(protocol.MethodConversationResume, params)
 	if err != nil {
 		return nil, err
@@ -313,6 +337,23 @@ func (c *Client) ResumeConversation(params protocol.ConversationResumeParams) (*
 		return nil, fmt.Errorf("failed to unmarshal conversation.resume result: %w", err)
 	}
 	return &result, nil
+}
+
+func (c *Client) validatePolicy(p policy.Policy) error {
+	if err := p.Validate(); err != nil {
+		return err
+	}
+	if p == (policy.Policy{}) {
+		return nil
+	}
+	caps, err := c.Capabilities()
+	if err != nil {
+		return err
+	}
+	if !caps.ExecutionPolicy {
+		return errors.New("the connected daemon does not support execution policies; restart Buddy to update the daemon")
+	}
+	return nil
 }
 
 // SyncConversation reads a durable transcript page and synchronization watermark.

@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,11 +26,18 @@ func NewManager(workspace string) *Manager {
 
 // LoadSystemPrompt combines SOUL.md, USER.md, MEMORY.md, and skills/*.md.
 func (m *Manager) LoadSystemPrompt() (string, error) {
+	root, err := os.OpenRoot(m.workspace)
+	if os.IsNotExist(err) {
+		return strings.TrimSpace(defaultSoulPrompt), nil
+	}
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = root.Close() }()
 	var sb strings.Builder
 
 	// 1. Core Identity & Directives (SOUL.md)
-	soulPath := filepath.Join(m.workspace, "SOUL.md")
-	soulContent, err := os.ReadFile(soulPath)
+	soulContent, err := root.ReadFile("SOUL.md")
 	if err != nil {
 		if os.IsNotExist(err) {
 			sb.WriteString(strings.TrimSpace(defaultSoulPrompt))
@@ -43,23 +51,21 @@ func (m *Manager) LoadSystemPrompt() (string, error) {
 	}
 
 	// 2. User Context (USER.md)
-	userPath := filepath.Join(m.workspace, "USER.md")
-	if userContent, err := os.ReadFile(userPath); err == nil && len(userContent) > 0 {
+	if userContent, err := root.ReadFile("USER.md"); err == nil && len(userContent) > 0 {
 		sb.WriteString("## User Context & Environment\n")
 		sb.Write(userContent)
 		sb.WriteString("\n\n")
 	}
 
 	// 3. Durable Memory / Scratchpad (MEMORY.md)
-	memoryPath := filepath.Join(m.workspace, "MEMORY.md")
-	if memoryContent, err := os.ReadFile(memoryPath); err == nil && len(memoryContent) > 0 {
+	if memoryContent, err := root.ReadFile("MEMORY.md"); err == nil && len(memoryContent) > 0 {
 		sb.WriteString("## Persistent Memory & Project Facts\n")
 		sb.Write(memoryContent)
 		sb.WriteString("\n\n")
 	}
 
 	// 4. Procedural Skills (skills/*.md)
-	skills, err := m.LoadSkills()
+	skills, err := loadSkills(root)
 	if err == nil && len(skills) > 0 {
 		sb.WriteString("## Available Procedural Skills\n")
 		for _, s := range skills {
@@ -78,8 +84,20 @@ type Skill struct {
 
 // LoadSkills scans the skills/ directory and loads all markdown skill files.
 func (m *Manager) LoadSkills() ([]Skill, error) {
-	skillsDir := filepath.Join(m.workspace, "skills")
-	entries, err := os.ReadDir(skillsDir)
+	root, err := os.OpenRoot(m.workspace)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	return loadSkills(root)
+}
+
+func loadSkills(root *os.Root) ([]Skill, error) {
+	const skillsDir = "skills"
+	entries, err := fs.ReadDir(root.FS(), skillsDir)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -91,7 +109,7 @@ func (m *Manager) LoadSkills() ([]Skill, error) {
 	for _, entry := range entries {
 		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".md") {
 			path := filepath.Join(skillsDir, entry.Name())
-			content, err := os.ReadFile(path)
+			content, err := root.ReadFile(path)
 			if err != nil {
 				continue
 			}

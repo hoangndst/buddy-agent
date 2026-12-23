@@ -265,7 +265,7 @@ func TestWaitConversationSubmissionTerminalIgnoresPriorTurn(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	err := waitConversationSubmissionEvents(ctx, factory, "conversation-1", "queued-submission", "", events, nil, snapshot,
+	err := waitConversationSubmissionEvents(ctx, factory, "conversation-1", "queued-submission", "", events, nil, nil, snapshot,
 		func() (*protocol.ConversationSyncResult, error) { return &protocol.ConversationSyncResult{}, nil }, func() error { return nil })
 	if err != nil {
 		t.Fatalf("wait for queued target turn: %v", err)
@@ -301,7 +301,7 @@ func TestWaitConversationSubmissionDoesNotTreatUnresolvedTerminalErrorAsSuccess(
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	err := waitConversationSubmissionEvents(ctx, factory, "conversation-1", "failed-submission", "", events, nil,
+	err := waitConversationSubmissionEvents(ctx, factory, "conversation-1", "failed-submission", "", events, nil, nil,
 		snapshot, func() (*protocol.ConversationSyncResult, error) { return &protocol.ConversationSyncResult{}, nil }, func() error { return nil })
 	if err == nil || !strings.Contains(err.Error(), "model failed") || snapshotCalls < 2 {
 		t.Fatalf("terminal event without a targeted status completed the wait: err=%v syncs=%d", err, snapshotCalls)
@@ -317,7 +317,7 @@ func TestWaitConversationSubmissionTerminalReturnsWhenSyncShowsCompletion(t *tes
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	err := waitConversationSubmissionEvents(ctx, factory, "conversation-1", "target-submission", "", nil, nil,
+	err := waitConversationSubmissionEvents(ctx, factory, "conversation-1", "target-submission", "", nil, nil, nil,
 		func(_, _ string) (*protocol.ConversationSyncResult, error) { return completed, nil },
 		func() (*protocol.ConversationSyncResult, error) {
 			return &protocol.ConversationSyncResult{Transcript: []protocol.ConversationTranscriptEntry{{
@@ -358,7 +358,7 @@ func TestWaitConversationSteerResolvesAttachedTurnFromTranscript(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	err := waitConversationSubmissionEvents(ctx, factory, "conversation-1", "steer-submission", "",
-		nil, nil, snapshot, fullSnapshot, func() error { return nil })
+		nil, nil, nil, snapshot, fullSnapshot, func() error { return nil })
 	if err != nil {
 		t.Fatalf("wait for completed turn receiving the steer: %v", err)
 	}
@@ -395,7 +395,7 @@ func TestWaitConversationSubmissionDoesNotDuplicateRenderedFinalText(t *testing.
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	err := waitConversationSubmissionEvents(ctx, factory, "conversation-1", "target-submission", "target-turn",
-		events, nil, snapshot, fullSnapshot, func() error { return nil })
+		events, nil, nil, snapshot, fullSnapshot, func() error { return nil })
 	if err != nil {
 		t.Fatalf("wait for target completion after final text: %v", err)
 	}
@@ -430,7 +430,7 @@ func TestWaitConversationSubmissionRecoversFinalAfterCommentaryTextComplete(t *t
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	err := waitConversationSubmissionEvents(ctx, factory, "conversation-1", "target-submission", "target-turn",
-		events, nil, snapshot, fullSnapshot, func() error { return nil })
+		events, nil, nil, snapshot, fullSnapshot, func() error { return nil })
 	if err != nil {
 		t.Fatalf("wait for final answer after commentary: %v", err)
 	}
@@ -2319,10 +2319,34 @@ func TestConversationTUIOneRowPrioritizesComposerOrApproval(t *testing.T) {
 		Tool: "bash", Arguments: map[string]any{"command": "go test ./..."},
 	}})
 	view = model.View()
-	if strings.TrimSpace(view.Content) != "1 2 3 4" {
+	if strings.TrimSpace(view.Content) != "3 Deny · Resize to inspect" {
 		t.Fatalf("one-row approval view = %q, want only actionable keys", view.Content)
 	}
 	if model.ui.Composer.Editor.Value() != "keep this draft" {
 		t.Fatalf("approval layout changed the composer draft: %q", model.ui.Composer.Editor.Value())
+	}
+}
+
+func TestConversationSyncCannotEraseNewApprovalOrReopenResolvedOne(t *testing.T) {
+	req := protocol.PermissionRequestNotification{ConversationID: "conversation", TurnID: "turn", RequestID: "request", Tool: "bash", Arguments: map[string]any{"command": "pwd"}}
+	api := &conversationAPITestDouble{syncResult: &protocol.ConversationSyncResult{ConversationID: req.ConversationID}}
+	m := &conversationTUI{client: api, ui: testTUIModel(80, 24), conversation: req.ConversationID}
+	beforeRequest := m.syncConversation()()
+	m.Update(permissionRequestMsg(req))
+	_, refresh := m.Update(beforeRequest)
+	if refresh == nil || m.activeApproval() == nil {
+		t.Fatal("stale initial sync erased the live permission request")
+	}
+	api.syncResult = &protocol.ConversationSyncResult{ConversationID: req.ConversationID, PendingApprovals: []protocol.PermissionRequestNotification{req}}
+	beforeReply := refresh()
+	m.Update(permissionRespondedMsg{requestID: req.RequestID, generation: m.activeApproval().generation})
+	_, refresh = m.Update(beforeReply)
+	if refresh == nil || m.activeApproval() != nil {
+		t.Fatal("stale sync reopened a resolved request")
+	}
+	api.syncResult = &protocol.ConversationSyncResult{ConversationID: req.ConversationID, WorkerEpoch: "current"}
+	m.Update(refresh())
+	if m.workerEpoch != "current" || m.activeApproval() != nil {
+		t.Fatal("fresh sync failed to restore the conversation")
 	}
 }

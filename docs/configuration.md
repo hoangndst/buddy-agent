@@ -16,7 +16,7 @@ Buddy Agent automatically loads a `.env` file in the working directory on startu
 | `BUDDY_MODEL` | `gpt-4o` | Default model identifier. |
 | `BUDDY_API_TYPE` | `""` | Explicit protocol selection: `chat` or `responses`. If empty, auto-detected from model name. |
 | `BUDDY_REASONING_EFFORT` | `""` | Reasoning effort for reasoning models (`low`, `medium`, `high`). |
-| `BUDDY_SOCKET_PATH` | `~/.buddy/daemon.sock` | Unix domain socket path for daemon IPC. |
+| `BUDDY_SOCKET_PATH` | [Platform default](daemon.md#socket-management--locking) | Unix domain socket path for daemon IPC. |
 | `BUDDY_DB_PATH` | `~/.buddy/history.db` | Path to the SQLite trajectory database. |
 | `BUDDY_WORKSPACE` | `.` | Target workspace directory. |
 | `BUDDY_MAX_STEPS` | `30` | Maximum steps per turn. |
@@ -51,7 +51,7 @@ MCP servers are configured via JSON documents loaded from:
 * Global configuration: `~/.buddy/mcp.json`
 * Project configuration: `<workspace>/.buddy/mcp.json`
 
-Project configuration merges on top of global configuration by server name, allowing individual projects to add servers or disable global servers via `"disabled": true`.
+After [explicit project approval](mcp.md#project-approval), project configuration merges on top of global configuration by server name, allowing individual projects to add servers or disable global servers via `"disabled": true`.
 
 See [MCP Integration](mcp.md) for complete schema documentation and server configuration examples.
 

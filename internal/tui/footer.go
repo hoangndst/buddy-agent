@@ -10,6 +10,7 @@ import (
 
 // Footer contains pre-rendered UI data for the transcript's bottom region.
 type Footer struct {
+	Policy                     PolicyView
 	Width, Height              int
 	Emergency, Standard        bool
 	PendingApproval            bool
@@ -36,6 +37,10 @@ func RenderFooter(f Footer) []string {
 			return fitFooterRows(strings.Split(f.ApprovalView, "\n"), f.Height)
 		}
 		rows = append(rows, strings.Split(f.ApprovalView, "\n")...)
+		f.Completion = nil
+		if len(rows)+strings.Count(f.Composer, "\n")+8 > f.Height {
+			f.Composer = ""
+		}
 	}
 	if f.Queued+f.Steering > 0 {
 		rows = append(rows, mutedStyle.Render(fmt.Sprintf("%d queued · %d steering", f.Queued, f.Steering)))
@@ -59,18 +64,26 @@ func RenderFooter(f Footer) []string {
 			rows = append(rows, mutedStyle.Render(strings.Repeat("─", max(1, f.Width))))
 		}
 		rows = append(rows, strings.Split(input, "\n")...)
-		if f.Standard {
+		if summary := f.Policy.summary(f.Width); !f.Emergency && summary != "" && len(rows)+2 <= f.Height {
+			rows = append(rows, mutedStyle.Render(summary))
+		} else if f.Standard {
 			rows = append(rows, mutedStyle.Render(strings.Repeat("─", max(1, f.Width))))
 		}
 	}
 	if !f.Emergency {
 		connection := "Connected"
+		if f.Standalone {
+			connection = "Standalone"
+		}
 		if f.HasError {
 			connection = "Needs attention"
 		}
 		footer := lipgloss.NewStyle().Foreground(ThemeColor("#387E61", "#78B99A")).Render("● "+connection) + "  " + mutedStyle.Render("? shortcuts · / commands")
 		if f.State == "running" {
-			footer = lipgloss.NewStyle().Foreground(ThemeColor("#387E61", "#78B99A")).Render("● Connected") + "  " + lipgloss.NewStyle().Bold(true).Foreground(ThemeColor("#A94721", "#EFA276")).Render("Working…") + "  " + mutedStyle.Render("/interrupt · Ctrl+C detach")
+			footer = lipgloss.NewStyle().Foreground(ThemeColor("#387E61", "#78B99A")).Render("● "+connection) + "  " + lipgloss.NewStyle().Bold(true).Foreground(ThemeColor("#A94721", "#EFA276")).Render("Working…") + "  " + mutedStyle.Render("/interrupt · Ctrl+C detach")
+			if f.Standalone {
+				footer = strings.ReplaceAll(footer, "Ctrl+C detach", "Ctrl+C stop")
+			}
 		} else if f.Standard {
 			extra := "Enter send · Shift+Enter newline · Alt+C copy last · drag select/copy · Ctrl+C detach"
 			if f.Standalone {

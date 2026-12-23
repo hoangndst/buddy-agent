@@ -75,3 +75,20 @@ func TestSaveSkillPathConfinement(t *testing.T) {
 		}
 	}
 }
+
+func TestPromptCannotReadOutsideWorkspaceThroughLinks(t *testing.T) {
+	dir, other := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(other, "note.md"), []byte("outside-only"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, filepath.Join(dir, "skills")); err != nil {
+		t.Skip(err)
+	}
+	if err := os.Symlink(filepath.Join(other, "note.md"), filepath.Join(dir, "USER.md")); err != nil {
+		t.Fatal(err)
+	}
+	prompt, err := NewManager(dir).LoadSystemPrompt()
+	if err != nil || strings.Contains(prompt, "outside-only") {
+		t.Fatalf("workspace prompt confinement failed: %v", err)
+	}
+}

@@ -16,12 +16,15 @@ import (
 	"github.com/hoangndst/buddy-agent/internal/agent"
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
+	"github.com/hoangndst/buddy-agent/internal/policy"
 )
 
 const (
 	// DefaultMaxCompletedSessions limits retention of completed session workers to prevent memory growth.
 	DefaultMaxCompletedSessions = 50
 )
+
+var errPolicyMismatch = errors.New("execution policy differs from the conversation. Resume with the original --sandbox, --approval and --network settings")
 
 // EngineFactory defines a constructor function that builds an agent.Engine and cleanup closure for a session.
 type EngineFactory func(sessionID string, params protocol.SessionStartParams, emitHandler agent.EventHandler) (*agent.Engine, func(), error)
@@ -40,7 +43,7 @@ func conversationProviderProfile(engine *agent.Engine, params protocol.SessionSt
 		effort = *params.ReasoningEffort
 	}
 	return &persistence.ConversationProviderProfile{
-		BaseURL: baseURL, APIType: engine.ProviderAPIType(), Model: engine.ModelName(),
+		Policy: params.Policy, BaseURL: baseURL, APIType: engine.ProviderAPIType(), Model: engine.ModelName(),
 		ReasoningEffort: effort, MaxSteps: engine.MaxSteps(), MaxContextTokens: engine.MaxContextTokens(),
 		MaxOutputChars: engine.MaxOutputChars(), WorkingTailSize: engine.WorkingTailSize(),
 		CredentialSource: source, RequiresMCPConfig: params.MCPConfig != nil, RequiresEnv: params.Env != nil,
@@ -66,7 +69,7 @@ func conversationRestoreParams(workspace, dbPath string, record *persistence.Ses
 	}
 	if profile == nil {
 		profile = &persistence.ConversationProviderProfile{
-			BaseURL: supplied.BaseURL, APIType: supplied.APIType, Model: record.Model,
+			Policy: supplied.Policy, BaseURL: supplied.BaseURL, APIType: supplied.APIType, Model: record.Model,
 			MaxSteps: record.MaxSteps, CredentialSource: persistence.ConversationCredentialEphemeral,
 		}
 		if supplied.Model != "" {
@@ -114,7 +117,7 @@ func conversationRestoreParams(workspace, dbPath string, record *persistence.Ses
 	}
 	effort := profile.ReasoningEffort
 	return protocol.SessionStartParams{
-		Task: record.Task, WorkspaceDir: workspace, DBPath: dbPath, Model: profile.Model, BaseURL: profile.BaseURL,
+		Policy: supplied.Policy, Task: record.Task, WorkspaceDir: workspace, DBPath: dbPath, Model: profile.Model, BaseURL: profile.BaseURL,
 		APIType: profile.APIType, APIKey: key, CredentialSource: profile.CredentialSource,
 		ReasoningEffort: &effort, MaxSteps: profile.MaxSteps, MaxContextTokens: profile.MaxContextTokens,
 		MaxOutputChars: profile.MaxOutputChars, WorkingTailSize: profile.WorkingTailSize,
@@ -131,7 +134,7 @@ func derefStringValue(value *string) string {
 
 func resumeParamsFromStart(workspace string, params protocol.ConversationStartParams) protocol.ConversationResumeParams {
 	return protocol.ConversationResumeParams{
-		WorkspaceDir: workspace, DBPath: params.DBPath, Model: params.Model, BaseURL: params.BaseURL, APIType: params.APIType,
+		Policy: params.Policy, WorkspaceDir: workspace, DBPath: params.DBPath, Model: params.Model, BaseURL: params.BaseURL, APIType: params.APIType,
 		APIKey: params.APIKey, ReasoningEffort: params.ReasoningEffort, MaxSteps: params.MaxSteps,
 		MaxContextTokens: params.MaxContextTokens, MaxOutputChars: params.MaxOutputChars,
 		WorkingTailSize: params.WorkingTailSize, MCPConfig: params.MCPConfig, Env: params.Env,
@@ -160,6 +163,9 @@ func (sm *SessionManager) createConversationRestoreEngine(conversationID string,
 }
 
 func (sm *SessionManager) reconfigureBlockedConversation(ctx context.Context, worker *ConversationWorker, record *persistence.SessionRecord, profile *persistence.ConversationProviderProfile, supplied protocol.ConversationResumeParams) error {
+	if profile != nil && profile.Policy.Defaults() != supplied.Policy.Defaults() {
+		return errPolicyMismatch
+	}
 	if worker.ExecutionBlocked() == "" {
 		return nil
 	}
@@ -289,6 +295,9 @@ func NewSessionManager(factory EngineFactory) *SessionManager {
 
 // StartConversation creates or retries a durable conversation and starts its resident worker.
 func (sm *SessionManager) StartConversation(ctx context.Context, params protocol.ConversationStartParams, controller ClientConn) (*ConversationWorker, *protocol.ConversationStartResult, error) {
+	if err := params.Policy.Validate(); err != nil {
+		return nil, nil, err
+	}
 	if params.StartID == "" || params.SubmissionID == "" || params.Prompt == "" {
 		return nil, nil, fmt.Errorf("conversation.start requires start_id, submission_id, and prompt")
 	}
@@ -336,7 +345,7 @@ func (sm *SessionManager) StartConversation(ctx context.Context, params protocol
 
 	conversationID := generateWorkerID("conv")
 	startParams := protocol.SessionStartParams{
-		Task: params.Prompt, WorkspaceDir: requestedWorkspace, Model: params.Model,
+		Policy: params.Policy, Task: params.Prompt, WorkspaceDir: requestedWorkspace, Model: params.Model,
 		ReasoningEffort: params.ReasoningEffort, MaxSteps: params.MaxSteps,
 		MaxContextTokens: params.MaxContextTokens, MaxOutputChars: params.MaxOutputChars,
 		WorkingTailSize: params.WorkingTailSize, BaseURL: params.BaseURL, APIKey: params.APIKey,
@@ -370,6 +379,9 @@ func (sm *SessionManager) StartConversation(ctx context.Context, params protocol
 	if id := sm.startBindings[key]; id != "" {
 		if existing, ok := sm.GetConversation(id); ok {
 			cleanupEngine()
+			if existing.executionPolicy() != params.Policy.Defaults() {
+				return nil, nil, errPolicyMismatch
+			}
 			return existing, &protocol.ConversationStartResult{ConversationID: id, SessionID: id, SubmissionID: params.SubmissionID, Existing: true}, nil
 		}
 	}
@@ -444,6 +456,10 @@ func (sm *SessionManager) StartConversation(ctx context.Context, params protocol
 		if profileErr != nil {
 			cleanupEngine()
 			return nil, nil, profileErr
+		}
+		if profile != nil && profile.Policy.Defaults() != params.Policy.Defaults() {
+			cleanupEngine()
+			return nil, nil, errPolicyMismatch
 		}
 		hadProviderProfile := profile != nil
 		restoreParams, profile, executionBlocked := conversationRestoreParams(workspace, params.DBPath, record, profile, resumeParamsFromStart(workspace, params))
@@ -554,6 +570,9 @@ func (sm *SessionManager) StartConversation(ctx context.Context, params protocol
 // ResumeConversation restores an explicit root conversation or the latest one
 // in the canonical workspace. Task sessions and child sessions are excluded.
 func (sm *SessionManager) ResumeConversation(ctx context.Context, params protocol.ConversationResumeParams, controller ClientConn) (*ConversationWorker, *persistence.SessionRecord, error) {
+	if err := params.Policy.Validate(); err != nil {
+		return nil, nil, err
+	}
 	workspace, err := canonicalWorkspace(params.WorkspaceDir)
 	if err != nil {
 		return nil, nil, err
@@ -583,7 +602,7 @@ func (sm *SessionManager) ResumeConversation(ctx context.Context, params protoco
 	if engineID == "" {
 		engineID = generateWorkerID("restore")
 	}
-	startParams := protocol.SessionStartParams{WorkspaceDir: workspace, DBPath: params.DBPath}
+	startParams := protocol.SessionStartParams{Policy: policy.Policy{Sandbox: "read-only"}, WorkspaceDir: workspace, DBPath: params.DBPath}
 	var worker *ConversationWorker
 	engine, cleanup, err := sm.engineFactory(engineID, startParams, func(evt agent.Event) {
 		if worker != nil {
@@ -639,6 +658,10 @@ func (sm *SessionManager) ResumeConversation(ctx context.Context, params protoco
 	if err != nil {
 		closeEngine()
 		return nil, nil, err
+	}
+	if profile != nil && profile.Policy.Defaults() != params.Policy.Defaults() {
+		closeEngine()
+		return nil, nil, errPolicyMismatch
 	}
 	hadProviderProfile := profile != nil
 	startParams, profile, executionBlocked := conversationRestoreParams(workspace, params.DBPath, record, profile, params)
@@ -756,7 +779,7 @@ func (sm *SessionManager) ListConversationWorkspaces(ctx context.Context, limit 
 	counts := make(map[string]int)
 	updated := make(map[string]time.Time)
 	for _, entry := range entries {
-		eng, cleanup, err := sm.engineFactory(generateWorkerID("catalog"), protocol.SessionStartParams{WorkspaceDir: entry.WorkspacePath, DBPath: entry.DatabasePath}, nil)
+		eng, cleanup, err := sm.engineFactory(generateWorkerID("catalog"), protocol.SessionStartParams{Policy: policy.Policy{Sandbox: "read-only"}, WorkspaceDir: entry.WorkspacePath, DBPath: entry.DatabasePath}, nil)
 		if err != nil {
 			continue
 		}
@@ -811,7 +834,7 @@ func (sm *SessionManager) ListConversations(ctx context.Context, workspace strin
 		if entry.WorkspacePath != workspace {
 			continue
 		}
-		eng, cleanup, err := sm.engineFactory(generateWorkerID("list"), protocol.SessionStartParams{WorkspaceDir: workspace, DBPath: entry.DatabasePath}, nil)
+		eng, cleanup, err := sm.engineFactory(generateWorkerID("list"), protocol.SessionStartParams{Policy: policy.Policy{Sandbox: "read-only"}, WorkspaceDir: workspace, DBPath: entry.DatabasePath}, nil)
 		if err != nil {
 			continue
 		}
@@ -943,6 +966,9 @@ func (sm *SessionManager) StartSession(
 	params protocol.SessionStartParams,
 	controller ClientConn,
 ) (*SessionWorker, error) {
+	if err := params.Policy.Validate(); err != nil {
+		return nil, err
+	}
 	sessionID := generateDaemonSessionID()
 
 	var worker *SessionWorker

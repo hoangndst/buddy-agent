@@ -379,6 +379,23 @@ func (s *SQLiteStore) Migrate(ctx context.Context) error {
 			return fmt.Errorf("failed to bump PRAGMA user_version to 5: %w", err)
 		}
 	}
+	if currentVersion < 6 {
+		tx, err := s.writerDB.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin migration 006: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		if _, err := tx.ExecContext(ctx, `
+ ALTER TABLE conversation_provider_profiles ADD COLUMN policy_sandbox TEXT NOT NULL DEFAULT '';
+ ALTER TABLE conversation_provider_profiles ADD COLUMN policy_approval TEXT NOT NULL DEFAULT '';
+ ALTER TABLE conversation_provider_profiles ADD COLUMN policy_network TEXT NOT NULL DEFAULT '';
+ PRAGMA user_version = 6;`); err != nil {
+			return fmt.Errorf("apply migration 006: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit migration 006: %w", err)
+		}
+	}
 
 	return nil
 }
@@ -625,9 +642,9 @@ func insertConversationProviderProfile(ctx context.Context, tx *sql.Tx, conversa
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO conversation_provider_profiles (
 		conversation_id, base_url, api_type, model, reasoning_effort, max_steps, max_context_tokens,
-		max_output_chars, working_tail_size, requires_mcp_config, requires_env, credential_source
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`, conversationID, profile.BaseURL, profile.APIType, profile.Model,
-		profile.ReasoningEffort, profile.MaxSteps, profile.MaxContextTokens, profile.MaxOutputChars, profile.WorkingTailSize, profile.RequiresMCPConfig, profile.RequiresEnv, profile.CredentialSource)
+		max_output_chars, working_tail_size, requires_mcp_config, requires_env, credential_source, policy_sandbox, policy_approval, policy_network
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`, conversationID, profile.BaseURL, profile.APIType, profile.Model,
+		profile.ReasoningEffort, profile.MaxSteps, profile.MaxContextTokens, profile.MaxOutputChars, profile.WorkingTailSize, profile.RequiresMCPConfig, profile.RequiresEnv, profile.CredentialSource, profile.Policy.Sandbox, profile.Policy.Approval, profile.Policy.Network)
 	return err
 }
 
@@ -635,10 +652,10 @@ func insertConversationProviderProfile(ctx context.Context, tx *sql.Tx, conversa
 func (s *SQLiteStore) GetConversationProviderProfile(ctx context.Context, conversationID string) (*ConversationProviderProfile, error) {
 	var profile ConversationProviderProfile
 	err := s.readerDB.QueryRowContext(ctx, `SELECT base_url, api_type, model, reasoning_effort, max_steps,
-		max_context_tokens, max_output_chars, working_tail_size, requires_mcp_config, requires_env, credential_source
+		max_context_tokens, max_output_chars, working_tail_size, requires_mcp_config, requires_env, credential_source, policy_sandbox, policy_approval, policy_network
 		FROM conversation_provider_profiles WHERE conversation_id = ?;`, conversationID).Scan(
 		&profile.BaseURL, &profile.APIType, &profile.Model, &profile.ReasoningEffort, &profile.MaxSteps,
-		&profile.MaxContextTokens, &profile.MaxOutputChars, &profile.WorkingTailSize, &profile.RequiresMCPConfig, &profile.RequiresEnv, &profile.CredentialSource)
+		&profile.MaxContextTokens, &profile.MaxOutputChars, &profile.WorkingTailSize, &profile.RequiresMCPConfig, &profile.RequiresEnv, &profile.CredentialSource, &profile.Policy.Sandbox, &profile.Policy.Approval, &profile.Policy.Network)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -660,15 +677,16 @@ func (s *SQLiteStore) SaveConversationProviderProfile(ctx context.Context, conve
 	defer s.mu.Unlock()
 	_, err := s.writerDB.ExecContext(ctx, `INSERT INTO conversation_provider_profiles (
 		conversation_id, base_url, api_type, model, reasoning_effort, max_steps, max_context_tokens,
-		max_output_chars, working_tail_size, requires_mcp_config, requires_env, credential_source
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		max_output_chars, working_tail_size, requires_mcp_config, requires_env, credential_source, policy_sandbox, policy_approval, policy_network
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(conversation_id) DO UPDATE SET base_url=excluded.base_url, api_type=excluded.api_type,
 	model=excluded.model, reasoning_effort=excluded.reasoning_effort, max_steps=excluded.max_steps,
 	max_context_tokens=excluded.max_context_tokens, max_output_chars=excluded.max_output_chars,
 	working_tail_size=excluded.working_tail_size, requires_mcp_config=excluded.requires_mcp_config,
-	requires_env=excluded.requires_env, credential_source=excluded.credential_source;`,
+	requires_env=excluded.requires_env, credential_source=excluded.credential_source,
+ policy_sandbox=excluded.policy_sandbox, policy_approval=excluded.policy_approval, policy_network=excluded.policy_network;`,
 		conversationID, profile.BaseURL, profile.APIType, profile.Model, profile.ReasoningEffort, profile.MaxSteps,
-		profile.MaxContextTokens, profile.MaxOutputChars, profile.WorkingTailSize, profile.RequiresMCPConfig, profile.RequiresEnv, profile.CredentialSource)
+		profile.MaxContextTokens, profile.MaxOutputChars, profile.WorkingTailSize, profile.RequiresMCPConfig, profile.RequiresEnv, profile.CredentialSource, profile.Policy.Sandbox, profile.Policy.Approval, profile.Policy.Network)
 	if err != nil {
 		return fmt.Errorf("save conversation provider profile: %w", err)
 	}

@@ -23,23 +23,21 @@ type ClientConn interface {
 // SessionWorker coordinates headless execution of an agent session, event broadcasting,
 // in-memory replay buffers, and out-of-band control signaling.
 type SessionWorker struct {
-	mu               sync.RWMutex
-	sessionID        string
-	task             string
-	engine           *agent.Engine
-	ctx              context.Context
-	cancelFunc       context.CancelFunc
-	ringBuffer       *EventRingBuffer
-	controller       ClientConn
-	subscribers      map[ClientConn]struct{}
-	active           bool
-	err              error
-	result           string
-	approvalChan     chan string
-	pendingRequestID string
-	pendingMu        sync.Mutex
-	cleanup          func()
-	onComplete       func()
+	mu          sync.RWMutex
+	sessionID   string
+	task        string
+	engine      *agent.Engine
+	ctx         context.Context
+	cancelFunc  context.CancelFunc
+	ringBuffer  *EventRingBuffer
+	controller  ClientConn
+	subscribers map[ClientConn]struct{}
+	active      bool
+	err         error
+	result      string
+	pending     *sessionApproval
+	cleanup     func()
+	onComplete  func()
 }
 
 // NewSessionWorker constructs a new SessionWorker bound to a ReAct engine.
@@ -53,19 +51,22 @@ func NewSessionWorker(
 ) *SessionWorker {
 	ctx, cancel := context.WithCancel(parentCtx)
 	w := &SessionWorker{
-		sessionID:    sessionID,
-		task:         task,
-		engine:       engine,
-		ctx:          ctx,
-		cancelFunc:   cancel,
-		ringBuffer:   NewEventRingBuffer(DefaultRingBufferCapacity),
-		controller:   controller,
-		subscribers:  make(map[ClientConn]struct{}),
-		approvalChan: make(chan string, 1),
-		cleanup:      cleanup,
+		sessionID:   sessionID,
+		task:        task,
+		engine:      engine,
+		ctx:         ctx,
+		cancelFunc:  cancel,
+		ringBuffer:  NewEventRingBuffer(DefaultRingBufferCapacity),
+		controller:  controller,
+		subscribers: make(map[ClientConn]struct{}),
+
+		cleanup: cleanup,
 	}
 	if controller != nil {
 		w.subscribers[controller] = struct{}{}
+	}
+	if engine != nil {
+		engine.SetToolInterceptor(w.interceptTool)
 	}
 	return w
 }
@@ -330,7 +331,6 @@ func (w *SessionWorker) Attach(conn ClientConn, lastEventID uint64, takeControl 
 
 	role := "observer"
 	if takeControl || w.controller == nil {
-		w.controller = conn
 		role = "controller"
 	}
 
@@ -348,6 +348,11 @@ func (w *SessionWorker) Attach(conn ClientConn, lastEventID uint64, takeControl 
 		}
 	}
 
+	// A failed replay must not displace the current controller.
+	if role == "controller" && w.controller != conn {
+		w.clearApprovalLocked()
+		w.controller = conn
+	}
 	// Register to live subscribers only AFTER all historical events have been enqueued
 	w.subscribers[conn] = struct{}{}
 
@@ -361,6 +366,7 @@ func (w *SessionWorker) Detach(conn ClientConn) {
 
 	delete(w.subscribers, conn)
 	if w.controller == conn {
+		w.clearApprovalLocked()
 		w.controller = nil
 	}
 }
@@ -377,55 +383,87 @@ func (w *SessionWorker) IsController(conn ClientConn) bool {
 	return w.controller == conn
 }
 
-// RequestPermission requests human-in-the-loop approval from the primary controller.
-func (w *SessionWorker) RequestPermission(tool string, args map[string]any) (bool, error) {
-	reqID := fmt.Sprintf("req-%d", time.Now().UnixNano())
+type sessionApproval struct {
+	id     string
+	result chan bool
+}
 
-	w.pendingMu.Lock()
-	w.pendingRequestID = reqID
-	w.pendingMu.Unlock()
-
-	w.mu.RLock()
-	ctrl := w.controller
-	w.mu.RUnlock()
-
-	if ctrl != nil {
-		notify, err := protocol.NewNotification(protocol.NotifyPermissionRequired, protocol.PermissionRequestNotification{
-			RequestID: reqID,
-			SessionID: w.sessionID,
-			Tool:      tool,
-			Arguments: args,
-		})
-		if err == nil {
-			_ = ctrl.Send(notify)
-		}
-	}
-
-	select {
-	case decision := <-w.approvalChan:
-		return decision == "allow", nil
-	case <-w.ctx.Done():
-		return false, w.ctx.Err()
+func (w *SessionWorker) clearApprovalLocked() {
+	if w.pending != nil {
+		close(w.pending.result)
+		w.pending = nil
 	}
 }
 
-// RespondPermission fulfills a pending human-in-the-loop permission request.
-func (w *SessionWorker) RespondPermission(requestID, decision string) error {
-	if decision != "allow" && decision != "deny" {
-		return fmt.Errorf("permission decision must be allow or deny")
+func (w *SessionWorker) interceptTool(ctx context.Context, tool string, raw json.RawMessage) (bool, json.RawMessage, error) {
+	args, replacement, err := agent.ApprovalArguments(tool, raw)
+	if err != nil {
+		return false, nil, err
 	}
-	w.pendingMu.Lock()
-	defer w.pendingMu.Unlock()
+	allowed, err := w.requestPermission(ctx, tool, args)
+	return allowed, replacement, err
+}
 
-	if w.pendingRequestID == "" || w.pendingRequestID != requestID {
-		return fmt.Errorf("no pending permission request matching %s", requestID)
+func (w *SessionWorker) requestPermission(ctx context.Context, tool string, args map[string]any) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
-	w.pendingRequestID = ""
-
+	pending := &sessionApproval{id: generateWorkerID("permission"), result: make(chan bool, 1)}
+	w.mu.Lock()
+	ctrl := w.controller
+	if ctrl == nil || w.pending != nil {
+		w.mu.Unlock()
+		return false, &agent.ToolDeniedError{Reason: "no available session controller"}
+	}
+	w.pending = pending
+	w.mu.Unlock()
+	defer func() {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if w.pending == pending {
+			w.clearApprovalLocked()
+		}
+	}()
+	notify, err := protocol.NewNotification(protocol.NotifyPermissionRequired, protocol.PermissionRequestNotification{
+		RequestID: pending.id, SessionID: w.sessionID, Tool: tool, Arguments: args,
+	})
+	if err != nil {
+		return false, err
+	}
+	if err := ctrl.SendWithTimeout(notify, time.Second); err != nil {
+		return false, err
+	}
+	timer := time.NewTimer(15 * time.Minute)
+	defer timer.Stop()
 	select {
-	case w.approvalChan <- decision:
-		return nil
-	default:
-		return fmt.Errorf("permission approval channel busy")
+	case allowed, ok := <-pending.result:
+		if !ok {
+			return false, &agent.ToolDeniedError{Reason: "session controller disconnected or changed"}
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		return allowed, nil
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case <-timer.C:
+		return false, fmt.Errorf("tool approval timed out")
 	}
+}
+
+// RespondPermission validates ownership and consumes a single pending decision atomically.
+func (w *SessionWorker) RespondPermission(conn ClientConn, requestID string, allowed bool) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if conn == nil || conn != w.controller || w.pending == nil || w.pending.id != requestID {
+		return fmt.Errorf("no matching permission request for controller")
+	}
+	w.pending.result <- allowed
+	w.pending = nil
+	return nil
+}
+
+// RequestPermission requests a single decision under the session lifetime.
+func (w *SessionWorker) RequestPermission(tool string, args map[string]any) (bool, error) {
+	return w.requestPermission(w.ctx, tool, args)
 }

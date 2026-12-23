@@ -17,10 +17,10 @@ import (
 	"github.com/hoangndst/buddy-agent/internal/config"
 	"github.com/hoangndst/buddy-agent/internal/daemon"
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
+	"github.com/hoangndst/buddy-agent/internal/execenv"
 	core "github.com/hoangndst/buddy-agent/internal/mcp"
 	"github.com/hoangndst/buddy-agent/internal/memory"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
-	"github.com/hoangndst/buddy-agent/internal/tools"
 	"github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
 	"github.com/spf13/cobra"
@@ -159,6 +159,9 @@ func buildEngineForSession(
 	params protocol.SessionStartParams,
 	emitHandler agent.EventHandler,
 ) (*agent.Engine, func(), error) {
+	if err := params.Policy.Validate(); err != nil {
+		return nil, nil, err
+	}
 	cfg, err := f.ConfigLoader()
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to load configuration: %w", err)
@@ -260,29 +263,23 @@ func buildEngineForSession(
 		outputLimit = params.MaxOutputChars
 	}
 	memMgr := memory.NewManager(wsDir)
-	reg := tools.NewRegistry(outputLimit)
-
-	var bashOpts []tools.BashToolOption
-	bashOpts = append(bashOpts, tools.WithMaxOutputBytes(outputLimit))
-	if len(params.Env) > 0 {
-		bashOpts = append(bashOpts, tools.WithEnv(params.Env))
-	}
-	reg.Register(tools.NewBashTool(wsDir, 60*time.Second, bashOpts...))
-	reg.Register(tools.NewReadFileTool(wsDir))
-	reg.Register(tools.NewListDirectoryTool(wsDir))
-	reg.Register(tools.NewSearchFilesTool(wsDir))
-	reg.Register(tools.NewWriteFileTool(wsDir))
-	reg.Register(tools.NewEditFileTool(wsDir))
-	reg.Register(tools.NewSaveMemoryTool(memMgr))
-	reg.Register(tools.NewCreateSkillTool(memMgr))
+	params.Env = execenv.Filter(params.Env)
+	reg := cmdutil.NativeTools(params.Policy, wsDir, outputLimit, params.Env, memMgr)
 
 	var cleanups []func()
 
 	var mcpCfg *core.Config
 	var mcpErr error
-	if params.MCPConfig != nil {
+	external := params.Policy.ExternalTools()
+	if external && params.MCPConfig != nil {
 		mcpCfg = params.MCPConfig
-	} else if f.MCPConfigLoader != nil {
+		if mcpCfg.ProjectSnapshot != "" {
+			home, err := f.UserHome()
+			if err != nil || !mcpCfg.ProjectCurrent(wsDir, home) {
+				return nil, nil, fmt.Errorf("project MCP approval changed or expired, reload the workspace before starting")
+			}
+		}
+	} else if external && f.MCPConfigLoader != nil {
 		home, _ := f.UserHome()
 		mcpCfg, mcpErr = f.MCPConfigLoader(wsDir, home)
 	}
@@ -350,7 +347,9 @@ func buildEngineForSession(
 		IsLocal:          isLocal,
 		MaxContextTokens: maxCtx,
 	})
-	reg.Register(subTool)
+	if params.Policy.Defaults().Approval != "never" {
+		reg.Register(subTool)
+	}
 
 	workingTailSize := cfg.WorkingTailSize
 	if params.WorkingTailSize > 0 {
@@ -364,6 +363,7 @@ func buildEngineForSession(
 		reg,
 		memMgr,
 		emitHandler,
+		agent.WithExecutionPolicy(params.Policy),
 		agent.WithMaxContextTokens(maxCtx),
 		agent.WithWorkingTailSize(workingTailSize),
 		agent.WithIsLocal(isLocal),

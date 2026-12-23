@@ -6,11 +6,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/hoangndst/buddy-agent/internal/testutil"
 )
 
 func TestSocketManager_AcquireAndDoubleLock(t *testing.T) {
-	tempDir := t.TempDir()
-	sockPath := filepath.Join(tempDir, "daemon.sock")
+	sockPath := testutil.SocketPath(t)
 
 	mgr1 := NewSocketManager(sockPath)
 	listener1, err := mgr1.AcquireLockAndBind()
@@ -24,8 +25,11 @@ func TestSocketManager_AcquireAndDoubleLock(t *testing.T) {
 	}
 
 	// Verify socket file exists
-	if _, err := os.Stat(sockPath); err != nil {
-		t.Fatalf("socket file was not created: %v", err)
+	for _, path := range []string{sockPath, sockPath + ".lock"} {
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm() != 0600 {
+			t.Fatalf("expected private socket and lock: %v %v", info, err)
+		}
 	}
 
 	// Attempt secondary acquire on the same socket path (must fail fast due to flock)
@@ -71,8 +75,7 @@ func TestSocketManager_AcquireAndDoubleLock(t *testing.T) {
 }
 
 func TestSocketManager_LockFilePreservedOnShutdown(t *testing.T) {
-	tempDir := t.TempDir()
-	sockPath := filepath.Join(tempDir, "preserve.sock")
+	sockPath := testutil.SocketPath(t)
 	lockPath := sockPath + ".lock"
 
 	mgr1 := NewSocketManager(sockPath)
@@ -110,12 +113,16 @@ func TestSocketManager_LockFilePreservedOnShutdown(t *testing.T) {
 }
 
 func TestSocketManager_StaleSocketRecovery(t *testing.T) {
-	tempDir := t.TempDir()
-	sockPath := filepath.Join(tempDir, "stale.sock")
+	sockPath := testutil.SocketPath(t)
 
 	// Simulate stale socket file left behind by killed process
-	if err := os.WriteFile(sockPath, []byte("stale-socket-content"), 0600); err != nil {
-		t.Fatalf("failed to create fake stale socket: %v", err)
+	stale, err := net.ListenUnix("unix", &net.UnixAddr{Name: sockPath, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale.SetUnlinkOnClose(false)
+	if err := stale.Close(); err != nil {
+		t.Fatal(err)
 	}
 
 	mgr := NewSocketManager(sockPath)
@@ -135,4 +142,55 @@ func TestSocketManager_StaleSocketRecovery(t *testing.T) {
 		t.Fatalf("failed to dial recovered socket: %v", err)
 	}
 	_ = client.Close()
+}
+
+func TestSocketManagerRejectsUnsafePaths(t *testing.T) {
+	for _, tc := range []string{"shared parent", "symlink parent", "regular socket path", "symlink socket path", "symlink lock", "shared lock", "hard-linked lock"} {
+		t.Run(tc, func(t *testing.T) {
+			path := testutil.SocketPath(t)
+			target := path + ".data"
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			must(os.WriteFile(target, []byte("keep"), 0600))
+			switch tc {
+			case "shared parent":
+				must(os.Chmod(filepath.Dir(path), 0770))
+			case "symlink parent":
+				link := path + ".dir"
+				must(os.Symlink(filepath.Dir(path), link))
+				path = filepath.Join(link, "d.sock")
+			case "regular socket path":
+				must(os.WriteFile(path, []byte("keep"), 0600))
+				target = path
+			case "symlink socket path":
+				must(os.Symlink(target, path))
+			case "symlink lock":
+				must(os.Symlink(target, path+".lock"))
+			case "shared lock":
+				must(os.WriteFile(path+".lock", nil, 0600))
+				must(os.Chmod(path+".lock", 0660))
+			case "hard-linked lock":
+				must(os.Link(target, path+".lock"))
+			}
+			mgr := NewSocketManager(path)
+			if _, err := mgr.AcquireLockAndBind(); err == nil {
+				_ = mgr.Close()
+				t.Fatal("accepted unsafe path")
+			}
+			must(mgr.Close())
+			data, err := os.ReadFile(target)
+			must(err)
+			if string(data) != "keep" {
+				t.Fatal("changed unrelated file")
+			}
+			if tc == "symlink socket path" {
+				_, err := os.Readlink(path)
+				must(err)
+			}
+		})
+	}
 }

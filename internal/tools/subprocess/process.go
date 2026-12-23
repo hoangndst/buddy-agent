@@ -6,11 +6,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/hoangndst/buddy-agent/internal/policy"
 )
 
 // ExecutionResult encapsulates the outcome of a supervised command execution.
@@ -28,6 +29,7 @@ type ExecutionResult struct {
 
 // ExecutionOptions specifies execution parameters for the subprocess runner.
 type ExecutionOptions struct {
+	Policy         policy.Policy
 	Command        string        // Command string to execute via shell
 	Dir            string        // Working directory for execution
 	Timeout        time.Duration // Maximum execution duration before triggering termination
@@ -96,19 +98,34 @@ func (r *DefaultRunner) Run(ctx context.Context, opts ExecutionOptions) (*Execut
 	}
 	defer cancel()
 
-	shellBin, shellArgs := buildShellCommand(opts.Command)
-	cmd := exec.Command(shellBin, shellArgs...)
-	cmd.Dir = opts.Dir
-	cmd.Stdin = nil
+	if err := opts.Policy.Validate(); err != nil {
+		return nil, err
+	}
+	if opts.Policy.Approval == "never" {
+		return nil, errors.New("shell execution requires approval")
+	}
+	if err := execCtx.Err(); err != nil {
+		return nil, err
+	}
+	var cmd *exec.Cmd
+	if opts.Policy.ExternalTools() {
+		shellBin, shellArgs := buildShellCommand(opts.Command)
+		cmd = exec.Command(shellBin, shellArgs...)
+		cmd.Dir = opts.Dir
+		cmd.Env = opts.Env
+	} else {
+		var err error
+		cmd, err = sandboxCommand(execCtx, opts)
+		if err != nil {
+			return nil, err
+		}
+		for _, file := range cmd.ExtraFiles {
+			defer func() { _ = file.Close() }()
+		}
+	}
 	cmd.Stdout = stdoutTruncator
 	cmd.Stderr = stderrTruncator
 	cmd.WaitDelay = 500 * time.Millisecond
-
-	if opts.Env != nil {
-		cmd.Env = opts.Env
-	} else {
-		cmd.Env = os.Environ()
-	}
 
 	sup := NewSupervisor()
 	defer func() {
@@ -119,6 +136,9 @@ func (r *DefaultRunner) Run(ctx context.Context, opts ExecutionOptions) (*Execut
 		return nil, fmt.Errorf("failed to prepare command: %w", err)
 	}
 
+	if err := execCtx.Err(); err != nil {
+		return nil, err
+	}
 	startTime := time.Now()
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("command execution failed to start: %w", err)

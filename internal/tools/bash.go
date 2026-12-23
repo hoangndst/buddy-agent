@@ -9,11 +9,18 @@ import (
 	"io"
 	"time"
 
+	"github.com/hoangndst/buddy-agent/internal/execenv"
+	"github.com/hoangndst/buddy-agent/internal/policy"
 	"github.com/hoangndst/buddy-agent/internal/tools/subprocess"
 )
 
 // BashToolOption configures a BashTool.
 type BashToolOption func(*BashTool)
+
+// WithShellPolicy binds the session policy to every invocation, including child calls.
+func WithShellPolicy(p policy.Policy) BashToolOption {
+	return func(b *BashTool) { b.policy = p.Defaults() }
+}
 
 // WithRunner sets the subprocess.Runner for the BashTool.
 func WithRunner(r subprocess.Runner) BashToolOption {
@@ -42,6 +49,7 @@ func WithEnv(env []string) BashToolOption {
 
 // BashTool executes shell commands in the agent's workspace.
 type BashTool struct {
+	policy         policy.Policy
 	workspace      string
 	timeout        time.Duration
 	maxOutputBytes int
@@ -66,6 +74,11 @@ func NewBashTool(workspace string, timeout time.Duration, opts ...BashToolOption
 	return b
 }
 
+// MatchesPolicy prevents an unrestricted Bash tool from serving a restricted engine.
+func (b *BashTool) MatchesPolicy(p policy.Policy) bool {
+	return b.policy.Defaults() == p.Defaults()
+}
+
 // Name returns the identifier of the tool.
 func (b *BashTool) Name() string {
 	return "bash"
@@ -73,6 +86,9 @@ func (b *BashTool) Name() string {
 
 // Description returns a human-readable explanation of the tool.
 func (b *BashTool) Description() string {
+	if !b.policy.ExternalTools() {
+		return "Run approved Bash in an isolated /workspace with private /tmp and HOME. Workspace mode: " + b.policy.Defaults().Sandbox + ". Tool network: " + b.policy.Defaults().Network + "."
+	}
 	return "Execute a bash shell command in the workspace directory. Returns exit code, duration, stdout, and stderr."
 }
 
@@ -159,11 +175,12 @@ func (b *BashTool) Execute(ctx context.Context, raw json.RawMessage) (string, er
 	}
 
 	res, err := b.runner.Run(ctx, subprocess.ExecutionOptions{
+		Policy:         b.policy,
 		Command:        command,
 		Dir:            b.workspace,
 		Timeout:        b.timeout,
 		MaxOutputBytes: runnerMaxBytes,
-		Env:            b.env,
+		Env:            execenv.Filter(b.env),
 	})
 	if err != nil {
 		return "", fmt.Errorf("command execution failed: %w", err)

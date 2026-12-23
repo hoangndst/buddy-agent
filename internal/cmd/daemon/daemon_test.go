@@ -17,6 +17,7 @@ import (
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
 	core "github.com/hoangndst/buddy-agent/internal/mcp"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
+	"github.com/hoangndst/buddy-agent/internal/testutil"
 	"github.com/hoangndst/buddy-agent/internal/tools"
 	"github.com/openai/openai-go"
 )
@@ -42,8 +43,7 @@ func TestCmdDaemon_StatusStopped(t *testing.T) {
 }
 
 func TestCmdDaemon_StatusAndStopActive(t *testing.T) {
-	tempDir := t.TempDir()
-	sockPath := filepath.Join(tempDir, "active_daemon.sock")
+	sockPath := testutil.SocketPath(t)
 
 	sockMgr := daemon.NewSocketManager(sockPath)
 	factory := func(_ string, _ protocol.SessionStartParams, emitHandler agent.EventHandler) (*agent.Engine, func(), error) {
@@ -588,13 +588,13 @@ func TestBuildEngineForSession_CallerEnvironment(t *testing.T) {
 		t.Fatal("expected non-nil registry")
 	}
 
-	out := eng.Registry().Dispatch(context.Background(), "bash", json.RawMessage(`{"command": "echo $BUDDY_CALLER_ENV_TEST"}`))
-	if !strings.Contains(out, "custom_token_12345") {
-		t.Errorf("expected bash execution to contain custom_token_12345, got:\n%s", out)
+	out := eng.Registry().Dispatch(context.Background(), "bash", json.RawMessage(`{"command": "echo filtered-${BUDDY_CALLER_ENV_TEST-unset}"}`))
+	if !strings.Contains(out, "filtered-unset") {
+		t.Errorf("expected bash execution to exclude the caller token, got:\n%s", out)
 	}
 }
 
-func TestBuildEngineForSession_PassesCallerEnvToMCPManager(t *testing.T) {
+func TestBuildEngineForSession_FiltersCallerEnvForMCPManager(t *testing.T) {
 	tempDir := t.TempDir()
 	f := cmdutil.NewFactory()
 
@@ -625,6 +625,7 @@ func TestBuildEngineForSession_PassesCallerEnvToMCPManager(t *testing.T) {
 	}
 
 	callerEnv := []string{
+		"LANG=C",
 		"BUDDY_API_KEY=secret_key_123",
 		"BUDDY_CUSTOM_SETTING=enabled",
 	}
@@ -647,12 +648,51 @@ func TestBuildEngineForSession_PassesCallerEnvToMCPManager(t *testing.T) {
 		t.Fatal("expected non-nil engine")
 	}
 
-	if len(observedBaseEnv) != len(callerEnv) {
-		t.Fatalf("expected observedBaseEnv length %d, got %d", len(callerEnv), len(observedBaseEnv))
+	if len(observedBaseEnv) != 1 || observedBaseEnv[0] != "LANG=C" {
+		t.Fatal("expected only LANG in MCP base environment")
 	}
-	for i, val := range callerEnv {
-		if observedBaseEnv[i] != val {
-			t.Errorf("expected observedBaseEnv[%d] = %q, got %q", i, val, observedBaseEnv[i])
-		}
+}
+
+func TestEngineRejectsRevokedMCPBeforeDiscovery(t *testing.T) {
+	dir, home := t.TempDir(), t.TempDir()
+	f := cmdutil.NewFactory()
+	f.UserHome = func() (string, error) { return home, nil }
+	f.ConfigLoader = func() (*config.Config, error) { return &config.Config{WorkspaceDir: dir, Model: "test"}, nil }
+	f.NewClientManager = func(*core.Config, ...[]string) *core.ClientManager {
+		t.Fatal("untrusted server reached discovery")
+		return nil
+	}
+	if err := core.SaveProjectConfig(dir, &core.Config{MCPServers: map[string]core.ServerConfig{"server": {Command: "never-run"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := core.TrustProject(dir, home); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := core.LoadConfig(dir, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := json.Marshal(protocol.SessionStartParams{WorkspaceDir: dir, MCPConfig: cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var params protocol.SessionStartParams
+	if err := json.Unmarshal(wire, &params); err != nil {
+		t.Fatal(err)
+	}
+	if err := core.UntrustProject(dir, home); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = buildEngineForSession(context.Background(), f, "stale", params, nil)
+	if err == nil || !strings.Contains(err.Error(), "MCP approval") {
+		t.Fatalf("expected stale snapshot rejection, got %v", err)
+	}
+	params.MCPConfig = nil
+	_, cleanup, err := buildEngineForSession(context.Background(), f, "fallback", params, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cleanup != nil {
+		cleanup()
 	}
 }

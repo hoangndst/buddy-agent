@@ -164,3 +164,33 @@ func TestMCP_MockGlobalConfig(t *testing.T) {
 		t.Errorf("expected global config file to exist at %s", globalCfgPath)
 	}
 }
+
+func TestProjectApprovalCommands(t *testing.T) {
+	dir, home := t.TempDir(), t.TempDir()
+	f := cmdutil.NewFactory()
+	f.WorkDir = func() (string, error) { return dir, nil }
+	f.UserHome = func() (string, error) { return home, nil }
+	streams, _, out, _ := cmdutil.TestIOStreams()
+	f.IOStreams = streams
+	t.Setenv("MCP_TEST_SECRET", "resolved-secret")
+	run := func(args ...string) string {
+		t.Helper()
+		out.Reset()
+		cmd := NewCmdMCP(f)
+		cmd.SetArgs(args)
+		if err := cmd.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+	run("add", "example", "--", "cmd", "$MCP_TEST_SECRET", "\x1b[31m")
+	for _, step := range []struct{ action, status string }{{"", "untrusted"}, {"trust", "enabled"}, {"untrust", "untrusted"}} {
+		if step.action != "" {
+			run(step.action)
+		}
+		got := run("list")
+		if !strings.Contains(got, step.status) || !strings.Contains(got, "$MCP_TEST_SECRET") || strings.Contains(got, "resolved-secret") || strings.Contains(got, "\x1b") {
+			t.Fatalf("unexpected listing after %s: %q", step.action, got)
+		}
+	}
+}

@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -9,7 +10,10 @@ import (
 
 // Config represents the top-level configuration document structure.
 type Config struct {
-	MCPServers map[string]ServerConfig `json:"mcpServers"`
+	ProjectUntrusted bool `json:"-"`
+	// ProjectSnapshot binds caller-expanded settings to the approved workspace and file across RPC.
+	ProjectSnapshot string                  `json:"projectSnapshot,omitempty"`
+	MCPServers      map[string]ServerConfig `json:"mcpServers"`
 }
 
 // ServerConfig specifies execution parameters for a single MCP server.
@@ -47,9 +51,18 @@ func (c *ServerConfig) TransportType() TransportType {
 	return TransportStdio
 }
 
-// LoadConfig loads and merges two-tier configuration from global (~/.buddy/mcp.json)
-// and project ($PROJECT_ROOT/.buddy/mcp.json) files with environment variable expansion.
+// LoadConfig expands only global and explicitly approved project servers.
 func LoadConfig(projectDir, userHome string) (*Config, error) {
+	return loadConfig(projectDir, userHome, false)
+}
+
+// LoadConfigForListing includes untrusted definitions without expanding any variables.
+// Its result is for display only.
+func LoadConfigForListing(projectDir, userHome string) (*Config, error) {
+	return loadConfig(projectDir, userHome, true)
+}
+
+func loadConfig(projectDir, userHome string, listing bool) (*Config, error) {
 	if userHome == "" {
 		if h, err := os.UserHomeDir(); err == nil {
 			userHome = h
@@ -77,27 +90,73 @@ func LoadConfig(projectDir, userHome string) (*Config, error) {
 		}
 	}
 
-	// 2. Read project configuration if present (overrides global)
+	cfg := &Config{MCPServers: merged}
 	if projectDir != "" {
-		projectPath := filepath.Join(projectDir, ".buddy", "mcp.json")
-		if projectCfg, err := loadSingleConfigFile(projectPath); err == nil && projectCfg != nil {
-			for name, srv := range projectCfg.MCPServers {
-				srv.Source = "project"
-				normalizeServerDirs(&srv, projectDir)
-				merged[name] = srv
+		path := filepath.Join(projectDir, ".buddy", "mcp.json")
+		data, err := readProjectFile(path)
+		if err != nil && !os.IsNotExist(err) {
+			return nil, fmt.Errorf("read project MCP config: %w", err)
+		}
+		if err == nil {
+			cfg.ProjectUntrusted = !projectTrusted(projectDir, userHome, data)
+			if listing || !cfg.ProjectUntrusted {
+				var project Config
+				if err := json.Unmarshal(data, &project); err != nil {
+					return nil, fmt.Errorf("invalid json in %s: %w", path, err)
+				}
+				if !listing {
+					cfg.ProjectSnapshot = projectSnapshot(projectDir, data)
+					if cfg.ProjectSnapshot == "" {
+						return nil, fmt.Errorf("cannot resolve trusted MCP workspace")
+					}
+				}
+				for name, srv := range project.MCPServers {
+					srv.Source = "project"
+					normalizeServerDirs(&srv, projectDir)
+					merged[name] = srv
+				}
 			}
-		} else if err != nil && !os.IsNotExist(err) {
-			return nil, fmt.Errorf("failed to load project mcp config (%s): %w", projectPath, err)
 		}
 	}
-
-	// 3. Perform recursive environment variable expansion across merged servers
-	for name, srv := range merged {
-		expandServerEnv(&srv)
-		merged[name] = srv
+	if !listing {
+		for name, srv := range merged {
+			expandServerEnv(&srv)
+			merged[name] = srv
+		}
 	}
+	return cfg, nil
+}
 
-	return &Config{MCPServers: merged}, nil
+func readProjectFile(path string) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("project MCP config must be a regular file")
+	}
+	return os.ReadFile(path)
+}
+
+func projectSnapshot(dir string, data []byte) string {
+	workspace, err := canonicalWorkspace(dir)
+	if err != nil {
+		return ""
+	}
+	h := sha256.New()
+	h.Write([]byte(workspace + "\x00"))
+	h.Write(data)
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+// ProjectCurrent rechecks caller-resolved project settings before engine startup.
+// Explicit client configurations without a file binding are a separate RPC input.
+func (c *Config) ProjectCurrent(dir, home string) bool {
+	if c.ProjectSnapshot == "" {
+		return true
+	}
+	data, err := readProjectFile(filepath.Join(dir, ".buddy", "mcp.json"))
+	return err == nil && projectTrusted(dir, home, data) && c.ProjectSnapshot == projectSnapshot(dir, data)
 }
 
 func loadSingleConfigFile(path string) (*Config, error) {
@@ -165,7 +224,7 @@ func SaveConfigFile(path string, cfg *Config) error {
 	if cfg.MCPServers == nil {
 		cfg.MCPServers = make(map[string]ServerConfig)
 	}
-	data, err := json.MarshalIndent(cfg, "", "  ")
+	data, err := json.MarshalIndent(Config{MCPServers: cfg.MCPServers}, "", "  ")
 	if err != nil {
 		return fmt.Errorf("failed to marshal mcp config: %w", err)
 	}

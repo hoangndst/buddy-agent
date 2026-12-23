@@ -426,12 +426,14 @@ func TestBashTool_WithEnv(t *testing.T) {
 	customEnv := append(os.Environ(), "BUDDY_CUSTOM_CALLER_ENV=verified_caller_val")
 	bash := NewBashTool(tempDir, 5*time.Second, WithEnv(customEnv))
 
-	out, err := bash.Execute(context.Background(), json.RawMessage(`{"command": "echo $BUDDY_CUSTOM_CALLER_ENV"}`))
+	out, err := bash.Execute(context.Background(), json.RawMessage(`{"command": "printf '%s|%s' \"${BUDDY_CUSTOM_CALLER_ENV-unset}\" \"$(command -v sh)\""}`))
 	if err != nil {
 		t.Fatalf("bash execute failed: %v", err)
 	}
-	if !strings.Contains(out, "verified_caller_val") {
-		t.Errorf("expected output to contain verified_caller_val, got: %s", out)
+	if strings.Contains(out, "verified_caller_val") || !strings.Contains(out, "unset|") {
+		t.Errorf("expected caller sentinel to be filtered, got: %s", out)
+	}
+	if !strings.Contains(out, "/sh") {
+		t.Errorf("expected PATH to remain available for command lookup, got: %s", out)
 	}
 }
-

@@ -17,6 +17,7 @@ import (
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
 	"github.com/hoangndst/buddy-agent/internal/history"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
+	"github.com/hoangndst/buddy-agent/internal/policy"
 	"github.com/hoangndst/buddy-agent/internal/tools"
 )
 
@@ -561,6 +562,7 @@ func (w *ConversationWorker) ReplaceBlockedExecution(engine *agent.Engine, runti
 	previousCleanup := w.cleanup
 	w.engine, w.runtime, w.cleanup = engine, runtime, cleanup
 	w.executionBlocked = ""
+	engine.SetToolInterceptor(w.interceptTool)
 	engine.SetConversationCommitHook(w.commitWithEvents)
 	engine.SetConversationBoundaryHook(w.beforeModelRequest)
 	runtime.SetApplySubmissionHook(w.applySubmission)
@@ -996,25 +998,9 @@ func (w *ConversationWorker) currentTurnContext() context.Context {
 }
 
 func (w *ConversationWorker) interceptTool(ctx context.Context, tool string, raw json.RawMessage) (bool, json.RawMessage, error) {
-	var args map[string]any
-	var canonicalArgs json.RawMessage
-	if tool == "bash" {
-		command, err := tools.ParseBashCommand(raw)
-		if err != nil {
-			return false, nil, fmt.Errorf("decode bash tool arguments for approval: %w", err)
-		}
-		args = map[string]any{"command": command}
-		canonicalArgs, err = json.Marshal(args)
-		if err != nil {
-			return false, nil, fmt.Errorf("encode bash tool arguments for approval: %w", err)
-		}
-	} else {
-		args = make(map[string]any)
-	}
-	if tool != "bash" && len(raw) > 0 {
-		if err := json.Unmarshal(raw, &args); err != nil {
-			return false, nil, fmt.Errorf("decode %s arguments for approval: %w", tool, err)
-		}
+	args, canonicalArgs, err := agent.ApprovalArguments(tool, raw)
+	if err != nil {
+		return false, nil, err
 	}
 	response, err := w.requestPermission(ctx, tool, args)
 	if err != nil {
@@ -1562,4 +1548,10 @@ func generateWorkerID(prefix string) string {
 		return fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano())
 	}
 	return prefix + "_" + hex.EncodeToString(b)
+}
+
+func (w *ConversationWorker) executionPolicy() policy.Policy {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.engine.ExecutionPolicy()
 }

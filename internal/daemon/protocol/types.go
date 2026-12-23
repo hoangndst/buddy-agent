@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 
 	"github.com/hoangndst/buddy-agent/internal/mcp"
+	"github.com/hoangndst/buddy-agent/internal/policy"
 )
 
 // Canonical JSON-RPC 2.0 Error Codes.
@@ -72,21 +73,22 @@ func (e *JSONRPCError) Error() string {
 
 // SessionStartParams specifies options for session.start.
 type SessionStartParams struct {
-	Task             string      `json:"task"`
-	WorkspaceDir     string      `json:"workspace_dir,omitempty"`
-	Model            string      `json:"model,omitempty"`
-	ReasoningEffort  *string     `json:"reasoning_effort,omitempty"`
-	MaxSteps         int         `json:"max_steps,omitempty"`
-	MaxContextTokens int         `json:"max_context_tokens,omitempty"`
-	MaxOutputChars   int         `json:"max_output_chars,omitempty"`
-	WorkingTailSize  int         `json:"working_tail_size,omitempty"`
-	BaseURL          string      `json:"base_url,omitempty"`
-	APIKey           *string     `json:"api_key,omitempty"`
-	APIType          string      `json:"api_type,omitempty"`
-	CredentialSource string      `json:"credential_source,omitempty"`
-	MCPConfig        *mcp.Config `json:"mcp_config,omitempty"`
-	DBPath           string      `json:"db_path,omitempty"`
-	Env              []string    `json:"env,omitempty"`
+	Policy           policy.Policy `json:"policy"`
+	Task             string        `json:"task"`
+	WorkspaceDir     string        `json:"workspace_dir,omitempty"`
+	Model            string        `json:"model,omitempty"`
+	ReasoningEffort  *string       `json:"reasoning_effort,omitempty"`
+	MaxSteps         int           `json:"max_steps,omitempty"`
+	MaxContextTokens int           `json:"max_context_tokens,omitempty"`
+	MaxOutputChars   int           `json:"max_output_chars,omitempty"`
+	WorkingTailSize  int           `json:"working_tail_size,omitempty"`
+	BaseURL          string        `json:"base_url,omitempty"`
+	APIKey           *string       `json:"api_key,omitempty"`
+	APIType          string        `json:"api_type,omitempty"`
+	CredentialSource string        `json:"credential_source,omitempty"`
+	MCPConfig        *mcp.Config   `json:"mcp_config,omitempty"`
+	DBPath           string        `json:"db_path,omitempty"`
+	Env              []string      `json:"env"`
 }
 
 // SessionStartResult returns the created session identifier.
@@ -97,23 +99,24 @@ type SessionStartResult struct {
 // ConversationStartParams creates a durable conversation and accepts its first prompt.
 // StartID and SubmissionID are client-generated retry identities.
 type ConversationStartParams struct {
-	StartID          string      `json:"start_id"`
-	SubmissionID     string      `json:"submission_id"`
-	Prompt           string      `json:"prompt"`
-	Mode             string      `json:"mode,omitempty"` // queue or steer; initial prompts are normally queue
-	WorkspaceDir     string      `json:"workspace_dir,omitempty"`
-	Model            string      `json:"model,omitempty"`
-	ReasoningEffort  *string     `json:"reasoning_effort,omitempty"`
-	MaxSteps         int         `json:"max_steps,omitempty"`
-	MaxContextTokens int         `json:"max_context_tokens,omitempty"`
-	MaxOutputChars   int         `json:"max_output_chars,omitempty"`
-	WorkingTailSize  int         `json:"working_tail_size,omitempty"`
-	BaseURL          string      `json:"base_url,omitempty"`
-	APIKey           *string     `json:"api_key,omitempty"`
-	APIType          string      `json:"api_type,omitempty"`
-	MCPConfig        *mcp.Config `json:"mcp_config,omitempty"`
-	DBPath           string      `json:"db_path,omitempty"`
-	Env              []string    `json:"env,omitempty"`
+	Policy           policy.Policy `json:"policy"`
+	StartID          string        `json:"start_id"`
+	SubmissionID     string        `json:"submission_id"`
+	Prompt           string        `json:"prompt"`
+	Mode             string        `json:"mode,omitempty"` // queue or steer; initial prompts are normally queue
+	WorkspaceDir     string        `json:"workspace_dir,omitempty"`
+	Model            string        `json:"model,omitempty"`
+	ReasoningEffort  *string       `json:"reasoning_effort,omitempty"`
+	MaxSteps         int           `json:"max_steps,omitempty"`
+	MaxContextTokens int           `json:"max_context_tokens,omitempty"`
+	MaxOutputChars   int           `json:"max_output_chars,omitempty"`
+	WorkingTailSize  int           `json:"working_tail_size,omitempty"`
+	BaseURL          string        `json:"base_url,omitempty"`
+	APIKey           *string       `json:"api_key,omitempty"`
+	APIType          string        `json:"api_type,omitempty"`
+	MCPConfig        *mcp.Config   `json:"mcp_config,omitempty"`
+	DBPath           string        `json:"db_path,omitempty"`
+	Env              []string      `json:"env"`
 }
 
 // ConversationStartResult identifies the accepted conversation and initial turn.
@@ -127,21 +130,22 @@ type ConversationStartResult struct {
 
 // ConversationResumeParams restores a conversation by ID or selects the latest in a workspace.
 type ConversationResumeParams struct {
-	WorkspaceDir     string      `json:"workspace_dir"`
-	ConversationID   string      `json:"conversation_id,omitempty"`
-	DBPath           string      `json:"db_path,omitempty"`
-	Model            string      `json:"model,omitempty"`
-	BaseURL          string      `json:"base_url,omitempty"`
-	APIType          string      `json:"api_type,omitempty"`
-	CredentialSource string      `json:"credential_source,omitempty"`
-	APIKey           *string     `json:"api_key,omitempty"`
-	ReasoningEffort  *string     `json:"reasoning_effort,omitempty"`
-	MaxSteps         int         `json:"max_steps,omitempty"`
-	MaxContextTokens int         `json:"max_context_tokens,omitempty"`
-	MaxOutputChars   int         `json:"max_output_chars,omitempty"`
-	WorkingTailSize  int         `json:"working_tail_size,omitempty"`
-	MCPConfig        *mcp.Config `json:"mcp_config,omitempty"`
-	Env              []string    `json:"env,omitempty"`
+	Policy           policy.Policy `json:"policy"`
+	WorkspaceDir     string        `json:"workspace_dir"`
+	ConversationID   string        `json:"conversation_id,omitempty"`
+	DBPath           string        `json:"db_path,omitempty"`
+	Model            string        `json:"model,omitempty"`
+	BaseURL          string        `json:"base_url,omitempty"`
+	APIType          string        `json:"api_type,omitempty"`
+	CredentialSource string        `json:"credential_source,omitempty"`
+	APIKey           *string       `json:"api_key,omitempty"`
+	ReasoningEffort  *string       `json:"reasoning_effort,omitempty"`
+	MaxSteps         int           `json:"max_steps,omitempty"`
+	MaxContextTokens int           `json:"max_context_tokens,omitempty"`
+	MaxOutputChars   int           `json:"max_output_chars,omitempty"`
+	WorkingTailSize  int           `json:"working_tail_size,omitempty"`
+	MCPConfig        *mcp.Config   `json:"mcp_config,omitempty"`
+	Env              []string      `json:"env"`
 }
 
 // ConversationResumeResult reports the attached conversation and current state.
@@ -321,6 +325,8 @@ type TurnInterruptResult struct {
 type DaemonCapabilitiesResult struct {
 	ProtocolVersion int      `json:"protocol_version"`
 	Methods         []string `json:"methods"`
+	ExecutionPolicy bool     `json:"execution_policy"`
+	RestrictedShell bool     `json:"restricted_shell"`
 }
 
 // OutputReadParams selects a byte range from a worker-local tool output.

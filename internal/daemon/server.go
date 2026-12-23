@@ -17,6 +17,7 @@ import (
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
 	"github.com/hoangndst/buddy-agent/internal/daemon/security"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
+	"github.com/hoangndst/buddy-agent/internal/tools/subprocess"
 )
 
 // Server coordinates the Unix Domain Socket listener, client connection pumps,
@@ -231,7 +232,7 @@ func (s *Server) dispatchMessage(client *clientConnection, msg *protocol.JSONRPC
 
 	case protocol.MethodDaemonCapabilities:
 		if msg.ID != nil {
-			res, _ := protocol.NewResponse(*msg.ID, protocol.DaemonCapabilitiesResult{ProtocolVersion: 1, Methods: []string{
+			res, _ := protocol.NewResponse(*msg.ID, protocol.DaemonCapabilitiesResult{ProtocolVersion: 1, ExecutionPolicy: true, RestrictedShell: subprocess.SandboxInstalled(), Methods: []string{
 				protocol.MethodSessionStart, protocol.MethodSessionAttach, protocol.MethodSessionDetach,
 				protocol.MethodSessionCancel, protocol.MethodPermissionRespond, protocol.MethodDaemonPing,
 				protocol.MethodDaemonStatus, protocol.MethodConversationStart, protocol.MethodConversationResume,
@@ -316,6 +317,10 @@ func (s *Server) dispatchMessage(client *clientConnection, msg *protocol.JSONRPC
 			return
 		}
 		worker, record, err := s.sessionMgr.ResumeConversation(s.ctx, params, client)
+		if errors.Is(err, errPolicyMismatch) {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, errPolicyMismatch.Error(), nil))
+			return
+		}
 		if err != nil {
 			code := protocol.ErrCodeInternalError
 			if errors.Is(err, persistence.ErrSessionNotFound) {
@@ -634,14 +639,7 @@ func (s *Server) dispatchMessage(client *clientConnection, msg *protocol.JSONRPC
 				if params.SessionID != "" && worker.sessionID != params.SessionID {
 					continue
 				}
-				if !worker.IsController(client) {
-					continue
-				}
-				decision := "deny"
-				if params.Decision == protocol.DecisionAllowOnce {
-					decision = "allow"
-				}
-				if err := worker.RespondPermission(params.RequestID, decision); err == nil {
+				if err := worker.RespondPermission(client, params.RequestID, params.Decision == protocol.DecisionAllowOnce); err == nil {
 					responded = true
 					break
 				}

@@ -41,3 +41,44 @@ func TestRecoveryNoticeDoesNotMarkConnectionAsNeedingAttention(t *testing.T) {
 		t.Fatalf("recovery notice was presented as an error: %q", plain)
 	}
 }
+
+func TestPolicyFooterAtNormalAndCompactWidths(t *testing.T) {
+	p := PolicyView{Sandbox: "workspace-write", Approval: "on-request", Network: "disabled", RestrictedShell: true}
+	for _, width := range []int{40, 80, 120} {
+		rows := RenderFooter(Footer{Width: width, Height: 24, Standard: width >= 80, Composer: "draft", Policy: p, Standalone: true, State: "running"})
+		plain := ansi.Strip(strings.Join(rows, "\n"))
+		for _, want := range []string{"draft", "workspace-write", "on-request", "net off", "Standalone"} {
+			if !strings.Contains(plain, want) {
+				t.Fatalf("at %d missing %q in %q", width, want, plain)
+			}
+		}
+		if strings.Contains(plain, "detach") || width >= 80 && (!strings.Contains(plain, "Ctrl+C stop") || !strings.Contains(plain, "/status")) {
+			t.Fatalf("standalone footer %q", plain)
+		}
+		for _, row := range rows {
+			if ansi.StringWidth(row) > width {
+				t.Fatalf("overflow: %q", row)
+			}
+		}
+	}
+}
+
+func TestPolicyScopeReflectsToolRestrictions(t *testing.T) {
+	for _, tc := range []struct {
+		p            PolicyView
+		scope, shell string
+	}{
+		{PolicyView{"full-access", "always", "enabled", false}, "full-access", "Host shell"},
+		{PolicyView{"full-access", "always", "disabled", true}, "workspace-write", "Bubblewrap required"},
+		{PolicyView{"read-only", "on-request", "enabled", false}, "read-only", "launcher unavailable"},
+		{PolicyView{"full-access", "never", "enabled", true}, "read-only", "Unavailable with approval never"},
+	} {
+		if got := tc.p.summary(80); !strings.HasPrefix(got, tc.scope) {
+			t.Errorf("wrong scope: %q", got)
+		}
+		status := tc.p.Status("test", "/tmp", false)
+		if !strings.Contains(status, tc.shell) || !strings.Contains(status, "Ctrl+C detaches") {
+			t.Errorf("wrong status: %q", status)
+		}
+	}
+}

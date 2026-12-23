@@ -26,6 +26,7 @@ import (
 	"github.com/hoangndst/buddy-agent/internal/client"
 	"github.com/hoangndst/buddy-agent/internal/cmdutil"
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
+	"github.com/hoangndst/buddy-agent/internal/execenv"
 	"github.com/hoangndst/buddy-agent/internal/mcp"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
 	"github.com/hoangndst/buddy-agent/internal/tui"
@@ -33,6 +34,7 @@ import (
 )
 
 type conversationTUI struct {
+	restrictedShell        bool
 	ctx                    context.Context
 	client                 conversationAPI
 	workspace              string
@@ -162,6 +164,7 @@ type conversationResumedMsg struct {
 	err                  error
 }
 type conversationSyncMsg struct {
+	approvalVersion uint64
 	result          *protocol.ConversationSyncResult
 	fromWorkerEpoch string
 	err             error
@@ -215,6 +218,9 @@ func runConversationTUIWithAPI(ctx context.Context, f *cmdutil.Factory, api conv
 	if err != nil {
 		return fmt.Errorf("check daemon capabilities: %w", err)
 	}
+	if !capabilities.ExecutionPolicy {
+		return fmt.Errorf("this daemon cannot confirm execution policy support. Restart it before continuing")
+	}
 	if !containsConversationMethods(capabilities.Methods) {
 		return fmt.Errorf("this daemon does not support M9 conversations; restart it when its current work is safe to stop, then retry")
 	}
@@ -230,16 +236,18 @@ func runConversationTUIWithAPI(ctx context.Context, f *cmdutil.Factory, api conv
 	uiModel := tui.NewModel(tui.Header{Model: params.Model, Workspace: workspace})
 	uiModel.Composer.History = history
 	m := &conversationTUI{
-		ctx:          ctx,
-		client:       api,
-		workspace:    workspace,
-		startParams:  params,
-		databasePath: params.DBPath,
-		standalone:   standalone,
-		state:        "ready",
-		ui:           uiModel,
+		ctx:             ctx,
+		client:          api,
+		workspace:       workspace,
+		startParams:     params,
+		restrictedShell: capabilities.RestrictedShell,
+		databasePath:    params.DBPath,
+		standalone:      standalone,
+		state:           "ready",
+		ui:              uiModel,
 	}
 	for _, command := range []tui.SlashCommand{
+		{Name: "/status", Description: "Show workspace, approvals and tool access"},
 		{Name: "/help", Description: "Show available commands"},
 		{Name: "/clear", Description: "Clear the transcript"},
 		{Name: "/quit", Description: "Exit the client"},
@@ -256,7 +264,7 @@ func runConversationTUIWithAPI(ctx context.Context, f *cmdutil.Factory, api conv
 	if historyErr != nil {
 		m.errorText = fmt.Sprintf("load prompt history: %v", historyErr)
 	}
-	if f.MCPConfigLoader != nil {
+	if f.Policy.ExternalTools() && f.MCPConfigLoader != nil {
 		home := ""
 		if f.UserHome != nil {
 			home, _ = f.UserHome()
@@ -380,7 +388,7 @@ func runConversationLines(ctx context.Context, f *cmdutil.Factory, socketPath st
 
 func waitConversationSubmissionTerminal(ctx context.Context, f *cmdutil.Factory, cl *client.Client, conversationID, submissionID, turnID string) error {
 	return waitConversationSubmissionEvents(ctx, f, conversationID, submissionID, turnID,
-		cl.ConversationEvents(), cl.ConversationEventGaps(),
+		cl.ConversationEvents(), cl.ConversationEventGaps(), cl,
 		func(targetSubmissionID, targetTurnID string) (*protocol.ConversationSyncResult, error) {
 			return cl.SyncConversation(protocol.ConversationSyncParams{ConversationID: conversationID, PageSize: 1, TargetSubmissionID: targetSubmissionID, TargetTurnID: targetTurnID, OmitTurns: true})
 		},
@@ -391,10 +399,19 @@ func waitConversationSubmissionTerminal(ctx context.Context, f *cmdutil.Factory,
 		})
 }
 
+type linePermissionClient interface {
+	PermissionRequests() <-chan protocol.PermissionRequestNotification
+	RespondConversationPermission(conversationID, turnID, requestID, decision string) error
+}
+
 func waitConversationSubmissionEvents(ctx context.Context, f *cmdutil.Factory, conversationID, submissionID, turnID string,
-	events <-chan protocol.SessionEventNotification, gaps <-chan struct{},
+	events <-chan protocol.SessionEventNotification, gaps <-chan struct{}, permissions linePermissionClient,
 	snapshot func(submissionID, turnID string) (*protocol.ConversationSyncResult, error), fullSnapshot func() (*protocol.ConversationSyncResult, error), resync func() error,
 ) error {
+	var requests <-chan protocol.PermissionRequestNotification
+	if permissions != nil {
+		requests = permissions.PermissionRequests()
+	}
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	terminalTurns := make(map[string]bool)
@@ -473,6 +490,18 @@ func waitConversationSubmissionEvents(ctx context.Context, f *cmdutil.Factory, c
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case req, ok := <-requests:
+			if !ok {
+				requests = nil
+				continue
+			}
+			if req.ConversationID != conversationID {
+				continue
+			}
+			// Line input is conversation text, never evidence of consent.
+			if err := permissions.RespondConversationPermission(conversationID, req.TurnID, req.RequestID, string(protocol.DecisionDeny)); err != nil {
+				return fmt.Errorf("deny unattended tool request: %w", err)
+			}
 		case evt, ok := <-events:
 			if !ok {
 				return fmt.Errorf("conversation daemon connection closed")
@@ -871,6 +900,11 @@ func (m *conversationTUI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if msg.result != nil && msg.result.ConversationID != m.conversation {
 				return m, nil
 			}
+			// The daemon can publish a permission request while reading the
+			// transcript. An older snapshot must not erase that live prompt.
+			if msg.approvalVersion != m.approvalGeneration {
+				return m, m.syncConversation()
+			}
 			m.loadSync(msg.result)
 			return m, m.watchEvent()
 		}
@@ -960,6 +994,11 @@ func (m *conversationTUI) handlePromptInput(input string) tea.Cmd {
 		return m.listWorkspaces(m.nextPickerGeneration())
 	}
 	m.pickerGeneration++
+	if text == "/status" {
+		body := m.policyView().Status(strconv.QuoteToGraphic(m.startParams.Model), strconv.QuoteToGraphic(m.workspace), m.standalone)
+		m.appendBlock(TranscriptBlock{Kind: BlockSystemStatus, Role: "system", Body: body, CreatedAt: time.Now()})
+		return nil
+	}
 	if text == "/help" {
 		var help strings.Builder
 		for _, command := range m.ui.Composer.Commands.Commands() {
@@ -1098,6 +1137,11 @@ func (m *conversationTUI) headerLines(standard bool) []string {
 	})
 }
 
+func (m *conversationTUI) policyView() tui.PolicyView {
+	p := m.startParams.Policy.Defaults()
+	return tui.PolicyView{Sandbox: p.Sandbox, Approval: p.Approval, Network: p.Network, RestrictedShell: m.restrictedShell}
+}
+
 func (m *conversationTUI) renderBottom(emergency, standard bool) []string {
 	queued, steering := len(m.queued), len(m.steers)
 	for _, submission := range m.pendingStart {
@@ -1119,7 +1163,8 @@ func (m *conversationTUI) renderBottom(emergency, standard bool) []string {
 		renderedError = errStyle.Render(terminalText(m.errorText))
 	}
 	return tui.RenderFooter(tui.Footer{
-		Width: m.ui.Width, Height: m.ui.Height, Emergency: emergency, Standard: standard,
+		Policy: m.policyView(),
+		Width:  m.ui.Width, Height: m.ui.Height, Emergency: emergency, Standard: standard,
 		PendingApproval: m.hasPendingApproval(), ApprovalView: approvalView, ApprovalKeys: approvalKeys,
 		Queued: queued, Steering: steering, Error: renderedError, Notice: terminalText(m.noticeText),
 		HasError: m.errorText != "", Completion: m.completionLines(), Composer: composer,
@@ -1369,6 +1414,7 @@ func (m *conversationTUI) resolvePendingApproval(requestID string, generation ui
 	if index < 0 {
 		return false
 	}
+	m.approvalGeneration++
 	copy(m.pendingApprovals[index:], m.pendingApprovals[index+1:])
 	m.pendingApprovals = m.pendingApprovals[:len(m.pendingApprovals)-1]
 	_, _ = m.ui.Update(tui.Event{Kind: tui.EventApprovalResolved, ApprovalGeneration: generation})
@@ -1423,10 +1469,10 @@ func (m *conversationTUI) respondPermission(request *pendingApprovalRequest, par
 }
 
 func (m *conversationTUI) syncConversation() tea.Cmd {
-	id, epoch := m.conversation, m.workerEpoch
+	id, epoch, version := m.conversation, m.workerEpoch, m.approvalGeneration
 	return func() tea.Msg {
 		result, err := readConversationSnapshot(m.client, id)
-		return conversationSyncMsg{result: result, fromWorkerEpoch: epoch, err: err}
+		return conversationSyncMsg{approvalVersion: version, result: result, fromWorkerEpoch: epoch, err: err}
 	}
 }
 
@@ -2013,7 +2059,7 @@ func conversationResumeParamsForWorkspace(workspace, conversationID, dbPath stri
 
 func conversationResumeParams(workspace, conversationID string, start protocol.ConversationStartParams) protocol.ConversationResumeParams {
 	return protocol.ConversationResumeParams{
-		WorkspaceDir: workspace, ConversationID: conversationID, DBPath: start.DBPath,
+		Policy: start.Policy, WorkspaceDir: workspace, ConversationID: conversationID, DBPath: start.DBPath,
 		Model: start.Model, BaseURL: start.BaseURL, APIType: start.APIType, APIKey: start.APIKey,
 		ReasoningEffort: start.ReasoningEffort, MaxSteps: start.MaxSteps, MaxContextTokens: start.MaxContextTokens,
 		MaxOutputChars: start.MaxOutputChars, WorkingTailSize: start.WorkingTailSize, MCPConfig: start.MCPConfig, Env: start.Env,
@@ -2084,7 +2130,7 @@ func buildConversationStartParams(f *cmdutil.Factory) (protocol.ConversationStar
 		return protocol.ConversationStartParams{}, "", fmt.Errorf("load configuration: %w", err)
 	}
 	workspace := "."
-	params := protocol.ConversationStartParams{}
+	params := protocol.ConversationStartParams{Policy: f.Policy}
 	if cfg != nil {
 		if cfg.WorkspaceDir != "" {
 			workspace = cfg.WorkspaceDir
@@ -2106,10 +2152,10 @@ func buildConversationStartParams(f *cmdutil.Factory) (protocol.ConversationStar
 	}
 	if f.WorkDir != nil && f.Environ != nil {
 		if cwd, cwdErr := f.WorkDir(); cwdErr == nil && cwd != "" {
-			params.Env, _ = absolutizePATHEntries(f.Environ(), cwd)
+			params.Env, _ = absolutizePATHEntries(execenv.Filter(f.Environ()), cwd)
 		}
 	}
-	if f.MCPConfigLoader != nil {
+	if f.Policy.ExternalTools() && f.MCPConfigLoader != nil {
 		home, _ := f.UserHome()
 		params.MCPConfig, _ = f.MCPConfigLoader(workspace, home)
 	}

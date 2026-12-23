@@ -20,6 +20,8 @@ import (
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
 	"github.com/hoangndst/buddy-agent/internal/history"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
+	"github.com/hoangndst/buddy-agent/internal/policy"
+	"github.com/hoangndst/buddy-agent/internal/testutil"
 	"github.com/hoangndst/buddy-agent/internal/tools"
 )
 
@@ -47,8 +49,7 @@ func (m *mockProvider) Generate(_ context.Context, _ provider.GenerateRequest) (
 }
 
 func TestServer_LifecycleAndIPC(t *testing.T) {
-	tempDir := t.TempDir()
-	sockPath := filepath.Join(tempDir, "daemon_test.sock")
+	sockPath := testutil.SocketPath(t)
 
 	sockMgr := NewSocketManager(sockPath)
 
@@ -377,6 +378,7 @@ func TestSessionManager_StartConversationAndQueueSubmissions(t *testing.T) {
 
 func TestResumeConversationRequiresEphemeralCredentialAndReconfigures(t *testing.T) {
 	workspace := t.TempDir()
+	selected := policy.Policy{Sandbox: "workspace-write", Approval: "on-request", Network: "disabled"}
 	dbPath := filepath.Join(workspace, "buddy.db")
 	store, err := persistence.NewSQLiteStore(dbPath)
 	if err != nil {
@@ -388,14 +390,14 @@ func TestResumeConversationRequiresEphemeralCredentialAndReconfigures(t *testing
 	calls := make(chan struct{}, 4)
 	factory := func(sessionID string, params protocol.SessionStartParams, emitHandler agent.EventHandler) (*agent.Engine, func(), error) {
 		eng := agent.NewEngine(resumeTestProvider{calls: calls}, params.Model, 3, tools.NewRegistry(1000), nil, emitHandler,
-			agent.WithSystemPromptOverride("system"), agent.WithStore(store), agent.WithWorkspaceDir(workspace), agent.WithSessionIDOverride(sessionID),
+			agent.WithExecutionPolicy(params.Policy), agent.WithSystemPromptOverride("system"), agent.WithStore(store), agent.WithWorkspaceDir(workspace), agent.WithSessionIDOverride(sessionID),
 			agent.WithProviderMetadata(params.BaseURL, params.APIType, 1000))
 		return eng, nil, nil
 	}
 	secret := "ephemeral-test-secret"
 	manager := NewSessionManager(factory)
 	_, started, err := manager.StartConversation(t.Context(), protocol.ConversationStartParams{
-		StartID: "ephemeral-start", SubmissionID: "ephemeral-first", Prompt: "first prompt", WorkspaceDir: workspace,
+		Policy: selected, StartID: "ephemeral-start", SubmissionID: "ephemeral-first", Prompt: "first prompt", WorkspaceDir: workspace,
 		Model: "test-model", BaseURL: "https://provider.example/v1", APIType: "chat", APIKey: &secret,
 	}, nil)
 	if err != nil {
@@ -415,7 +417,7 @@ func TestResumeConversationRequiresEphemeralCredentialAndReconfigures(t *testing
 		time.Sleep(10 * time.Millisecond)
 	}
 	profile, err := store.GetConversationProviderProfile(t.Context(), started.ConversationID)
-	if err != nil || profile == nil || profile.CredentialSource != persistence.ConversationCredentialEphemeral || profile.BaseURL != "https://provider.example/v1" || profile.APIType != "chat" {
+	if err != nil || profile == nil || profile.Policy != selected || profile.CredentialSource != persistence.ConversationCredentialEphemeral || profile.BaseURL != "https://provider.example/v1" || profile.APIType != "chat" {
 		t.Fatalf("provider profile did not preserve safe settings/source: profile=%+v err=%v", profile, err)
 	}
 	if strings.Contains(fmt.Sprintf("%+v", profile), secret) {
@@ -442,7 +444,7 @@ func TestResumeConversationRequiresEphemeralCredentialAndReconfigures(t *testing
 	t.Cleanup(func() { _ = store.Close() })
 	restoredManager := NewSessionManager(func(sessionID string, params protocol.SessionStartParams, emitHandler agent.EventHandler) (*agent.Engine, func(), error) {
 		eng := agent.NewEngine(resumeTestProvider{calls: calls}, params.Model, 3, tools.NewRegistry(1000), nil, emitHandler,
-			agent.WithSystemPromptOverride("system"), agent.WithStore(store), agent.WithWorkspaceDir(workspace), agent.WithSessionIDOverride(sessionID),
+			agent.WithExecutionPolicy(params.Policy), agent.WithSystemPromptOverride("system"), agent.WithStore(store), agent.WithWorkspaceDir(workspace), agent.WithSessionIDOverride(sessionID),
 			agent.WithProviderMetadata(params.BaseURL, params.APIType, 1000))
 		return eng, nil, nil
 	})
@@ -450,6 +452,10 @@ func TestResumeConversationRequiresEphemeralCredentialAndReconfigures(t *testing
 		WorkspaceDir: workspace, ConversationID: started.ConversationID, DBPath: dbPath,
 		Model: "test-model", BaseURL: "https://provider.example/v1", APIType: "chat",
 	}
+	if _, _, err := restoredManager.ResumeConversation(t.Context(), resume, nil); !errors.Is(err, errPolicyMismatch) {
+		t.Fatalf("changed policy after restart: %v", err)
+	}
+	resume.Policy = selected
 	restored, _, err := restoredManager.ResumeConversation(t.Context(), resume, nil)
 	if err != nil {
 		t.Fatalf("restore history without ephemeral key: %v", err)
@@ -460,6 +466,11 @@ func TestResumeConversationRequiresEphemeralCredentialAndReconfigures(t *testing
 	snapshot, _, err := restored.Sync(t.Context(), protocol.ConversationSyncParams{ConversationID: started.ConversationID}, nil)
 	if err != nil || snapshot.ExecutionBlocked == "" || len(snapshot.Transcript) == 0 {
 		t.Fatalf("blocked restore did not expose history and reason: snapshot=%+v err=%v", snapshot, err)
+	}
+	changed := resume
+	changed.Policy.Approval = "always"
+	if _, _, err := restoredManager.ResumeConversation(t.Context(), changed, nil); !errors.Is(err, errPolicyMismatch) {
+		t.Fatalf("changed live policy: %v", err)
 	}
 	resume.APIKey = &secret
 	resume.ConversationID = ""
@@ -646,9 +657,10 @@ func TestRestoredIdleConversationsParticipateInEvictionCap(t *testing.T) {
 	if _, ok := restoredManager.GetConversation(conversationIDs[0]); ok {
 		t.Fatal("oldest idle worker remained resident")
 	}
+	// The manager removes the worker before releasing its lock and calling Evict.
 	select {
 	case <-first.done:
-	default:
+	case <-time.After(2 * time.Second):
 		t.Fatal("evicted idle worker did not finish cleanup")
 	}
 	restoredManager.Drain(time.Second)
@@ -705,8 +717,7 @@ func waitForConversationTurns(t *testing.T, store persistence.Store, conversatio
 }
 
 func TestServer_DoneSignalsAfterDrain(t *testing.T) {
-	tempDir := t.TempDir()
-	sockPath := filepath.Join(tempDir, "drain_test.sock")
+	sockPath := testutil.SocketPath(t)
 
 	factory := func(_ string, _ protocol.SessionStartParams, emitHandler agent.EventHandler) (*agent.Engine, func(), error) {
 		return agent.NewEngine(
@@ -761,8 +772,7 @@ func TestServer_DoneSignalsAfterDrain(t *testing.T) {
 }
 
 func TestServer_OversizedFrameClosesConnectionWithoutLoop(t *testing.T) {
-	tempDir := t.TempDir()
-	sockPath := filepath.Join(tempDir, "oversized_test.sock")
+	sockPath := testutil.SocketPath(t)
 
 	sockMgr := NewSocketManager(sockPath)
 	sm := NewSessionManager(nil)

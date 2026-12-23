@@ -1,0 +1,32 @@
+package cmdutil
+
+import (
+	"time"
+
+	"github.com/hoangndst/buddy-agent/internal/memory"
+	"github.com/hoangndst/buddy-agent/internal/policy"
+	"github.com/hoangndst/buddy-agent/internal/tools"
+	"github.com/hoangndst/buddy-agent/internal/tools/subprocess"
+)
+
+// NativeTools makes unavailable capabilities absent from both the model schema
+// and the registry cloned by child agents.
+func NativeTools(p policy.Policy, workspace string, limit int, env []string, mem *memory.Manager) *tools.Registry {
+	reg := tools.NewRegistry(limit)
+	p = p.Defaults()
+	reg.Register(tools.NewReadFileTool(workspace))
+	reg.Register(tools.NewListDirectoryTool(workspace))
+	reg.Register(tools.NewSearchFilesTool(workspace))
+	if p.Sandbox != "read-only" && p.Approval != "never" {
+		reg.Register(tools.NewWriteFileTool(workspace))
+		reg.Register(tools.NewEditFileTool(workspace))
+	}
+	if p.Approval != "never" && (p.ExternalTools() || subprocess.SandboxInstalled()) {
+		reg.Register(tools.NewBashTool(workspace, time.Minute, tools.WithShellPolicy(p), tools.WithMaxOutputBytes(limit), tools.WithEnv(env)))
+	}
+	if p.ExternalTools() {
+		reg.Register(tools.NewSaveMemoryTool(mem))
+		reg.Register(tools.NewCreateSkillTool(mem))
+	}
+	return reg
+}

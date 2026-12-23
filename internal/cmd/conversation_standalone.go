@@ -13,11 +13,6 @@ import (
 )
 
 func runConversationStandalone(ctx context.Context, f *cmdutil.Factory, continueLatest bool) error {
-	engine, cleanup, err := setupEngine(ctx, f)
-	if err != nil {
-		return err
-	}
-	defer cleanup()
 	cfg, err := f.ConfigLoader()
 	if err != nil {
 		return fmt.Errorf("load configuration: %w", err)
@@ -34,12 +29,23 @@ func runConversationStandalone(ctx context.Context, f *cmdutil.Factory, continue
 		}
 		maxSteps = cfg.MaxSteps
 	}
-	store := engine.PersistenceStore()
+	var store persistence.Store
 	var runtime *agent.ConversationRuntime
 	conversationID := ""
 	if continueLatest {
-		if store == nil {
+		if f.Store == nil {
 			return fmt.Errorf("persistence store is required to continue a conversation")
+		}
+		var closeStore func()
+		store, closeStore, err = f.Store()
+		if err != nil {
+			return err
+		}
+		if closeStore != nil {
+			defer closeStore()
+		}
+		if store == nil {
+			return fmt.Errorf("conversation store unavailable")
 		}
 		conversations, err := store.ListConversations(ctx, workspace, 1)
 		if err != nil {
@@ -49,6 +55,24 @@ func runConversationStandalone(ctx context.Context, f *cmdutil.Factory, continue
 			return fmt.Errorf("no conversations found in workspace %q; run bare buddy to start one", workspace)
 		}
 		conversationID = conversations[0].ID
+		profile, err := store.GetConversationProviderProfile(ctx, conversationID)
+		if err != nil {
+			return err
+		}
+		if profile != nil && profile.Policy.Defaults() != f.Policy.Defaults() {
+			return fmt.Errorf("resume with the conversation's original --sandbox, --approval and --network settings")
+		}
+		local := *f
+		local.Store = func() (persistence.Store, func(), error) { return store, nil, nil }
+		f = &local
+	}
+	engine, cleanup, err := setupEngine(ctx, f)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	store = engine.PersistenceStore()
+	if continueLatest {
 		runtime, err = agent.RestoreConversationRuntime(ctx, engine, store, conversationID)
 		if err != nil {
 			return fmt.Errorf("restore conversation %s: %w", conversationID, err)
@@ -94,8 +118,9 @@ func runConversationStandalone(ctx context.Context, f *cmdutil.Factory, continue
 			fingerprint := persistence.SubmissionFingerprint(prompt, persistence.SubmissionQueue)
 			now := time.Now().UTC()
 			_, err := store.CreateConversation(ctx, &persistence.ConversationStartRequest{
-				Session: persistence.SessionRecord{ID: conversationID, CreatedAt: now, UpdatedAt: now, Status: persistence.StatusRunning, Task: prompt, Model: model, WorkingDir: workspace, MaxSteps: maxSteps},
-				StartID: newConversationID("start"), PayloadFingerprint: fingerprint,
+				ProviderProfile: &persistence.ConversationProviderProfile{Policy: f.Policy, Model: model, MaxSteps: maxSteps, CredentialSource: persistence.ConversationCredentialEphemeral},
+				Session:         persistence.SessionRecord{ID: conversationID, CreatedAt: now, UpdatedAt: now, Status: persistence.StatusRunning, Task: prompt, Model: model, WorkingDir: workspace, MaxSteps: maxSteps},
+				StartID:         newConversationID("start"), PayloadFingerprint: fingerprint,
 				FirstSubmission: persistence.SubmissionRecord{SubmissionID: submissionID, Prompt: prompt, Mode: persistence.SubmissionQueue, PayloadFingerprint: fingerprint, TurnID: &turnID},
 			})
 			if err != nil {

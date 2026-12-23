@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/hoangndst/buddy-agent/internal/policy"
 )
 
 var (
@@ -161,17 +163,18 @@ type ConversationStartRequest struct {
 
 // ConversationProviderProfile stores nonsecret execution settings required to restore a conversation.
 type ConversationProviderProfile struct {
-	BaseURL           string `json:"base_url"`
-	APIType           string `json:"api_type"`
-	Model             string `json:"model"`
-	ReasoningEffort   string `json:"reasoning_effort,omitempty"`
-	MaxSteps          int    `json:"max_steps"`
-	MaxContextTokens  int    `json:"max_context_tokens"`
-	MaxOutputChars    int    `json:"max_output_chars"`
-	WorkingTailSize   int    `json:"working_tail_size"`
-	CredentialSource  string `json:"credential_source"`
-	RequiresMCPConfig bool   `json:"requires_mcp_config,omitempty"`
-	RequiresEnv       bool   `json:"requires_env,omitempty"`
+	Policy            policy.Policy `json:"policy,omitempty"`
+	BaseURL           string        `json:"base_url"`
+	APIType           string        `json:"api_type"`
+	Model             string        `json:"model"`
+	ReasoningEffort   string        `json:"reasoning_effort,omitempty"`
+	MaxSteps          int           `json:"max_steps"`
+	MaxContextTokens  int           `json:"max_context_tokens"`
+	MaxOutputChars    int           `json:"max_output_chars"`
+	WorkingTailSize   int           `json:"working_tail_size"`
+	CredentialSource  string        `json:"credential_source"`
+	RequiresMCPConfig bool          `json:"requires_mcp_config,omitempty"`
+	RequiresEnv       bool          `json:"requires_env,omitempty"`
 }
 
 const (

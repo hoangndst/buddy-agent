@@ -14,6 +14,7 @@ import (
 	"github.com/hoangndst/buddy-agent/internal/daemon"
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
+	"github.com/hoangndst/buddy-agent/internal/tools/subprocess"
 )
 
 type localConversationAPI struct {
@@ -49,7 +50,7 @@ func newLocalConversationAPI(ctx context.Context, f *cmdutil.Factory) (*localCon
 }
 
 func (a *localConversationAPI) Capabilities() (*protocol.DaemonCapabilitiesResult, error) {
-	return &protocol.DaemonCapabilitiesResult{Methods: []string{
+	return &protocol.DaemonCapabilitiesResult{ExecutionPolicy: true, RestrictedShell: subprocess.SandboxInstalled(), Methods: []string{
 		protocol.MethodConversationStart, protocol.MethodConversationResume, protocol.MethodConversationSubmit,
 		protocol.MethodConversationSync, protocol.MethodConversationList, protocol.MethodConversationWorkspaces,
 		protocol.MethodTurnInterrupt, protocol.MethodPermissionRespond,

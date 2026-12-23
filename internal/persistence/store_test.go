@@ -34,8 +34,8 @@ func TestMigrationRunner(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to query user_version: %v", err)
 	}
-	if version != 5 {
-		t.Errorf("expected user_version 5, got %d", version)
+	if version != 6 {
+		t.Errorf("expected user_version 6, got %d", version)
 	}
 }
 
@@ -86,8 +86,8 @@ func TestMigration003BackfillsExistingSessionsAsTasks(t *testing.T) {
 				t.Fatalf("expected legacy row kind %q, got %q", InteractionTask, kind)
 			}
 			var gotVersion int
-			if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&gotVersion); err != nil || gotVersion != 5 {
-				t.Fatalf("expected schema version 5, got %d (err=%v)", gotVersion, err)
+			if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&gotVersion); err != nil || gotVersion != 6 {
+				t.Fatalf("expected schema version 6, got %d (err=%v)", gotVersion, err)
 			}
 		})
 	}
@@ -1076,5 +1076,38 @@ func TestIncrementSessionTokens(t *testing.T) {
 	}
 	if loaded.TokenUsage.TotalTokens != 470 {
 		t.Errorf("expected TotalTokens 470, got %d", loaded.TokenUsage.TotalTokens)
+	}
+}
+
+func TestPolicyProfileV5Upgrade(t *testing.T) {
+	store := newTestStore(t)
+	ctx := t.Context()
+	_, err := store.writerDB.ExecContext(ctx, `
+ DROP TABLE conversation_provider_profiles;
+ CREATE TABLE conversation_provider_profiles (
+ conversation_id TEXT PRIMARY KEY,base_url TEXT,api_type TEXT,model TEXT,reasoning_effort TEXT,
+ max_steps INTEGER,max_context_tokens INTEGER,max_output_chars INTEGER,working_tail_size INTEGER,
+ requires_mcp_config INTEGER,requires_env INTEGER,credential_source TEXT);
+ INSERT INTO conversation_provider_profiles VALUES ('legacy','','','model','',1,2,3,4,0,0,'daemon-default');
+ PRAGMA user_version=5;`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	profile, err := store.GetConversationProviderProfile(ctx, "legacy")
+	if err != nil || profile == nil || profile.Policy.Defaults().Approval != "always" {
+		t.Fatalf("legacy profile: %+v %v", profile, err)
+	}
+	profile.Policy.Sandbox = "read-only"
+	profile.Policy.Network = "disabled"
+	profile.Policy.Approval = "never"
+	if err := store.SaveConversationProviderProfile(ctx, "legacy", profile); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.GetConversationProviderProfile(ctx, "legacy")
+	if err != nil || got == nil || got.Policy != profile.Policy {
+		t.Fatalf("updated policy: %+v %v", got, err)
 	}
 }
