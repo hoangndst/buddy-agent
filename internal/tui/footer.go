@@ -24,6 +24,7 @@ type Footer struct {
 	State                      string
 	Standalone                 bool
 	TranscriptFocused          bool
+	ShimmerPhase               int
 }
 
 // RenderFooter lays out status, approvals, completions, and the composer.
@@ -80,7 +81,7 @@ func RenderFooter(f Footer) []string {
 		}
 		footer := lipgloss.NewStyle().Foreground(ThemeColor("#387E61", "#78B99A")).Render("● "+connection) + "  " + mutedStyle.Render("? shortcuts · / commands")
 		if f.State == "running" {
-			footer = lipgloss.NewStyle().Foreground(ThemeColor("#387E61", "#78B99A")).Render("● "+connection) + "  " + lipgloss.NewStyle().Bold(true).Foreground(ThemeColor("#A94721", "#EFA276")).Render("Working…") + "  " + mutedStyle.Render("/interrupt · Ctrl+C detach")
+			footer = lipgloss.NewStyle().Foreground(ThemeColor("#387E61", "#78B99A")).Render("● "+connection) + "  " + renderShimmer("Working…", f.ShimmerPhase) + "  " + mutedStyle.Render("/interrupt · Ctrl+C detach")
 			if f.Standalone {
 				footer = strings.ReplaceAll(footer, "Ctrl+C detach", "Ctrl+C stop")
 			}
@@ -109,4 +110,21 @@ func fitFooterRows(rows []string, height int) []string {
 		return rows[len(rows)-height:]
 	}
 	return rows
+}
+
+// renderShimmer adds a small moving highlight to the active status label.
+func renderShimmer(text string, phase int) string {
+	base := lipgloss.NewStyle().Bold(true).Foreground(ThemeColor("#A94721", "#EFA276"))
+	highlight := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#FFF1C2"))
+	runes := []rune(text)
+	var out strings.Builder
+	for i, r := range runes {
+		distance := (i - phase + len(runes)) % len(runes)
+		if distance < 2 {
+			out.WriteString(highlight.Render(string(r)))
+		} else {
+			out.WriteString(base.Render(string(r)))
+		}
+	}
+	return out.String()
 }

@@ -82,3 +82,14 @@ func TestPolicyScopeReflectsToolRestrictions(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderShimmerMovesAcrossWorkingLabel(t *testing.T) {
+	first := ansi.Strip(renderShimmer("Working…", 0))
+	next := ansi.Strip(renderShimmer("Working…", 3))
+	if first != "Working…" || next != "Working…" {
+		t.Fatalf("shimmer changed status text: %q %q", first, next)
+	}
+	if renderShimmer("Working…", 0) == renderShimmer("Working…", 3) {
+		t.Fatal("shimmer phase did not change styling")
+	}
+}

@@ -66,6 +66,7 @@ type conversationTUI struct {
 	outputPageIndex        int
 	inspectionGeneration   uint64
 	outputLoading          bool
+	shimmerPhase           int
 }
 
 type linkOpenedMsg struct {
@@ -576,10 +577,16 @@ func isConversationNotFound(err error) bool {
 	return errors.As(err, &rpcErr) && rpcErr.Code == protocol.ErrCodeSessionNotFound
 }
 
+type shimmerTickMsg struct{}
+
+func shimmerTick() tea.Cmd {
+	return tea.Tick(120*time.Millisecond, func(time.Time) tea.Msg { return shimmerTickMsg{} })
+}
+
 func (m *conversationTUI) Init() tea.Cmd {
 	m.ensureUIModel()
 	if m.conversation != "" {
-		return tea.Batch(textarea.Blink, m.loadGitBranch(), m.watchEvent(), m.watchPermission())
+		return tea.Batch(textarea.Blink, m.loadGitBranch(), m.watchEvent(), m.watchPermission(), shimmerTick())
 	}
 	return tea.Batch(textarea.Blink, m.loadGitBranch())
 }
@@ -587,6 +594,12 @@ func (m *conversationTUI) Init() tea.Cmd {
 func (m *conversationTUI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	m.ensureUIModel()
 	switch msg := msg.(type) {
+	case shimmerTickMsg:
+		if m.state != "running" {
+			return m, nil
+		}
+		m.shimmerPhase = (m.shimmerPhase + 1) % 9
+		return m, shimmerTick()
 	case linkOpenedMsg:
 		if msg.err != nil {
 			m.errorText = "Could not open link: " + msg.err.Error()
@@ -1163,8 +1176,8 @@ func (m *conversationTUI) renderBottom(emergency, standard bool) []string {
 		renderedError = errStyle.Render(terminalText(m.errorText))
 	}
 	return tui.RenderFooter(tui.Footer{
-		Policy: m.policyView(),
-		Width:  m.ui.Width, Height: m.ui.Height, Emergency: emergency, Standard: standard,
+		Policy: m.policyView(), ShimmerPhase: m.shimmerPhase,
+		Width: m.ui.Width, Height: m.ui.Height, Emergency: emergency, Standard: standard,
 		PendingApproval: m.hasPendingApproval(), ApprovalView: approvalView, ApprovalKeys: approvalKeys,
 		Queued: queued, Steering: steering, Error: renderedError, Notice: terminalText(m.noticeText),
 		HasError: m.errorText != "", Completion: m.completionLines(), Composer: composer,
