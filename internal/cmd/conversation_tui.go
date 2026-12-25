@@ -1577,7 +1577,7 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				TurnID:          req.TurnID,
 				Answer:          msg.Action.Prompt,
 				SelectedOptions: msg.Action.SelectedOptions,
-				Canceled:        msg.Action.Canceled || (msg.Action.Prompt == "" && len(msg.Action.SelectedOptions) == 0),
+				Canceled:        msg.Action.Canceled,
 			}
 			return m, func() tea.Msg {
 				return askUserRespondedMsg{err: asker.RespondAskUser(resp)}
