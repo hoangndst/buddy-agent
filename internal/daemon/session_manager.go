@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/hoangndst/buddy-agent/internal/agent"
+	"github.com/hoangndst/buddy-agent/internal/agent/provider"
 	"github.com/hoangndst/buddy-agent/internal/checkpoint"
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
 	"github.com/hoangndst/buddy-agent/internal/hooks"
@@ -649,6 +650,20 @@ func (sm *SessionManager) StartConversation(ctx context.Context, params protocol
 	if startResult.Existing {
 		err = worker.StartIdle()
 	} else {
+		if len(params.Images) > 0 {
+			parts := make([]provider.ImagePart, 0, len(params.Images))
+			for _, img := range params.Images {
+				parts = append(parts, provider.ImagePart{
+					MIMEType:   img.MIMEType,
+					Base64Data: img.Base64Data,
+					Filename:   img.Filename,
+				})
+			}
+			if attachErr := worker.AttachImages(parts); attachErr != nil {
+				worker.Stop()
+				return nil, nil, attachErr
+			}
+		}
 		err = worker.Start(firstSubmission)
 	}
 	if err != nil {
@@ -1105,6 +1120,17 @@ func (sm *SessionManager) StartSession(
 		return nil, fmt.Errorf("failed to instantiate engine for session %s: %w", sessionID, err)
 	}
 	sm.attachEngineServices(eng, params.WorkspaceDir)
+	if len(params.Images) > 0 {
+		parts := make([]provider.ImagePart, 0, len(params.Images))
+		for _, img := range params.Images {
+			parts = append(parts, provider.ImagePart{
+				MIMEType:   img.MIMEType,
+				Base64Data: img.Base64Data,
+				Filename:   img.Filename,
+			})
+		}
+		eng.AttachImages(parts)
+	}
 
 	worker = NewSessionWorker(ctx, sessionID, params.Task, eng, controller, cleanup)
 	worker.SetOnComplete(func() {

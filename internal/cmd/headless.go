@@ -2,6 +2,8 @@ package cmd
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/hoangndst/buddy-agent/internal/agent"
+	"github.com/hoangndst/buddy-agent/internal/agent/provider"
 	"github.com/hoangndst/buddy-agent/internal/cmdutil"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
 )
@@ -95,9 +98,16 @@ func (e *headlessEmitter) handleEvent(ev agent.Event) {
 	}
 }
 
-func runHeadlessTask(ctx context.Context, f *cmdutil.Factory, task, format string) error {
+func generateHeadlessSessionID() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return fmt.Sprintf("sess_%s", hex.EncodeToString(b))
+}
+
+func runHeadlessTask(ctx context.Context, f *cmdutil.Factory, task, format string, images []provider.ImagePart, resumeSessionID string) error {
 	task = strings.TrimSpace(task)
-	if task == "" {
+	resumeSessionID = strings.TrimSpace(resumeSessionID)
+	if task == "" && resumeSessionID == "" {
 		return fmt.Errorf("a task prompt is required for --output-format %s", format)
 	}
 	cfg, err := f.ConfigLoader()
@@ -118,13 +128,21 @@ func runHeadlessTask(ctx context.Context, f *cmdutil.Factory, task, format strin
 		stream: format == outputFormatStreamJSON,
 	}
 
-	engine, cleanup, err := setupEngineWithEventHandler(ctx, f, emitter.handleEvent)
+	sessionID := resumeSessionID
+	if sessionID == "" {
+		sessionID = generateHeadlessSessionID()
+	}
+
+	engine, cleanup, err := setupEngineWithEventHandlerAndSessionID(ctx, f, emitter.handleEvent, sessionID)
 	if err != nil {
 		return err
 	}
 	defer cleanup()
 
-	sessionID := ""
+	if len(images) > 0 {
+		engine.AttachImages(images)
+	}
+
 	emitter.emit(map[string]any{
 		"type":       "init",
 		"session_id": sessionID,
@@ -132,7 +150,13 @@ func runHeadlessTask(ctx context.Context, f *cmdutil.Factory, task, format strin
 		"workspace":  workspace,
 	})
 
-	finalText, runErr := engine.Run(ctx, task)
+	var finalText string
+	var runErr error
+	if resumeSessionID != "" {
+		finalText, runErr = engine.Resume(ctx, resumeSessionID, 0)
+	} else {
+		finalText, runErr = engine.Run(ctx, task)
+	}
 
 	var usage persistence.TokenUsage
 	if execRes := engine.LastExecutionResult(); execRes != nil {

@@ -40,7 +40,11 @@ func newCmdStart(f *cmdutil.Factory) *cobra.Command {
 				socketPath = daemon.GetDefaultSocketPath()
 			}
 
-			if !foreground {
+			if foreground && detach {
+				return fmt.Errorf("--foreground and --detach cannot be combined")
+			}
+
+			if detach || !foreground {
 				// Spawn detached background process
 				execPath, err := os.Executable()
 				if err != nil {
@@ -59,18 +63,25 @@ func newCmdStart(f *cmdutil.Factory) *cobra.Command {
 					return fmt.Errorf("failed to start background daemon: %w", err)
 				}
 
-				// Wait for socket to become active
-				deadline := time.Now().Add(2500 * time.Millisecond)
+				// Wait until daemon.ping succeeds on the Unix socket.
+				deadline := time.Now().Add(5 * time.Second)
+				var lastErr error
 				for time.Now().Before(deadline) {
-					time.Sleep(20 * time.Millisecond)
+					time.Sleep(25 * time.Millisecond)
 					cl, err := client.Connect(socketPath)
-					if err == nil {
-						_ = cl.Close()
+					if err != nil {
+						lastErr = err
+						continue
+					}
+					pingErr := cl.Ping()
+					_ = cl.Close()
+					if pingErr == nil {
 						_, _ = fmt.Fprintf(f.IOStreams.Out, "Daemon started in background (PID: %d, socket: %s)\n", proc.Process.Pid, socketPath)
 						return nil
 					}
+					lastErr = pingErr
 				}
-				return fmt.Errorf("daemon started (PID: %d) but socket %s did not become ready", proc.Process.Pid, socketPath)
+				return fmt.Errorf("daemon started (PID: %d) but daemon.ping did not succeed on %s: %v", proc.Process.Pid, socketPath, lastErr)
 			}
 
 			// Foreground execution mode

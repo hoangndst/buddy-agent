@@ -1104,7 +1104,18 @@ func (w *ConversationWorker) interceptTool(ctx context.Context, tool string, raw
 		if err != nil {
 			return false, nil, fmt.Errorf("decode modified bash arguments: %w", err)
 		}
-		canonical, err := json.Marshal(map[string]string{"command": command})
+		canonicalMap := map[string]any{"command": command}
+		if bg, ok := (*response.ModifiedArguments)["background"]; ok {
+			canonicalMap["background"] = bg
+		} else if bg, ok := args["background"]; ok {
+			canonicalMap["background"] = bg
+		}
+		if timeout, ok := (*response.ModifiedArguments)["timeout"]; ok {
+			canonicalMap["timeout"] = timeout
+		} else if timeout, ok := args["timeout"]; ok {
+			canonicalMap["timeout"] = timeout
+		}
+		canonical, err := json.Marshal(canonicalMap)
 		if err != nil {
 			return false, nil, fmt.Errorf("encode modified bash arguments: %w", err)
 		}
@@ -1903,6 +1914,7 @@ func (w *ConversationWorker) Checkpoints() (*protocol.ConversationCheckpointsRes
 		return nil, errors.New("conversation worker is closed")
 	}
 	mgr := w.checkpointMgr
+	ws := w.workspaceDir
 	w.mu.Unlock()
 	if mgr == nil {
 		return &protocol.ConversationCheckpointsResult{
@@ -1914,16 +1926,37 @@ func (w *ConversationWorker) Checkpoints() (*protocol.ConversationCheckpointsRes
 	if err != nil {
 		return nil, err
 	}
+	var currentTree string
+	if strings.TrimSpace(ws) != "" {
+		diffCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if tree, capErr := mgr.Capture(diffCtx, ws); capErr == nil {
+			currentTree = tree
+		}
+		cancel()
+	}
 	out := make([]protocol.ConversationCheckpoint, 0, len(list))
 	for _, cp := range list {
-		out = append(out, protocol.ConversationCheckpoint{
+		item := protocol.ConversationCheckpoint{
 			ID:            cp.ID,
 			TurnID:        cp.TurnID,
 			Step:          cp.Step,
 			PromptPreview: cp.PromptPreview,
 			TreeHash:      cp.TreeHash,
 			CreatedAt:     cp.CreatedAt.UTC().Format(time.RFC3339),
-		})
+		}
+		if currentTree != "" && cp.TreeHash != "" && cp.TreeHash != currentTree {
+			diffCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			if changes, diffErr := mgr.DiffFiles(diffCtx, ws, cp.TreeHash, currentTree); diffErr == nil && len(changes) > 0 {
+				item.FilesChanged = len(changes)
+				paths := make([]string, 0, len(changes))
+				for _, ch := range changes {
+					paths = append(paths, ch.Path)
+				}
+				item.ChangedFiles = paths
+			}
+			cancel()
+		}
+		out = append(out, item)
 	}
 	return &protocol.ConversationCheckpointsResult{
 		ConversationID: w.conversationID,
@@ -1985,9 +2018,21 @@ func (w *ConversationWorker) Rewind(ctx context.Context, params protocol.Convers
 		}
 	}
 
-	if (mode == protocol.RewindModeConversationOnly || mode == protocol.RewindModeCodeAndConversation) && engine != nil {
-		note := fmt.Sprintf("[Rewind] Conversation rewound to checkpoint %s (%s). Disregard actions taken after this checkpoint.", cp.ID, cp.PromptPreview)
-		_ = engine.InjectContextNote(ctx, note)
+	if mode == protocol.RewindModeConversationOnly || mode == protocol.RewindModeCodeAndConversation {
+		if err := w.store.TruncateConversationToStep(ctx, w.conversationID, cp.Step); err != nil {
+			return nil, fmt.Errorf("truncate conversation history to step %d: %w", cp.Step, err)
+		}
+		if engine != nil {
+			newRuntime, err := agent.RestoreConversationRuntime(ctx, engine, w.store, w.conversationID)
+			if err != nil {
+				return nil, fmt.Errorf("reload conversation history after rewind: %w", err)
+			}
+			newRuntime.SetApplySubmissionHook(w.applySubmission)
+			newRuntime.SetTurnOutcomeHook(w.finishTurn)
+			w.mu.Lock()
+			w.runtime = newRuntime
+			w.mu.Unlock()
+		}
 	}
 
 	msg := fmt.Sprintf("Rewound to checkpoint %s (%s): %d file(s) restored.", cp.ID, mode, len(restored))
