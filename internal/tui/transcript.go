@@ -172,16 +172,21 @@ func (t *Transcript) WrappedLines(block TranscriptBlock, width int) []string {
 	if block.ParentID != "" || block.GroupID != "" || block.Kind == BlockAssistantMessage && !block.Streaming && strings.TrimSpace(block.Body) == "" {
 		return nil
 	}
+	runningTool := block.Kind == BlockToolActivity && !block.Completed
 	key := fmt.Sprintf("%s:%d", block.ID, width)
-	if lines, ok := t.wrapCache[key]; ok {
-		return lines
+	if !runningTool {
+		if lines, ok := t.wrapCache[key]; ok {
+			return lines
+		}
 	}
 	rendered, _ := RenderBlock(block, t.Blocks, width, t.streamingText, t.selectedActivity, t.focused)
 	wrapped := WrapLines(rendered, width)
-	if t.wrapCache == nil {
-		t.wrapCache = make(map[string][]string)
+	if !runningTool {
+		if t.wrapCache == nil {
+			t.wrapCache = make(map[string][]string)
+		}
+		t.wrapCache[key] = wrapped
 	}
-	t.wrapCache[key] = wrapped
 	return wrapped
 }
 

@@ -133,3 +133,47 @@ func TestMarkdownStreamResize(t *testing.T) {
 		}
 	}
 }
+
+func TestMarkdownRendererAndOutputCache(t *testing.T) {
+	markdownCacheMu.Lock()
+	clear(markdownRendererCache)
+	clear(markdownOutputCache)
+	markdownCacheMu.Unlock()
+
+	r1, err := getMarkdownRenderer(60, "", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := getMarkdownRenderer(60, "", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r1 != r2 {
+		t.Fatal("expected identical cached glamour.TermRenderer for matching key")
+	}
+	r3, err := getMarkdownRenderer(80, "", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r1 == r3 {
+		t.Fatal("expected distinct glamour.TermRenderer for different width")
+	}
+
+	out1, err := RenderMarkdown("# Cached\n\nhello", 60)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out2, err := RenderMarkdown("# Cached\n\nhello", 60)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out1 != out2 {
+		t.Fatalf("cached markdown output mismatch: %q != %q", out1, out2)
+	}
+	markdownCacheMu.Lock()
+	entries := len(markdownOutputCache)
+	markdownCacheMu.Unlock()
+	if entries == 0 {
+		t.Fatal("expected markdown output cache to store rendered entry")
+	}
+}

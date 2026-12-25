@@ -35,6 +35,7 @@ type Model struct {
 	screenContent     *ScreenContent
 	TranscriptFocused bool
 	SelectedActivity  string
+	HasQueuedPrompts  bool
 	selection         transcriptSelection
 }
 
@@ -71,6 +72,12 @@ func (m *Model) Init() tea.Cmd { return nil }
 // Update reduces terminal and neutral conversation events into UI state.
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case tea.BackgroundColorMsg:
+		SetTerminalDarkBackground(msg.IsDark())
+		if m.Composer != nil {
+			m.Composer.RefreshTheme()
+		}
+		m.Transcript.ClearCache()
 	case tea.WindowSizeMsg:
 		m.Width, m.Height = msg.Width, msg.Height
 		m.selection = transcriptSelection{}
@@ -127,6 +134,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.HasInspection() {
 			return m.updateInspectionKey(msg)
+		}
+		if msg.String() == "ctrl+e" && m.HasQueuedPrompts {
+			return m, EmitAction(Action{Kind: ActionOpenQueuedPicker})
 		}
 		if msg.String() == "ctrl+o" {
 			m.toggleActivityGroups()
@@ -489,8 +499,11 @@ func (m *Model) PickerView(height int) []string {
 		return nil
 	}
 	label := "Choose a project"
-	if m.Picker == PickerConversation {
+	switch m.Picker {
+	case PickerConversation:
 		label = "Choose a conversation"
+	case PickerQueuedPrompt:
+		label = "Edit a pending prompt"
 	}
 	items := make([]string, len(m.Choices))
 	for i, choice := range m.Choices {

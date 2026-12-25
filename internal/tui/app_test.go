@@ -414,7 +414,7 @@ func TestModelApprovalPendingAndResizeKeepEditorLocal(t *testing.T) {
 }
 
 func TestModelPickerNavigationBoundsResizeAndEscape(t *testing.T) {
-	for _, kind := range []PickerKind{PickerWorkspace, PickerConversation} {
+	for _, kind := range []PickerKind{PickerWorkspace, PickerConversation, PickerQueuedPrompt} {
 		m := NewModel(Header{})
 		updateEvent(m, Event{Kind: EventPickerSnapshot, PickerKind: kind, Choices: []Choice{
 			{ID: "one", Label: "One"}, {ID: "two", Label: "Two"},
@@ -435,6 +435,77 @@ func TestModelPickerNavigationBoundsResizeAndEscape(t *testing.T) {
 		_, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
 		if m.HasPicker() {
 			t.Fatalf("Escape did not close picker %d", kind)
+		}
+	}
+}
+
+func TestQueuedPromptPickerEmitsSelectedSubmissionID(t *testing.T) {
+	m := NewModel(Header{})
+	updateEvent(m, Event{Kind: EventPickerSnapshot, PickerKind: PickerQueuedPrompt, PickerGeneration: 8, Choices: []Choice{{ID: "submission-7", Label: "queued prompt"}}})
+	rows := m.PickerView(8)
+	if !strings.Contains(ansi.Strip(strings.Join(rows, "\n")), "Edit a pending prompt") {
+		t.Fatalf("queued picker missing title: %q", rows)
+	}
+	_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatal("queued picker did not emit selection")
+	}
+	action, ok := cmd().(ActionMsg)
+	if !ok || action.Action.Kind != ActionSelectChoice || action.Action.PickerKind != PickerQueuedPrompt || action.Action.ChoiceID != "submission-7" {
+		t.Fatalf("queued picker selection = %#v", action)
+	}
+}
+
+func TestCtrlEOpensQueuedPickerOnlyWhenQueued(t *testing.T) {
+	m := NewModel(Header{})
+	m.HasQueuedPrompts = false
+	if _, cmd := m.Update(tea.KeyPressMsg{Code: 'e', Mod: tea.ModCtrl}); cmd != nil {
+		if msg, ok := cmd().(ActionMsg); ok && msg.Action.Kind == ActionOpenQueuedPicker {
+			t.Fatal("ctrl+e emitted ActionOpenQueuedPicker with no queued prompts")
+		}
+	}
+	m.HasQueuedPrompts = true
+	_, cmd := m.Update(tea.KeyPressMsg{Code: 'e', Mod: tea.ModCtrl})
+	if cmd == nil {
+		t.Fatal("ctrl+e did not emit ActionOpenQueuedPicker when prompts are queued")
+	}
+	action, ok := cmd().(ActionMsg)
+	if !ok || action.Action.Kind != ActionOpenQueuedPicker {
+		t.Fatalf("ctrl+e action = %#v, want ActionOpenQueuedPicker", action)
+	}
+}
+
+func TestMultilineNewlineFallbacksInComposerAndApproval(t *testing.T) {
+	c := NewComposer(nil)
+	for _, msg := range []tea.KeyPressMsg{
+		{Code: tea.KeyEnter, Mod: tea.ModShift},
+		{Code: tea.KeyEnter, Mod: tea.ModAlt},
+		{Code: 'j', Mod: tea.ModCtrl},
+	} {
+		c.SetValue("line1", 80, 24)
+		c.Update(msg, 80, 24, ".")
+		if !strings.Contains(c.Editor.Value(), "\n") {
+			t.Fatalf("composer did not insert newline for %q: %q", msg.String(), c.Editor.Value())
+		}
+	}
+
+	modal := NewApprovalModal(`{"a":1}`, 80, 24)
+	modal.editing = true
+	modal.Editor.Focus()
+	req := ApprovalRequest{Tool: "bash", ArgumentsJSON: `{"a":1}`}
+	for _, msg := range []tea.KeyPressMsg{
+		{Code: tea.KeyEnter, Mod: tea.ModShift},
+		{Code: tea.KeyEnter, Mod: tea.ModAlt},
+		{Code: 'j', Mod: tea.ModCtrl},
+	} {
+		modal.Editor.SetValue("line1")
+		modal.Editor.CursorEnd()
+		choice, done, _ := modal.HandleKey(msg, req)
+		if done || choice != nil {
+			t.Fatalf("approval editor submitted on %q", msg.String())
+		}
+		if !strings.Contains(modal.Editor.Value(), "\n") {
+			t.Fatalf("approval editor did not insert newline for %q: %q", msg.String(), modal.Editor.Value())
 		}
 	}
 }

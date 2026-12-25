@@ -22,7 +22,7 @@ func (t TurnTiming) label(collapsed bool) string {
 	if seconds >= 60 {
 		elapsed = fmt.Sprintf("%dm %02ds", seconds/60, seconds%60)
 	}
-	label := fmt.Sprintf("%s Worked for %s • %s", arrow, elapsed, t.FinishedAt.Local().Format("3:04 PM"))
+	label := fmt.Sprintf("%s I worked for %s • %s", arrow, elapsed, t.FinishedAt.Local().Format("3:04 PM"))
 	if t.Failed {
 		label += " · Failed"
 	}

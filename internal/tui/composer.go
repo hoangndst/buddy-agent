@@ -28,27 +28,40 @@ type Composer struct {
 func NewComposer(history *InputHistoryRing) *Composer {
 	input := textarea.New()
 	input.ShowLineNumbers = false
-	input.Placeholder = "Ask Buddy anything…"
+	input.Placeholder = "What should we figure out?"
 	// Let the editor grow before it scrolls. Keep the draft limit independent
 	// of the number of rows available on screen.
 	input.DynamicHeight = true
 	input.MaxContentHeight = math.MaxInt
 	styles := textarea.DefaultStyles(!isLightTerminal())
 	styles.Cursor.Blink = false
-	styles.Focused.EndOfBuffer = chatStyle
-	styles.Focused.Text = chatStyle
-	styles.Focused.CursorLine = chatStyle
-	styles.Focused.Prompt = chatStyle
+	styles.Focused.EndOfBuffer = composerStyle
+	styles.Focused.Text = composerStyle
+	styles.Focused.CursorLine = composerStyle
+	styles.Focused.Prompt = composerStyle.Foreground(accentColor)
 	styles.Focused.Placeholder = chatStyle.Foreground(ThemeColor("#596675", "#AAB5C5"))
 	styles.Blurred = styles.Focused
 	input.SetStyles(styles)
 	input.Prompt = "› "
 	input.SetVirtualCursor(true)
-	input.KeyMap.InsertNewline = key.NewBinding(key.WithKeys("shift+enter"), key.WithHelp("shift+enter", "new line"))
+	input.KeyMap.InsertNewline = key.NewBinding(key.WithKeys("shift+enter", "alt+enter", "ctrl+j"), key.WithHelp("shift+enter/alt+enter/ctrl+j", "new line"))
 	input.Focus()
 	c := &Composer{Editor: input, History: history}
 	c.Resize(80, 24)
 	return c
+}
+
+// RefreshTheme updates composer styles after a runtime terminal background change.
+func (c *Composer) RefreshTheme() {
+	styles := textarea.DefaultStyles(!isLightTerminal())
+	styles.Cursor.Blink = false
+	styles.Focused.EndOfBuffer = composerStyle
+	styles.Focused.Text = composerStyle
+	styles.Focused.CursorLine = composerStyle
+	styles.Focused.Prompt = composerStyle.Foreground(accentColor)
+	styles.Focused.Placeholder = chatStyle.Foreground(ThemeColor("#596675", "#AAB5C5"))
+	styles.Blurred = styles.Focused
+	c.Editor.SetStyles(styles)
 }
 
 // Resize updates the editor width and bounds its height to the terminal.

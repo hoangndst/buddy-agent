@@ -12,7 +12,7 @@ func TestRenderFooterKeepsComposerAndStatusCompact(t *testing.T) {
 		Width: 80, Height: 5, Queued: 2, Steering: 1, Composer: "› Ask Buddy anything…", State: "ready",
 	})
 	plain := ansi.Strip(strings.Join(rows, "\n"))
-	for _, want := range []string{"2 queued · 1 steering", "Ask Buddy anything…", "●"} {
+	for _, want := range []string{"2 queued · 1 steering", "Ctrl+E view pending", "Ask Buddy anything…", "●"} {
 		if !strings.Contains(plain, want) {
 			t.Errorf("footer missing %q: %q", want, plain)
 		}
@@ -66,13 +66,32 @@ func TestPolicyScopeReflectsToolRestrictions(t *testing.T) {
 	}
 }
 
-func TestRenderShimmerMovesAcrossWorkingLabel(t *testing.T) {
-	first := ansi.Strip(renderShimmer("Working…", 0))
-	next := ansi.Strip(renderShimmer("Working…", 3))
-	if first != "Working…" || next != "Working…" {
+func TestFooterReflectsBuddyRunState(t *testing.T) {
+	for _, tc := range []struct {
+		state string
+		want  string
+	}{
+		{"running", "◆ On it"},
+		{"awaiting_approval", "◆ I need your say-so"},
+		{"restoring", "◆ Finding our place"},
+		{"completed", "◆ Done"},
+		{"failed", "◆ That run stopped"},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			got := strings.Join(RenderFooter(Footer{Width: 80, Height: 12, State: tc.state, ElapsedSeconds: 2, Standard: true}), "\n")
+			if !strings.Contains(ansi.Strip(got), tc.want) {
+				t.Fatalf("footer missing %q: %q", tc.want, ansi.Strip(got))
+			}
+		})
+	}
+}
+func TestRenderShimmerMovesAcrossStatus(t *testing.T) {
+	first := ansi.Strip(renderShimmer("On it", 0))
+	next := ansi.Strip(renderShimmer("On it", 3))
+	if first != "On it" || next != "On it" {
 		t.Fatalf("shimmer changed status text: %q %q", first, next)
 	}
-	if renderShimmer("Working…", 0) == renderShimmer("Working…", 3) {
+	if renderShimmer("On it", 0) == renderShimmer("On it", 8) {
 		t.Fatal("shimmer phase did not change styling")
 	}
 }
@@ -85,7 +104,7 @@ func TestWorkingAboveMultilineComposer(t *testing.T) {
 	c.SetValue("first\nsecond\n\nlast", 100, 36)
 	rows := RenderFooter(Footer{Width: 100, Height: 36, Standard: true, State: "running", ElapsedSeconds: 65, Composer: c.Editor.View()})
 	plain := ansi.Strip(strings.Join(rows, "\n"))
-	if strings.Count(plain, "›") != 1 || !strings.Contains(plain, "Working (1m 05s · esc to interrupt)") || strings.Index(plain, "Working") > strings.Index(plain, "› first") || !strings.HasPrefix(ansi.Strip(rows[4]), "  second") {
+	if strings.Count(plain, "›") != 1 || !strings.Contains(plain, "On it (1m 05s · esc to interrupt)") || strings.Index(plain, "On it") > strings.Index(plain, "› first") || !strings.HasPrefix(ansi.Strip(rows[4]), "  second") {
 		t.Fatal(plain)
 	}
 	if rows[1] != "" {

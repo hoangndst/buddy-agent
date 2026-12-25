@@ -153,6 +153,8 @@ const (
 	PickerWorkspace
 	// PickerConversation selects a conversation to resume.
 	PickerConversation
+	// PickerQueuedPrompt selects a queued prompt for editing.
+	PickerQueuedPrompt
 )
 
 // Choice contains display data and an opaque UI ID resolved by the adapter.
@@ -195,6 +197,7 @@ const (
 	ActionCancelPicker
 	ActionChangeOutputPage
 	ActionCloseInspection
+	ActionOpenQueuedPicker
 )
 
 // Action is a protocol-neutral runtime intent.

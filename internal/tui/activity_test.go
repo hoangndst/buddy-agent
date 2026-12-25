@@ -29,6 +29,19 @@ func TestRenderActivityGolden(t *testing.T) {
 	}
 }
 
+func TestUserMessageHasPanelBackgroundIncludingFirstLineMarker(t *testing.T) {
+	block := TranscriptBlock{ID: "user-1", Kind: BlockUserMessage, Body: "hello from me"}
+	got, _ := RenderBlock(block, nil, 40, "", "", false)
+	if !strings.Contains(got, "48;2;") && !strings.Contains(got, "48;5;") && !strings.Contains(got, "\x1b[48") {
+		t.Fatalf("user message should render with its panel background: %q", got)
+	}
+	reset := strings.Index(got, "\x1b[0m")
+	message := strings.Index(got, "hello from me")
+	if reset >= 0 && reset < message {
+		t.Fatalf("first-line marker reset panel styling before the message text: %q", got)
+	}
+}
+
 func TestRenderBlockCleansTerminalControls(t *testing.T) {
 	block := TranscriptBlock{Kind: BlockAssistantMessage, Body: "safe\x1b[2J text"}
 	got, _ := RenderBlock(block, nil, 80, "", "", false)
@@ -42,7 +55,7 @@ func TestRenderBlockCleansMarkdownFallback(t *testing.T) {
 	block := TranscriptBlock{Kind: BlockAssistantMessage, Body: "safe\x1b[2J text\x07\n\tnext\x00 line"}
 	got, _ := RenderBlock(block, nil, 80, "", "", false)
 	body := ansi.Strip(got)
-	if want := "safe text\n\tnext line"; body != want {
+	if want := "◆ safe text\n\tnext line"; body != want {
 		t.Fatalf("fallback body = %q, want %q", body, want)
 	}
 }
@@ -70,8 +83,28 @@ func TestConversationMessagesDoNotRepeatRoleLabels(t *testing.T) {
 	user, _ := RenderBlock(TranscriptBlock{Kind: BlockUserMessage, Header: "You", Body: "Question"}, nil, 80, "", "", false)
 	assistant, _ := RenderBlock(TranscriptBlock{Kind: BlockAssistantMessage, Header: "Buddy", Body: "Answer"}, nil, 80, "", "", false)
 	user, assistant = ansi.Strip(user), ansi.Strip(assistant)
-	if strings.Contains(user, "You") || !strings.Contains(user, "› Question") || strings.Contains(assistant, "Buddy") || !strings.Contains(assistant, "Answer") {
+	if strings.Contains(user, "You") || !strings.Contains(user, "› Question") || strings.Contains(assistant, "Buddy") || !strings.Contains(assistant, "◆") || !strings.Contains(assistant, "Answer") {
 		t.Fatalf("role labels were not replaced with conversational styling: user=%q assistant=%q", user, assistant)
+	}
+}
+
+func TestStreamingAssistantUsesBuddyVoice(t *testing.T) {
+	got, _ := RenderBlock(TranscriptBlock{Kind: BlockAssistantMessage, Streaming: true}, nil, 40, "", "", false)
+	plain := ansi.Strip(got)
+	if !strings.Contains(plain, "◆ Thinking through it…") {
+		t.Fatalf("streaming assistant status = %q, want Buddy marker and candid progress", plain)
+	}
+}
+func TestAssistantMessageHasBuddyMarkWithoutRoleLabel(t *testing.T) {
+	got, _ := RenderBlock(TranscriptBlock{Kind: BlockAssistantMessage, Header: "Buddy", Body: "A direct answer."}, nil, 24, "", "", false)
+	plain := ansi.Strip(got)
+	if !strings.Contains(plain, "◆") || !strings.Contains(plain, "A direct answer.") || strings.Contains(plain, "Buddy") {
+		t.Fatalf("assistant message = %q, want Buddy mark without a role label", plain)
+	}
+	for _, line := range strings.Split(plain, "\n") {
+		if width := ansi.StringWidth(line); width > 24 {
+			t.Fatalf("assistant line width = %d, want <= 24: %q", width, line)
+		}
 	}
 }
 
@@ -92,5 +125,29 @@ func TestUserMessageUsesFullWidthChatRowsAndWraps(t *testing.T) {
 	wideLines := strings.Split(ansi.Strip(wide), "\n")
 	if len(wideLines) < 4 || wideLines[0] != strings.Repeat(" ", 80) || wideLines[len(wideLines)-1] != strings.Repeat(" ", 80) {
 		t.Fatalf("wide user message should have full-width padding rows: %q", wideLines)
+	}
+}
+
+func TestRunningToolActivityBypassesWrapCache(t *testing.T) {
+	tr := &Transcript{}
+	block := TranscriptBlock{
+		ID:        "tool-running-1",
+		Kind:      BlockToolActivity,
+		Header:    "Running bash",
+		Completed: false,
+		CreatedAt: time.Now().Add(-2 * time.Second),
+		Activity:  &Activity{Tool: "bash"},
+	}
+	first := strings.Join(tr.WrappedLines(block, 80), "\n")
+	if !strings.Contains(ansi.Strip(first), "2s") {
+		t.Fatalf("expected 2s elapsed in first render, got %q", ansi.Strip(first))
+	}
+	block.CreatedAt = time.Now().Add(-5 * time.Second)
+	second := strings.Join(tr.WrappedLines(block, 80), "\n")
+	if !strings.Contains(ansi.Strip(second), "5s") {
+		t.Fatalf("running tool activity should bypass wrapCache and tick to 5s, got %q", ansi.Strip(second))
+	}
+	if len(tr.wrapCache) != 0 {
+		t.Fatalf("running tool activity should not be stored in wrapCache: %v", tr.wrapCache)
 	}
 }

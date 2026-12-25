@@ -23,7 +23,7 @@ func RenderHeader(header Header) []string {
 	if workspace == "" {
 		workspace = "workspace"
 	}
-	title := titleStyle.Render("Buddy Agent")
+	title := titleStyle.Render("Buddy")
 	if !header.Standard {
 		state := header.State
 		if state == "" {

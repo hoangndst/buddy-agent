@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"unicode"
 
@@ -222,10 +223,39 @@ func (i *inspectionState) view(width, height int) []string {
 	result := append(append(append([]string{}, headerRows...), noticeRows...), nil...)
 	start := min(i.Scroll, max(0, len(content)-1))
 	for _, line := range content[start:min(len(content), start+rows)] {
-		result = append(result, ansi.Cut(inspectionText(line), i.Column, i.Column+width))
+		clean := inspectionText(line)
+		visible := ansi.Cut(clean, i.Column, i.Column+width)
+		if i.Kind == InspectionDiff && i.FileOpen {
+			visible = styleDiffLine(clean, visible)
+		}
+		result = append(result, visible)
 	}
 	result = append(result, controls...)
 	return result
+}
+
+func styleDiffLine(fullLine, visible string) string {
+	if os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
+		return visible
+	}
+	switch {
+	case strings.HasPrefix(fullLine, "diff --git "),
+		strings.HasPrefix(fullLine, "index "),
+		strings.HasPrefix(fullLine, "--- "),
+		strings.HasPrefix(fullLine, "+++ "),
+		strings.HasPrefix(fullLine, "new file mode "),
+		strings.HasPrefix(fullLine, "deleted file mode "),
+		strings.HasPrefix(fullLine, "rename "):
+		return lipgloss.NewStyle().Bold(true).Render(visible)
+	case strings.HasPrefix(fullLine, "@@"):
+		return lipgloss.NewStyle().Foreground(ThemeColor("#0E7490", "#67E8F9")).Render(visible)
+	case strings.HasPrefix(fullLine, "+"):
+		return lipgloss.NewStyle().Foreground(ThemeColor("#23744D", "#78C79D")).Render(visible)
+	case strings.HasPrefix(fullLine, "-"):
+		return lipgloss.NewStyle().Foreground(ThemeColor("#B42336", "#FF8088")).Render(visible)
+	default:
+		return visible
+	}
 }
 
 func inspectionText(s string) string {

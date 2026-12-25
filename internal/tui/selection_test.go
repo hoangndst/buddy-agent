@@ -72,7 +72,8 @@ func TestTranscriptMouseSelectionNormalizesReverseDragAndStripsControls(t *testi
 	m.SetScreenContent(ScreenContent{Header: []string{"header"}, Footer: []string{"footer"}})
 	m.Transcript.Append(TranscriptBlock{ID: "answer", Kind: BlockAssistantMessage, Body: "**bold** and [link](https://example.com)"}, m.Width)
 	line := ansi.Strip(m.Transcript.VisibleLines(6, m.Width)[0])
-	start, end := strings.Index(line, "bold"), strings.Index(line, "link")+3
+	startByte, endByte := strings.Index(line, "bold"), strings.Index(line, "link")+len("link")
+	start, end := ansi.StringWidth(line[:startByte]), ansi.StringWidth(line[:endByte])-1
 	if !m.BeginTranscriptSelection(1, end) {
 		t.Fatal("did not start reverse drag")
 	}

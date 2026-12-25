@@ -3,33 +3,87 @@ package tui
 import (
 	"os"
 	"strings"
+	"sync"
 
 	"charm.land/glamour/v2"
 	"charm.land/glamour/v2/styles"
 	"github.com/charmbracelet/x/ansi"
 )
 
+type markdownRendererKey struct {
+	width      int
+	light      bool
+	hyperlinks bool
+	style      string
+}
+
+type markdownOutputKey struct {
+	width      int
+	light      bool
+	hyperlinks bool
+	noColor    bool
+	style      string
+	source     string
+}
+
+var (
+	markdownCacheMu       sync.Mutex
+	markdownRendererCache = make(map[markdownRendererKey]*glamour.TermRenderer)
+	markdownOutputCache   = make(map[markdownOutputKey]string)
+)
+
+func getMarkdownRenderer(width int, style string, light, hyperlinks bool) (*glamour.TermRenderer, error) {
+	key := markdownRendererKey{width: width, light: light, hyperlinks: hyperlinks, style: style}
+	markdownCacheMu.Lock()
+	defer markdownCacheMu.Unlock()
+	if r, ok := markdownRendererCache[key]; ok {
+		return r, nil
+	}
+	r, err := glamour.NewTermRenderer(markdownStyle(width), glamour.WithWordWrap(width), glamour.WithInlineTableLinks(hyperlinks))
+	if err != nil {
+		return nil, err
+	}
+	if len(markdownRendererCache) >= 32 {
+		clear(markdownRendererCache)
+	}
+	markdownRendererCache[key] = r
+	return r, nil
+}
+
 // RenderMarkdown renders source Markdown for the available terminal width.
 func RenderMarkdown(source string, width int) (string, error) {
 	if width < 1 {
 		width = 1
 	}
-	if strings.Contains(source, "mermaid") || strings.Contains(strings.ToLower(source), "mermaid") {
-		source = renderMermaidFences(source, max(1, width-8))
+	style := os.Getenv("GLAMOUR_STYLE")
+	light := style == "light" || style == "" && isLightTerminal()
+	hyperlinks := supportsHyperlinks()
+	noColor := os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb"
+	outKey := markdownOutputKey{width: width, light: light, hyperlinks: hyperlinks, noColor: noColor, style: style, source: source}
+	markdownCacheMu.Lock()
+	if cached, ok := markdownOutputCache[outKey]; ok {
+		markdownCacheMu.Unlock()
+		return cached, nil
 	}
-	source = stackNarrowTables(source, width)
-	renderer, err := glamour.NewTermRenderer(markdownStyle(width), glamour.WithWordWrap(width), glamour.WithInlineTableLinks(supportsHyperlinks()))
+	markdownCacheMu.Unlock()
+
+	preprocessed := source
+	if strings.Contains(preprocessed, "mermaid") || strings.Contains(strings.ToLower(preprocessed), "mermaid") {
+		preprocessed = renderMermaidFences(preprocessed, max(1, width-8))
+	}
+	preprocessed = stackNarrowTables(preprocessed, width)
+	renderer, err := getMarkdownRenderer(width, style, light, hyperlinks)
 	if err != nil {
 		return "", err
 	}
-	rendered, err := renderer.Render(source)
+	rendered, err := renderer.Render(preprocessed)
 	if err != nil {
 		return "", err
 	}
-	if supportsHyperlinks() {
+	if hyperlinks {
 		rendered = compactMarkdownLinks(rendered)
 	}
-	if os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
+	if noColor {
 		rendered = ansi.Strip(rendered)
 		lines := strings.Split(rendered, "\n")
 		for i := range lines {
@@ -37,7 +91,14 @@ func RenderMarkdown(source string, width int) (string, error) {
 		}
 		rendered = strings.Join(lines, "\n")
 	}
-	return strings.TrimRight(fixMarkdownIndent(source, rendered, width), "\n"), nil
+	result := strings.TrimRight(fixMarkdownIndent(preprocessed, rendered, width), "\n")
+	markdownCacheMu.Lock()
+	if len(markdownOutputCache) >= 32 {
+		clear(markdownOutputCache)
+	}
+	markdownOutputCache[outKey] = result
+	markdownCacheMu.Unlock()
+	return result, nil
 }
 
 func markdownStyle(width int) glamour.TermRendererOption {

@@ -57,7 +57,7 @@ func NewApprovalModal(argumentsJSON string, width, height int) *ApprovalModal {
 	editor.SetWidth(approvalEditorWidth(width))
 	editor.SetHeight(max(1, min(8, height/8)))
 	editor.Prompt = ""
-	editor.KeyMap.InsertNewline = key.NewBinding(key.WithKeys("shift+enter"), key.WithHelp("shift+enter", "new line"))
+	editor.KeyMap.InsertNewline = key.NewBinding(key.WithKeys("shift+enter", "alt+enter", "ctrl+j"), key.WithHelp("shift+enter/alt+enter/ctrl+j", "new line"))
 	return &ApprovalModal{Editor: editor, width: width, height: height}
 }
 
@@ -197,7 +197,7 @@ func (m *ApprovalModal) View(request ApprovalRequest, width, height int) string 
 		}
 		return ansi.Truncate(approvalPreview(request), width, "…") + "\n" + resizeActions(width)
 	}
-	panel := chatStyle.Width(width)
+	panel := lipgloss.NewStyle().Foreground(ThemeColor("#33251E", "#E8DCD2")).Width(width)
 	title := "Allow " + safeLine(request.Tool) + "?"
 	if request.Tool == "bash" {
 		title = "Would you like to run this command?"

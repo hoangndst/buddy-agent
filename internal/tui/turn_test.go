@@ -26,7 +26,7 @@ func TestTurnDisclosure(t *testing.T) {
 	snapshot := Event{Kind: EventSnapshot, Blocks: FoldTurns(blocks, map[string]TurnTiming{"t": {StartedAt: end.Add(-20 * time.Second), FinishedAt: end}})}
 	m.Update(snapshot)
 	view := func() string { return ansi.Strip(strings.Join(m.Transcript.VisibleLines(50, 100), "\n")) }
-	if got := view(); strings.Count(got, "Worked for") != 1 || !strings.Contains(got, "▸ Worked for 20s • 3:07 PM") || !strings.Contains(got, "answer") || strings.Contains(got, "investigating") || strings.Contains(got, "details") {
+	if got := view(); strings.Count(got, "I worked for") != 1 || !strings.Contains(got, "▸ I worked for 20s • 3:07 PM") || !strings.Contains(got, "answer") || strings.Contains(got, "investigating") || strings.Contains(got, "details") {
 		t.Fatal(got)
 	}
 	m.SelectedActivity = m.Transcript.Blocks[1].ID

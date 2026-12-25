@@ -66,12 +66,16 @@ func (m *Model) EndTranscriptSelection(screenRow, column int) (string, bool) {
 
 	_, _, live := m.transcriptBody()
 	first, last := min(m.selection.start.row, row), max(m.selection.start.row, row)
+	wasActive := m.selection.active
 	if last >= len(live) || !slices.Equal(pinned[first:last+1], live[first:last+1]) {
 		// The old rows can no longer be highlighted or clicked.
 		m.ClearTranscriptSelection()
 		return selected, true
 	}
-	return selected, m.selection.active
+	// Keep copied text on the clipboard, then clear the in-app highlight so
+	// completed user prompts return to their normal panel styling.
+	m.ClearTranscriptSelection()
+	return selected, wasActive
 }
 
 // SelectedText returns plain text from the current rendered selection.
@@ -177,7 +181,7 @@ func (m *Model) renderTranscriptSelection(lines []string) []string {
 	if m.TranscriptSelectionInProgress() {
 		lines = slices.Clone(lines)
 	}
-	selectedStyle := lipgloss.NewStyle().Reverse(true)
+	selectedStyle := lipgloss.NewStyle().Foreground(ThemeColor("#111820", "#F1F3F6")).Background(ThemeColor("#C8D2DE", "#505967"))
 	for row := start.row; row <= end.row; row++ {
 		left, right := 0, lipgloss.Width(lines[row])
 		if row == start.row {

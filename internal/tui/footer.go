@@ -26,6 +26,7 @@ type Footer struct {
 	Composer                   string
 	State                      string
 	Model, Workspace           string
+	StatusText                 string
 	ShimmerPhase               int
 	ElapsedSeconds             int
 }
@@ -47,7 +48,9 @@ func RenderFooter(f Footer) []string {
 		return fitFooterRows(rows, f.Height)
 	}
 	if f.Queued+f.Steering > 0 {
-		rows = append(rows, mutedStyle.Render(fmt.Sprintf("%d queued · %d steering", f.Queued, f.Steering)))
+		queueStatus := fmt.Sprintf("%d queued · %d steering", f.Queued, f.Steering)
+		queueStatus += " · Ctrl+E view pending"
+		rows = append(rows, mutedStyle.Render(queueStatus))
 	}
 	if f.Error != "" {
 		rows = append(rows, f.Error)
@@ -59,17 +62,33 @@ func RenderFooter(f Footer) []string {
 	if f.Height <= 0 {
 		return rows
 	}
-	if f.State == "running" && f.Width >= 10 && f.Height >= 3 {
-		elapsed := fmt.Sprintf("%ds", f.ElapsedSeconds)
-		if f.ElapsedSeconds >= 60 {
-			elapsed = fmt.Sprintf("%dm %02ds", f.ElapsedSeconds/60, f.ElapsedSeconds%60)
+	if f.Width >= 10 && f.Height >= 3 {
+		var status string
+		switch f.State {
+		case "running":
+			elapsed := fmt.Sprintf("%ds", f.ElapsedSeconds)
+			if f.ElapsedSeconds >= 60 {
+				elapsed = fmt.Sprintf("%dm %02ds", f.ElapsedSeconds/60, f.ElapsedSeconds%60)
+			}
+			status = "◆ " + renderShimmer("On it", f.ShimmerPhase) + mutedStyle.Render(" ("+elapsed+" · esc to interrupt)")
+		case "awaiting_approval":
+			status = "◆ " + toolRunning.Render("I need your say-so") + mutedStyle.Render(" · choose an approval option")
+		case "restoring":
+			status = "◆ " + renderShimmer("Finding our place", f.ShimmerPhase)
+		case "failed":
+			status = "◆ " + toolFailed.Render("That run stopped")
+		case "completed":
+			status = "◆ " + toolSucceeded.Render("Done")
+		default:
+			status = f.StatusText
 		}
-		status := "• " + renderShimmer("Working", f.ShimmerPhase) + mutedStyle.Render(" ("+elapsed+" · esc to interrupt)")
-		rows = append(rows, ansi.Truncate(status, f.Width, "…"), "")
+		if status != "" {
+			rows = append(rows, ansi.Truncate(status, f.Width, "…"), "")
+		}
 	}
 	input := f.Composer
 	if f.Width >= 4 {
-		style := chatStyle.Width(f.Width)
+		style := composerStyle.Width(f.Width)
 		if f.Standard {
 			style = style.Padding(1, 0)
 		}

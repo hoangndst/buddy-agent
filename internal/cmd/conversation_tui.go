@@ -33,43 +33,51 @@ import (
 )
 
 type conversationTUI struct {
-	restrictedShell        bool
-	ctx                    context.Context
-	client                 conversationAPI
-	workspace              string
-	gitBranch              string
-	startParams            protocol.ConversationStartParams
-	conversation           string
-	startPending           bool
-	pendingStart           []pendingStartSubmission
-	pendingStartInFlight   bool
-	databasePath           string
-	standalone             bool
-	state                  string
-	workerEpoch            string
-	lastSequence           uint64
-	ui                     *tui.Model
-	pendingApprovals       []pendingApprovalRequest
-	approvalGeneration     uint64
-	pickerGeneration       uint64
-	resumeGeneration       uint64
-	queued                 []string
-	steers                 []string
-	errorText              string
-	noticeText             string
-	outputIncomplete       bool
-	workspaces             []protocol.ConversationWorkspace
-	conversations          []protocol.ConversationSummary
-	selectedWorkspace      string
-	loadWorkspaceMCPConfig func(string) (*mcp.Config, error)
-	outputPageStarts       []int64
-	outputPageIndex        int
-	inspectionGeneration   uint64
-	outputLoading          bool
-	shimmerPhase           int
-	shimmerPending         bool
-	shimmerStart           time.Time
-	interruptOnStart       bool
+	restrictedShell         bool
+	ctx                     context.Context
+	client                  conversationAPI
+	workspace               string
+	gitBranch               string
+	startParams             protocol.ConversationStartParams
+	conversation            string
+	startPending            bool
+	pendingStart            []pendingStartSubmission
+	pendingStartInFlight    bool
+	databasePath            string
+	standalone              bool
+	state                   string
+	startedAt               time.Time
+	workerEpoch             string
+	lastSequence            uint64
+	ui                      *tui.Model
+	pendingApprovals        []pendingApprovalRequest
+	approvalGeneration      uint64
+	pickerGeneration        uint64
+	resumeGeneration        uint64
+	queued                  []string
+	lastTranscriptSelection string
+	copyNoticeUntil         time.Time
+	queuedPrompts           map[string]string
+	queuedPromptOrder       []string
+	queuedPromptStatuses    map[string]string
+	editingSubmissionID     string
+	queuedEditDraft         string
+	steers                  []string
+	errorText               string
+	noticeText              string
+	outputIncomplete        bool
+	workspaces              []protocol.ConversationWorkspace
+	conversations           []protocol.ConversationSummary
+	selectedWorkspace       string
+	loadWorkspaceMCPConfig  func(string) (*mcp.Config, error)
+	outputPageStarts        []int64
+	outputPageIndex         int
+	inspectionGeneration    uint64
+	outputLoading           bool
+	shimmerPhase            int
+	shimmerPending          bool
+	shimmerStart            time.Time
+	interruptOnStart        bool
 }
 
 type linkOpenedMsg struct {
@@ -123,9 +131,18 @@ type conversationAPI interface {
 	Close() error
 }
 
+type queuedConversationUpdater interface {
+	UpdateQueuedConversation(protocol.ConversationUpdateQueuedParams) (*protocol.ConversationUpdateQueuedResult, error)
+}
+
 type conversationStartedMsg struct {
 	result *protocol.ConversationStartResult
 	err    error
+}
+
+type queuedPromptUpdatedMsg struct {
+	submissionID, prompt string
+	err                  error
 }
 type conversationSubmittedMsg struct {
 	result       *protocol.ConversationSubmitResult
@@ -639,6 +656,7 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		_, cmd := m.ui.Update(msg)
 		return m, cmd
+
 	case tea.MouseMotionMsg:
 		m.ui.MoveTranscriptSelection(msg.Y, msg.X)
 		return m, nil
@@ -649,7 +667,9 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		selected, dragged := m.ui.EndTranscriptSelection(msg.Y, msg.X)
 		if dragged {
 			if selected != "" {
+				m.lastTranscriptSelection = selected
 				m.noticeText = "Copied selection."
+				m.copyNoticeUntil = time.Now().Add(2 * time.Second)
 				return m, tea.SetClipboard(selected)
 			}
 			return m, nil
@@ -664,6 +684,10 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		_, _ = m.ui.Update(msg)
 		m.clearCache()
+		if m.ui.SelectedText() == "" && !m.copyNoticeUntil.IsZero() {
+			m.lastTranscriptSelection = ""
+			m.copyNoticeUntil = time.Time{}
+		}
 		if m.ui.ActiveBlockID() != "" {
 			for _, b := range m.ui.Transcript.Blocks {
 				if b.ID == m.ui.ActiveBlockID() {
@@ -690,6 +714,12 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tui.ActionMsg:
 		switch msg.Action.Kind {
 		case tui.ActionSubmitPrompt:
+			if msg.Action.Mode == "" && m.editingSubmissionID != "" {
+				submissionID := m.editingSubmissionID
+				m.editingSubmissionID = ""
+				m.queuedEditDraft = ""
+				return m, m.updateQueuedPrompt(submissionID, msg.Action.Prompt)
+			}
 			if msg.Action.Mode == "" {
 				return m, m.handlePromptInput(msg.Action.Prompt)
 			}
@@ -699,6 +729,8 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				mode = persistence.SubmissionSteer
 			}
 			return m, m.submit(msg.Action.Prompt, mode)
+		case tui.ActionOpenQueuedPicker:
+			return m, m.openQueuedPromptPicker()
 		case tui.ActionInterruptTurn:
 			return m, m.interruptTurn()
 		case tui.ActionOpenOutput:
@@ -747,6 +779,19 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						return m, m.resumeSelected(conversation, generation, m.nextResumeGeneration())
 					}
 				}
+			case tui.PickerQueuedPrompt:
+				prompt, ok := m.queuedPrompts[msg.Action.ChoiceID]
+				_, _ = m.ui.Update(tui.Event{Kind: tui.EventPickerClosed})
+				if !ok {
+					m.errorText = "That pending prompt is no longer queued."
+					return m, m.syncConversation()
+				}
+				m.queuedEditDraft = m.ui.Composer.Editor.Value()
+				m.editingSubmissionID = msg.Action.ChoiceID
+				m.ui.Composer.SetValue(prompt, m.ui.Width, m.ui.Height)
+				m.ui.Composer.Editor.Focus()
+				m.noticeText = "Editing pending prompt · Enter save · Esc cancel"
+				return m, nil
 			}
 			return m, nil
 		case tui.ActionCancelPicker:
@@ -783,6 +828,16 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		cmds = append(cmds, m.submitNextPendingStart())
 		return m, tea.Batch(cmds...)
+	case queuedPromptUpdatedMsg:
+		if msg.err != nil {
+			m.errorText = "Could not update pending prompt: " + msg.err.Error()
+			return m, m.syncConversation()
+		}
+		if m.queuedPrompts != nil {
+			m.queuedPrompts[msg.submissionID] = msg.prompt
+		}
+		m.noticeText = "Updated pending prompt."
+		return m, m.syncConversation()
 	case conversationSubmittedMsg:
 		if msg.pendingStart {
 			m.pendingStartInFlight = false
@@ -982,20 +1037,47 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		_, _ = m.ui.Update(tui.Event{Kind: tui.EventDiffResult, InspectionGeneration: msg.generation, DiffView: toTUIDiffView(msg.result)})
 		return m, nil
 	case tea.KeyPressMsg:
-		copySelection := msg.String() == "ctrl+c" || msg.Code == 'c' && msg.Mod&(tea.ModSuper|tea.ModMeta) != 0
+		if !m.copyNoticeUntil.IsZero() && time.Now().After(m.copyNoticeUntil) {
+			m.lastTranscriptSelection = ""
+			m.copyNoticeUntil = time.Time{}
+		}
+		copySelection := msg.String() == "ctrl+c" || msg.Code == 'c' && msg.Mod&(tea.ModCtrl|tea.ModSuper|tea.ModMeta) != 0
 		if !copySelection {
 			m.ui.ClearTranscriptSelection()
+			if m.copyNoticeUntil.IsZero() || time.Now().After(m.copyNoticeUntil) {
+				m.lastTranscriptSelection = ""
+			}
 		}
-		if msg.String() == "ctrl+c" {
-			if selected := m.ui.SelectedText(); selected != "" {
+		if msg.String() == "ctrl+c" || msg.Code == 'c' && msg.Mod&tea.ModCtrl != 0 {
+			selected := m.ui.SelectedText()
+			if selected == "" {
+				selected = m.lastTranscriptSelection
+			}
+			if selected != "" {
+				m.ui.ClearTranscriptSelection()
+				m.lastTranscriptSelection = ""
 				m.noticeText = "Copied selection."
+				m.copyNoticeUntil = time.Now().Add(2 * time.Second)
 				return m, tea.SetClipboard(selected)
 			}
+			if msg.String() == "ctrl+c" || msg.Mod&tea.ModCtrl != 0 {
+				m.ui.ClearTranscriptSelection()
+				m.lastTranscriptSelection = ""
+				return m, tea.Quit
+			}
+			m.lastTranscriptSelection = ""
 			return m, tea.Quit
 		}
-		if msg.Code == 'c' && msg.Mod&(tea.ModSuper|tea.ModMeta) != 0 {
-			if selected := m.ui.SelectedText(); selected != "" {
+		if msg.Code == 'c' && msg.Mod&(tea.ModCtrl|tea.ModSuper|tea.ModMeta) != 0 {
+			selected := m.ui.SelectedText()
+			if selected == "" {
+				selected = m.lastTranscriptSelection
+			}
+			if selected != "" {
+				m.ui.ClearTranscriptSelection()
+				m.lastTranscriptSelection = ""
 				m.noticeText = "Copied selection."
+				m.copyNoticeUntil = time.Now().Add(2 * time.Second)
 				return m, tea.SetClipboard(selected)
 			}
 		}
@@ -1015,6 +1097,13 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 		if msg.String() == "esc" && m.ui.Composer.CompletionKind() == "" {
+			if m.editingSubmissionID != "" {
+				m.editingSubmissionID = ""
+				m.ui.Composer.SetValue(m.queuedEditDraft, m.ui.Width, m.ui.Height)
+				m.queuedEditDraft = ""
+				m.noticeText = "Canceled editing pending prompt."
+				return m, nil
+			}
 			if m.startPending {
 				m.interruptOnStart = true
 				return m, nil
@@ -1023,6 +1112,7 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, m.interruptTurn()
 			}
 		}
+		m.ui.HasQueuedPrompts = len(m.queuedPromptOrder) > 0 || len(m.queued)+len(m.steers) > 0
 		_, cmd := m.ui.Update(msg)
 		return m, cmd
 	case tea.PasteMsg:
@@ -1215,7 +1305,7 @@ func (m *conversationTUI) renderBottom(emergency, standard bool) []string {
 		PendingApproval: m.hasPendingApproval(), ApprovalView: approvalView, ApprovalKeys: approvalKeys,
 		Queued: queued, Steering: steering, Error: renderedError, Notice: terminalText(m.noticeText),
 		HasError: m.errorText != "", Completion: m.completionLines(), Composer: composer,
-		State: m.ui.State, Model: terminalText(m.startParams.Model), Workspace: terminalText(m.workspace),
+		State: m.state, StatusText: terminalText(m.errorText), Model: terminalText(m.startParams.Model), Workspace: terminalText(m.workspace),
 	})
 }
 
@@ -1327,14 +1417,20 @@ func (m *conversationTUI) submit(prompt string, mode persistence.SubmissionMode)
 			m.pendingStart = append(m.pendingStart, pendingStartSubmission{prompt: prompt, mode: mode})
 			return nil
 		}
+		m.state = "running"
+		m.errorText = ""
 		m.startPending = true
 		return m.start(prompt)
 	}
 	if len(m.pendingStart) > 0 || m.pendingStartInFlight {
+		m.state = "running"
+		m.errorText = ""
 		m.pendingStart = append(m.pendingStart, pendingStartSubmission{prompt: prompt, mode: mode})
 		return m.submitNextPendingStart()
 	}
 	params := protocol.ConversationSubmitParams{ConversationID: m.conversation, SubmissionID: newConversationID("submission"), Prompt: prompt, Mode: string(mode)}
+	m.state = "running"
+	m.errorText = ""
 	return func() tea.Msg {
 		result, err := m.client.SubmitConversation(params)
 		return conversationSubmittedMsg{result: result, prompt: prompt, mode: mode, err: err}
@@ -1523,6 +1619,49 @@ func (m *conversationTUI) syncConversation() tea.Cmd {
 	}
 }
 
+func (m *conversationTUI) updateQueuedPrompt(submissionID, prompt string) tea.Cmd {
+	updater, ok := m.client.(queuedConversationUpdater)
+	if !ok {
+		m.errorText = "Queued prompt editing is not supported by this client."
+		return nil
+	}
+	conversationID := m.conversation
+	return func() tea.Msg {
+		_, err := updater.UpdateQueuedConversation(protocol.ConversationUpdateQueuedParams{
+			ConversationID: conversationID,
+			SubmissionID:   submissionID,
+			Prompt:         prompt,
+		})
+		return queuedPromptUpdatedMsg{submissionID: submissionID, prompt: prompt, err: err}
+	}
+}
+
+func (m *conversationTUI) openQueuedPromptPicker() tea.Cmd {
+	if len(m.queuedPromptOrder) == 0 {
+		m.noticeText = "There are no pending prompts."
+		return nil
+	}
+	choices := make([]tui.Choice, 0, len(m.queuedPromptOrder))
+	for _, id := range m.queuedPromptOrder {
+		prompt := m.queuedPrompts[id]
+		status := m.queuedPromptStatuses[id]
+		label := strings.ReplaceAll(strings.TrimSpace(prompt), "\n", " ")
+		if label == "" {
+			label = "(empty prompt)"
+		}
+		prefix := "Queued · "
+		if status == string(persistence.SubmissionSteerPending) {
+			prefix = "Steering · "
+		}
+		choices = append(choices, tui.Choice{ID: id, Label: ansi.Truncate(prefix+label, max(10, m.ui.Width-12), "…")})
+	}
+	generation := m.nextPickerGeneration()
+	_, _ = m.ui.Update(tui.Event{Kind: tui.EventPickerSnapshot, PickerKind: tui.PickerQueuedPrompt, PickerGeneration: generation, Choices: choices})
+	m.ui.Composer.Editor.Blur()
+	m.noticeText = "Select a queued prompt to edit."
+	return nil
+}
+
 func (m *conversationTUI) loadSync(result *protocol.ConversationSyncResult) {
 	m.ensureUIModel()
 	m.ui.ResetStreaming()
@@ -1601,6 +1740,9 @@ func (m *conversationTUI) loadSync(result *protocol.ConversationSyncResult) {
 	m.lastSequence = result.EventWatermark
 	restoredBlocks := make([]TranscriptBlock, 0, len(result.Transcript))
 	m.queued, m.steers = nil, nil
+	m.queuedPrompts = make(map[string]string)
+	m.queuedPromptOrder = nil
+	m.queuedPromptStatuses = make(map[string]string)
 	m.outputIncomplete = result.OutputIncomplete
 	m.noticeText = ""
 	// Replace the canonical blocks together so recovery keeps the reading offset.
@@ -1622,9 +1764,19 @@ func (m *conversationTUI) loadSync(result *protocol.ConversationSyncResult) {
 			})
 			if entry.Status == string(persistence.SubmissionQueued) {
 				m.queued = append(m.queued, entry.Content)
+				if entry.SubmissionID != "" {
+					m.queuedPrompts[entry.SubmissionID] = entry.Content
+					m.queuedPromptOrder = append(m.queuedPromptOrder, entry.SubmissionID)
+					m.queuedPromptStatuses[entry.SubmissionID] = entry.Status
+				}
 			}
 			if entry.Status == string(persistence.SubmissionSteerPending) {
 				m.steers = append(m.steers, entry.Content)
+				if entry.SubmissionID != "" {
+					m.queuedPromptOrder = append(m.queuedPromptOrder, entry.SubmissionID)
+					m.queuedPromptStatuses[entry.SubmissionID] = entry.Status
+					m.queuedPrompts[entry.SubmissionID] = entry.Content
+				}
 			}
 		}
 		if entry.Role == "assistant" {
@@ -1865,6 +2017,7 @@ func (m *conversationTUI) syncUIRenderState() {
 	m.ui.Metadata.GitBranch = m.gitBranch
 	m.ui.State = m.state
 	m.ui.Transcript.SetRenderState(m.ui.StreamingText(), m.ui.SelectedActivity, m.ui.TranscriptFocused)
+	m.ui.HasQueuedPrompts = len(m.queuedPromptOrder) > 0 || len(m.queued)+len(m.steers) > 0
 }
 
 func (m *conversationTUI) clearCache() { m.ensureUIModel(); m.ui.Transcript.ClearCache() }
@@ -1893,6 +2046,7 @@ func (m *conversationTUI) renderBlock(block TranscriptBlock, width int) (string,
 func (m *conversationTUI) setTranscriptRenderState() {
 	m.ensureUIModel()
 	m.ui.Transcript.SetRenderState(m.ui.StreamingText(), m.ui.SelectedActivity, m.ui.TranscriptFocused)
+	m.ui.HasQueuedPrompts = len(m.queuedPromptOrder) > 0 || len(m.queued)+len(m.steers) > 0
 }
 
 func terminalText(value string) string {

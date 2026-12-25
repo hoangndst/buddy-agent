@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,7 @@ import (
 )
 
 const inputHistoryLimit = 500
+const inputHistoryEntryMaxBytes = 2 * 1024 * 1024
 
 // HistoryEntry is one persisted prompt history record.
 type HistoryEntry struct {
@@ -49,27 +51,52 @@ func readHistory(path string) ([]HistoryEntry, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer file.Close()
+
 	var entries []HistoryEntry
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 4096), 2*1024*1024)
-	for scanner.Scan() {
+	reader := bufio.NewReaderSize(file, 64*1024)
+	line := make([]byte, 0, 4096)
+	overLimit := false
+	appendEntry := func() {
+		if overLimit {
+			return
+		}
 		var entry HistoryEntry
-		if json.Unmarshal(scanner.Bytes(), &entry) == nil && entry.Prompt != "" {
+		if json.Unmarshal(line, &entry) == nil && entry.Prompt != "" {
 			entries = append(entries, entry)
 			if len(entries) > inputHistoryLimit {
 				entries = entries[1:]
 			}
 		}
 	}
-	scanErr := scanner.Err()
-	closeErr := file.Close()
-	if scanErr != nil {
-		return nil, scanErr
+
+	for {
+		part, readErr := reader.ReadSlice('\n')
+		if !overLimit {
+			if len(line)+len(part) > inputHistoryEntryMaxBytes {
+				overLimit = true
+				line = nil
+			} else {
+				line = append(line, part...)
+			}
+		}
+
+		switch {
+		case readErr == nil:
+			appendEntry()
+			line = line[:0]
+			overLimit = false
+		case errors.Is(readErr, bufio.ErrBufferFull):
+			continue
+		case errors.Is(readErr, io.EOF):
+			if len(line) > 0 || overLimit {
+				appendEntry()
+			}
+			return entries, nil
+		default:
+			return nil, readErr
+		}
 	}
-	if closeErr != nil {
-		return nil, closeErr
-	}
-	return entries, nil
 }
 
 // Add appends a prompt to the persistent history.

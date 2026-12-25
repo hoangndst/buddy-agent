@@ -6,7 +6,6 @@ import (
 	"time"
 	"unicode"
 
-	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 )
 
@@ -31,13 +30,13 @@ func RenderBlock(block TranscriptBlock, blocks []TranscriptBlock, width int, str
 			if !block.Streaming {
 				return "", -1
 			}
-			content = mutedStyle.Render("Working…")
+			content = buddyMarkStyle.Render("◆") + " " + mutedStyle.Render("Thinking through it…")
 		} else {
 			body = cleanText(body)
 			if rendered, err := RenderMarkdown(body, max(1, width-4)); err == nil {
 				body = strings.TrimLeft(rendered, "\n")
 			}
-			content = body
+			content = buddyMarkStyle.Render("◆") + " " + body
 		}
 	case BlockToolActivity:
 		icon, elapsed := activityPresentation(block)
@@ -45,12 +44,18 @@ func RenderBlock(block TranscriptBlock, blocks []TranscriptBlock, width int, str
 		if block.Activity != nil && block.Activity.Summary != "" {
 			header += " · " + cleanText(block.Activity.Summary)
 		}
-		if block.Collapsed {
-			content = toolStyle.Render(icon + " " + header + elapsed)
-		} else if block.Body == "" {
-			content = toolStyle.Render(icon + " " + header + elapsed)
+		statusStyle := toolRunning
+		if block.Completed {
+			statusStyle = toolSucceeded
+			if block.Activity != nil && block.Activity.ExitCode != nil && *block.Activity.ExitCode != 0 {
+				statusStyle = toolFailed
+			}
+		}
+		label := statusStyle.Render(icon) + " " + toolStyle.Render(header+elapsed)
+		if block.Collapsed || block.Body == "" {
+			content = label
 		} else {
-			content = toolStyle.Render(icon+" "+header+elapsed) + "\n" + mutedStyle.Render(cleanText(block.Body))
+			content = label + "\n" + mutedStyle.Render(cleanText(block.Body))
 		}
 		children := childActivities(block.ID, blocks)
 		if len(children) > 0 {
@@ -74,10 +79,10 @@ func RenderBlock(block TranscriptBlock, blocks []TranscriptBlock, width int, str
 					if child.Activity != nil && child.Activity.OutputRef != "" {
 						childLine += "  ·  Enter to inspect"
 					}
-					if child.ID == selectedActivity {
+					if child.ID == selectedActivity && child.Kind != BlockUserMessage {
 						childOffset = len(content)
 						if focused {
-							childLine = lipgloss.NewStyle().Background(lipgloss.Color("#30343b")).Width(max(1, width)).Render("› " + strings.TrimSpace(childLine))
+							childLine = selectedActivityStyle.Width(max(1, width)).Render("› " + strings.TrimSpace(childLine))
 						}
 					}
 					content += "\n" + childLine
@@ -118,7 +123,7 @@ func RenderBlock(block TranscriptBlock, blocks []TranscriptBlock, width int, str
 			}
 			for _, child := range children {
 				rendered, nestedOffset := RenderBlock(child, blocks, max(1, width-2), streamingText, selectedActivity, focused)
-				if child.ID == selectedActivity {
+				if child.ID == selectedActivity && child.Kind != BlockUserMessage {
 					childOffset = len(content)
 				} else if nestedOffset >= 0 {
 					childOffset = len(content) + len("\n  ") + len(strings.ReplaceAll(rendered[:nestedOffset], "\n", "\n  "))
@@ -129,8 +134,8 @@ func RenderBlock(block TranscriptBlock, blocks []TranscriptBlock, width int, str
 	default:
 		content = cleanText(block.Body)
 	}
-	if focused && block.ID == selectedActivity {
-		content = lipgloss.NewStyle().Background(lipgloss.Color("#30343b")).Width(max(1, width)).Render("› " + content)
+	if focused && block.ID == selectedActivity && block.Kind != BlockUserMessage {
+		content = selectedActivityStyle.Width(max(1, width)).Render("› " + content)
 	}
 	return content, childOffset
 }
@@ -141,6 +146,9 @@ func renderUserMessage(body string, width int) string {
 	for i, sourceLine := range strings.Split(body, "\n") {
 		prefix := "  "
 		if i == 0 {
+			// Keep this plain text inside chatStyle. A nested Lipgloss style emits
+			// a full SGR reset after the marker, which clears the panel background
+			// for the rest of the first line in terminals that honor those resets.
 			prefix = "› "
 		}
 		wrapped := strings.Split(ansi.Wrap(sourceLine, max(1, width-2), ""), "\n")
