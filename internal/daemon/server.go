@@ -16,6 +16,7 @@ import (
 
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
 	"github.com/hoangndst/buddy-agent/internal/daemon/security"
+	"github.com/hoangndst/buddy-agent/internal/lsp"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
 	"github.com/hoangndst/buddy-agent/internal/tools/subprocess"
 )
@@ -706,6 +707,14 @@ func (s *Server) dispatchMessage(client *clientConnection, msg *protocol.JSONRPC
 // Done returns a channel that is closed when the daemon server terminates.
 func (s *Server) Done() <-chan struct{} {
 	return s.shutdownCh
+}
+
+// LSPManager returns the daemon-shared LSP manager hosted by the server's SessionManager.
+func (s *Server) LSPManager() *lsp.Manager {
+	if s.sessionMgr == nil {
+		return nil
+	}
+	return s.sessionMgr.LSPManager()
 }
 
 // Stop initiates a disciplined two-phase graceful shutdown:

@@ -3,7 +3,9 @@ package cmdutil
 import (
 	"time"
 
+	"github.com/hoangndst/buddy-agent/internal/lsp"
 	"github.com/hoangndst/buddy-agent/internal/memory"
+	"github.com/hoangndst/buddy-agent/internal/persistence"
 	"github.com/hoangndst/buddy-agent/internal/policy"
 	"github.com/hoangndst/buddy-agent/internal/tools"
 	"github.com/hoangndst/buddy-agent/internal/tools/subprocess"
@@ -18,6 +20,15 @@ func NativeTools(p policy.Policy, workspace string, limit int, env []string, mem
 	reg.Register(tools.NewListDirectoryTool(workspace))
 	reg.Register(tools.NewSearchFilesTool(workspace))
 	reg.Register(tools.NewGlobTool(workspace))
+	if mem != nil {
+		reg.Register(memory.NewLoadSkillTool(mem))
+	}
+	if workspace != "" {
+		// Register standalone workspace-confined read-only LSP tools without spawning
+		// a background idle-reaper goroutine. Daemon workers overwrite these with the
+		// daemon-shared warm lsp.Manager.
+		lsp.RegisterTools(reg, lsp.NewManager(lsp.ManagerConfig{IdleTimeout: -1}), workspace)
+	}
 	if p.Sandbox != "read-only" && p.Approval != "never" {
 		reg.Register(tools.NewWriteFileTool(workspace))
 		reg.Register(tools.NewEditFileTool(workspace))
@@ -44,6 +55,17 @@ func NativeTools(p policy.Policy, workspace string, limit int, env []string, mem
 	if p.ExternalTools() {
 		reg.Register(tools.NewSaveMemoryTool(mem))
 		reg.Register(tools.NewCreateSkillTool(mem))
+		if mem != nil {
+			reg.Register(memory.NewManageSkillTool(mem))
+		}
 	}
 	return reg
+}
+
+// RegisterRecallTool registers the read-only FTS5 cross-session recall tool when a store is available.
+func RegisterRecallTool(reg *tools.Registry, store persistence.Store, catalog *persistence.WorkspaceCatalog) {
+	if reg == nil || store == nil {
+		return
+	}
+	reg.Register(persistence.NewRecallSessionsTool(store, catalog))
 }

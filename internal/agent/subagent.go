@@ -11,6 +11,7 @@ import (
 
 	"github.com/hoangndst/buddy-agent/internal/agent/provider"
 	"github.com/hoangndst/buddy-agent/internal/history"
+	"github.com/hoangndst/buddy-agent/internal/hooks"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
 	"github.com/hoangndst/buddy-agent/internal/tools"
 )
@@ -52,6 +53,7 @@ type InvokeSubagentTool struct {
 	isLocal          bool
 	maxContextTokens int
 	toolInterceptor  ToolInterceptor
+	hookRunner       *hooks.Runner
 }
 
 // SubagentToolConfig specifies dependencies required to instantiate InvokeSubagentTool.
@@ -234,6 +236,7 @@ func (t *InvokeSubagentTool) Execute(ctx context.Context, argsJSON json.RawMessa
 	parentSessionID := t.parentSessionID
 	parentTracker := t.parentTracker
 	toolInterceptor := t.toolInterceptor
+	hookRunner := t.hookRunner
 	childModel := t.model
 	childEffort := t.reasoningEffort
 	t.mu.Unlock()
@@ -343,6 +346,7 @@ func (t *InvokeSubagentTool) Execute(ctx context.Context, argsJSON json.RawMessa
 		WithIsLocal(t.isLocal),
 		WithMaxContextTokens(t.maxContextTokens),
 		WithToolInterceptor(toolInterceptor),
+		WithHookRunner(hookRunner),
 	)
 
 	// 10. Execute child engine inside panic isolation cushion
@@ -382,6 +386,25 @@ func (t *InvokeSubagentTool) Execute(ctx context.Context, argsJSON json.RawMessa
 		}
 	}
 
+	if hookRunner != nil {
+		subagentID := ""
+		if execResult != nil {
+			subagentID = execResult.SessionID
+		}
+		hookPayload := hooks.Payload{
+			Event:      hooks.EventSubagentStop,
+			SessionID:  parentSessionID,
+			Cwd:        t.workspaceDir,
+			SubagentID: subagentID,
+			Prompt:     task,
+			ToolOutput: summary,
+		}
+		if childErr != nil {
+			hookPayload.ToolError = childErr.Error()
+		}
+		_ = hookRunner.Run(ctx, hooks.EventSubagentStop, hookPayload)
+	}
+
 	// 12. Handle child cancellation and timeout differentiation
 	if ctx.Err() != nil {
 		// Parent context was canceled (e.g. user SIGINT)
@@ -412,6 +435,13 @@ func (t *InvokeSubagentTool) SetToolInterceptor(interceptor ToolInterceptor) {
 	t.mu.Unlock()
 }
 
+// SetHookRunner propagates the parent lifecycle hook runner into child engines.
+func (t *InvokeSubagentTool) SetHookRunner(runner *hooks.Runner) {
+	t.mu.Lock()
+	t.hookRunner = runner
+	t.mu.Unlock()
+}
+
 // buildChildRegistry constructs a filtered tools.Registry based on the assigned role.
 func (t *InvokeSubagentTool) buildChildRegistry(role string) *tools.Registry {
 	if t.parentRegistry == nil {
@@ -422,19 +452,22 @@ func (t *InvokeSubagentTool) buildChildRegistry(role string) *tools.Registry {
 		name := tool.Name()
 
 		// Always bar recursive delegation and administrative persistence mutation
-		if name == "invoke_subagent" || name == "save_memory" || name == "create_skill" {
+		if name == "invoke_subagent" || name == "save_memory" || name == "create_skill" || name == "manage_skill" {
 			return false
 		}
 
 		// Researcher role is strictly read-only:
-		// - Native tools: read_file, list_directory, search_files are allowed (no bash, write_file, edit_file)
-		// - MCP tools: only verified read-only inspection tools are allowed; mutating or unknown MCP tools are blocked
+		// - Native read-only tools and tools declaring ReadOnly()/IsReadOnly() are allowed (no bash, write_file, edit_file)
+		// - MCP tools: honor ReadOnlyHint annotations first, then fall back to verified read-only inspection verbs
 		if role == "researcher" {
-			if name == "read_file" || name == "list_directory" || name == "search_files" {
+			if name == "read_file" || name == "list_directory" || name == "search_files" || name == "glob" || name == "load_skill" || name == "recall_sessions" {
 				return true
 			}
 			if strings.HasPrefix(name, "mcp_") {
 				return isReadOnlyMCPTool(tool)
+			}
+			if ro, declared := toolDeclaresReadOnly(tool); declared {
+				return ro
 			}
 			return false
 		}
@@ -452,6 +485,15 @@ func isReadOnlyMCPTool(tool tools.Tool) bool {
 	}
 	if !strings.HasPrefix(name, "mcp_") {
 		return false
+	}
+
+	// Honor explicit MCP ReadOnlyHint annotations when provided.
+	if hinted, ok := tool.(interface{ ReadOnlyHint() (bool, bool) }); ok {
+		if hint, set := hinted.ReadOnlyHint(); set {
+			return hint
+		}
+	} else if ro, declared := toolDeclaresReadOnly(tool); declared {
+		return ro
 	}
 
 	trimmed := strings.TrimPrefix(name, "mcp_")

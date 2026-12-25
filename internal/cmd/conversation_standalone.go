@@ -9,6 +9,8 @@ import (
 
 	"github.com/hoangndst/buddy-agent/internal/agent"
 	"github.com/hoangndst/buddy-agent/internal/cmdutil"
+	"github.com/hoangndst/buddy-agent/internal/hooks"
+	"github.com/hoangndst/buddy-agent/internal/lsp"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
 )
 
@@ -72,6 +74,25 @@ func runConversationStandalone(ctx context.Context, f *cmdutil.Factory, continue
 	}
 	defer cleanup()
 	store = engine.PersistenceStore()
+	if reg := engine.Registry(); reg != nil {
+		lspMgr := lsp.NewManager(lsp.ManagerConfig{})
+		defer func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = lspMgr.Shutdown(shutdownCtx)
+			cancel()
+		}()
+		lsp.RegisterTools(reg, lspMgr, workspace)
+		cmdutil.RegisterRecallTool(reg, store, nil)
+	}
+	if engine.HookRunner() == nil && workspace != "" {
+		userHome := ""
+		if f.UserHome != nil {
+			userHome, _ = f.UserHome()
+		}
+		if runner, hookErr := hooks.LoadRunner(workspace, userHome); hookErr == nil {
+			engine.SetHookRunner(runner)
+		}
+	}
 	if continueLatest {
 		runtime, err = agent.RestoreConversationRuntime(ctx, engine, store, conversationID)
 		if err != nil {

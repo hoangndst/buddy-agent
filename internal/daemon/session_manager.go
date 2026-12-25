@@ -15,6 +15,8 @@ import (
 
 	"github.com/hoangndst/buddy-agent/internal/agent"
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
+	"github.com/hoangndst/buddy-agent/internal/hooks"
+	"github.com/hoangndst/buddy-agent/internal/lsp"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
 	"github.com/hoangndst/buddy-agent/internal/policy"
 )
@@ -211,6 +213,7 @@ func (sm *SessionManager) reconfigureBlockedConversation(ctx context.Context, wo
 		}
 		return err
 	}
+	sm.attachEngineServices(engine, record.WorkingDir)
 	return nil
 }
 
@@ -228,6 +231,7 @@ type SessionManager struct {
 	startBindings         map[string]string
 	storePool             *StorePool
 	workspaceCatalog      *persistence.WorkspaceCatalog
+	lspMgr                *lsp.Manager
 }
 
 // SetStorePool configures the manager's shared workspace store pool.
@@ -244,12 +248,67 @@ func (sm *SessionManager) SetWorkspaceCatalog(catalog *persistence.WorkspaceCata
 	sm.mu.Unlock()
 }
 
+// LSPManager returns the daemon-shared LSP manager.
+func (sm *SessionManager) LSPManager() *lsp.Manager {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	return sm.lspMgr
+}
+
+// SetLSPManager replaces the daemon-shared LSP manager, shutting down any previous instance.
+func (sm *SessionManager) SetLSPManager(mgr *lsp.Manager) {
+	sm.mu.Lock()
+	prev := sm.lspMgr
+	sm.lspMgr = mgr
+	sm.mu.Unlock()
+	if prev != nil && prev != mgr {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = prev.Shutdown(ctx)
+		cancel()
+	}
+}
+
+func (sm *SessionManager) attachEngineServices(engine *agent.Engine, workspace string) {
+	if engine == nil {
+		return
+	}
+	ws := workspace
+	if ws == "" {
+		ws = engine.WorkspaceDir()
+	}
+	sm.mu.RLock()
+	lspMgr := sm.lspMgr
+	catalog := sm.workspaceCatalog
+	sm.mu.RUnlock()
+
+	if reg := engine.Registry(); reg != nil {
+		if lspMgr != nil && ws != "" {
+			lsp.RegisterTools(reg, lspMgr, ws)
+		}
+		if store := engine.PersistenceStore(); store != nil {
+			reg.Register(persistence.NewRecallSessionsTool(store, catalog))
+		}
+	}
+	if engine.HookRunner() == nil && ws != "" {
+		userHome, _ := os.UserHomeDir()
+		if runner, err := hooks.LoadRunner(ws, userHome); err == nil {
+			engine.SetHookRunner(runner)
+		}
+	}
+}
+
 func (sm *SessionManager) closeStores() {
 	sm.storesCloseOnce.Do(func() {
 		sm.mu.RLock()
 		pool := sm.storePool
 		catalog := sm.workspaceCatalog
+		lspMgr := sm.lspMgr
 		sm.mu.RUnlock()
+		if lspMgr != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = lspMgr.Shutdown(ctx)
+			cancel()
+		}
 		if pool != nil {
 			_ = pool.Close()
 		}
@@ -290,6 +349,7 @@ func NewSessionManager(factory EngineFactory) *SessionManager {
 		startBindings:         make(map[string]string),
 		maxCompletedSessions:  DefaultMaxCompletedSessions,
 		engineFactory:         factory,
+		lspMgr:                lsp.NewManager(lsp.ManagerConfig{}),
 	}
 }
 
@@ -375,6 +435,7 @@ func (sm *SessionManager) StartConversation(ctx context.Context, params protocol
 		cleanupEngine()
 		return nil, nil, err
 	}
+	sm.attachEngineServices(engine, workspace)
 	key = workspace + "\x00" + params.StartID
 	if id := sm.startBindings[key]; id != "" {
 		if existing, ok := sm.GetConversation(id); ok {
@@ -674,6 +735,7 @@ func (sm *SessionManager) ResumeConversation(ctx context.Context, params protoco
 	if err != nil {
 		return nil, nil, fmt.Errorf("recreate conversation engine: %w", err)
 	}
+	sm.attachEngineServices(engine, workspace)
 	if fallbackBlocked != "" {
 		executionBlocked = fallbackBlocked
 	}
@@ -983,6 +1045,7 @@ func (sm *SessionManager) StartSession(
 	if err != nil {
 		return nil, fmt.Errorf("failed to instantiate engine for session %s: %w", sessionID, err)
 	}
+	sm.attachEngineServices(eng, params.WorkspaceDir)
 
 	worker = NewSessionWorker(ctx, sessionID, params.Task, eng, controller, cleanup)
 	worker.SetOnComplete(func() {
