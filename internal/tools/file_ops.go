@@ -523,6 +523,7 @@ func (s *SearchFilesTool) Execute(ctx context.Context, raw json.RawMessage) (str
 
 func buildRipgrepArgs(input searchFilesInput) []string {
 	args := []string{
+		"--no-config",
 		"--line-number",
 		"--no-heading",
 		"--color=never",
@@ -533,7 +534,7 @@ func buildRipgrepArgs(input searchFilesInput) []string {
 		args = append(args, "--fixed-strings")
 	}
 	if input.Glob != "" {
-		args = append(args, "--glob", input.Glob)
+		args = append(args, "--glob="+input.Glob)
 	}
 	args = append(args, "--", input.Query, ".")
 	return args
@@ -563,7 +564,10 @@ func (s *SearchFilesTool) searchWithRipgrep(ctx context.Context, startPath strin
 		return "", false, nil
 	}
 
-	cmd := exec.CommandContext(ctx, rgBin, buildRipgrepArgs(input)...)
+	rgCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	cmd := exec.CommandContext(rgCtx, rgBin, buildRipgrepArgs(input)...)
 	cmd.Dir = resolvedStart
 	cmd.Env = execenv.Filter(nil)
 
@@ -578,6 +582,7 @@ func (s *SearchFilesTool) searchWithRipgrep(ctx context.Context, startPath strin
 	cleanStart := filepath.ToSlash(startPath)
 	var sb strings.Builder
 	count := 0
+	hitLimit := false
 	reader := bufio.NewReader(stdout)
 	for count < maxResults {
 		line, readErr := reader.ReadString('\n')
@@ -593,10 +598,18 @@ func (s *SearchFilesTool) searchWithRipgrep(ctx context.Context, startPath strin
 			break
 		}
 	}
+	if count >= maxResults {
+		hitLimit = true
+		cancel()
+		_ = stdout.Close()
+	}
 
 	waitErr := cmd.Wait()
 	if ctx.Err() != nil {
 		return "", true, ctx.Err()
+	}
+	if hitLimit {
+		return sb.String(), true, nil
 	}
 	if count == 0 && waitErr != nil {
 		var exitErr *exec.ExitError

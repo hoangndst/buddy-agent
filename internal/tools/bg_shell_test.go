@@ -82,9 +82,48 @@ func TestBackgroundShell_LifecycleAndCleanup(t *testing.T) {
 		t.Errorf("expected killed status, got:\n%s", killOut)
 	}
 
+	// Calling bash_kill on an already-exited job must preserve "exited" status.
+	exitedKillOut, err := killTool.Execute(ctx, json.RawMessage(`{"id": "bg-1"}`))
+	if err != nil {
+		t.Fatalf("kill on exited job failed: %v", err)
+	}
+	if !strings.Contains(exitedKillOut, "Status: exited") {
+		t.Errorf("expected already-exited job to remain 'exited', got:\n%s", exitedKillOut)
+	}
+
 	// Unknown job ID returns error.
 	if _, err := outTool.Execute(ctx, json.RawMessage(`{"id": "bg-999"}`)); err == nil {
 		t.Error("expected error for unknown job id")
+	}
+}
+
+func TestBackgroundShell_TimeoutStopsProcess(t *testing.T) {
+	dir := t.TempDir()
+	mgr := NewBackgroundShellManager(dir, WithBackgroundGracePeriod(150*time.Millisecond))
+	defer func() { _ = mgr.Close() }()
+
+	id, err := mgr.Start(context.Background(), "sleep 30", 150*time.Millisecond)
+	if err != nil {
+		t.Fatalf("start timed background command failed: %v", err)
+	}
+
+	var status BackgroundShellStatus
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		status, err = mgr.Output(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status.Status != "running" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if status.Status == "running" {
+		t.Fatalf("expected timed background command to terminate, still running: %+v", status)
+	}
+	if status.Status != "killed" {
+		t.Errorf("expected status 'killed' on timeout, got %q", status.Status)
 	}
 }
 

@@ -150,9 +150,28 @@ func TestRipgrepHelpers(t *testing.T) {
 		Glob:  "*.go",
 		Regex: false,
 	})
-	want := []string{"--line-number", "--no-heading", "--color=never", "--with-filename", "--max-filesize=2M", "--fixed-strings", "--glob", "*.go", "--", "foo", "."}
+	want := []string{"--no-config", "--line-number", "--no-heading", "--color=never", "--with-filename", "--max-filesize=2M", "--fixed-strings", "--glob=*.go", "--", "foo", "."}
 	if !reflect.DeepEqual(args, want) {
 		t.Fatalf("buildRipgrepArgs = %v, want %v", args, want)
+	}
+
+	// Leading-dash glob must stay bound to --glob= so it cannot be parsed as a separate flag.
+	dashArgs := buildRipgrepArgs(searchFilesInput{
+		Query: "foo",
+		Glob:  "-exclude.go",
+		Regex: true,
+	})
+	found := false
+	for _, a := range dashArgs {
+		if a == "--glob=-exclude.go" {
+			found = true
+		}
+		if a == "-exclude.go" {
+			t.Fatalf("dash-prefixed glob leaked as standalone flag: %v", dashArgs)
+		}
+	}
+	if !found {
+		t.Fatalf("expected --glob=-exclude.go in %v", dashArgs)
 	}
 
 	line, ok := formatRipgrepLine("./pkg/a.go:42:  return foo()\n", "sub", "foo", false)
@@ -167,5 +186,33 @@ func TestRipgrepHelpers(t *testing.T) {
 	// Escape attempts must be rejected.
 	if _, ok := formatRipgrepLine("../outside.go:1:secret\n", ".", "secret", false); ok {
 		t.Fatal("expected escaping path to be rejected")
+	}
+}
+
+func TestSearchWithRipgrep_TruncatesLargeOutputWithoutDeadlock(t *testing.T) {
+	dir := t.TempDir()
+	binDir := t.TempDir()
+	// Fake `rg` emitting >128KB of matches (> standard 64KB OS pipe buffer).
+	fakeRG := filepath.Join(binDir, "rg")
+	script := "#!/bin/sh\ni=1\nwhile [ $i -le 3000 ]; do\n  printf './big.txt:%d:match-line-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' \"$i\" \"$i\"\n  i=$((i + 1))\ndone\n"
+	if err := os.WriteFile(fakeRG, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	searchTool := NewSearchFilesTool(dir)
+	out, ok, err := searchTool.searchWithRipgrep(context.Background(), ".", searchFilesInput{
+		Query: "match-line",
+		Path:  ".",
+	}, 5)
+	if err != nil {
+		t.Fatalf("searchWithRipgrep failed: %v", err)
+	}
+	if !ok {
+		t.Fatal("expected fake rg to be used")
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != 5 {
+		t.Fatalf("expected 5 truncated lines, got %d:\n%s", len(lines), out)
 	}
 }

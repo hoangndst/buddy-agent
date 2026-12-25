@@ -275,23 +275,27 @@ func (r *DefaultRunner) Run(ctx context.Context, opts ExecutionOptions) (*Execut
 type Process struct {
 	cmd       *exec.Cmd
 	sup       Supervisor
+	supMu     sync.Mutex
+	supClosed bool
 	stdout    *StreamingLineTruncator
 	stderr    *StreamingLineTruncator
 	startTime time.Time
 	grace     time.Duration
 	extra     []interface{ Close() error }
 
-	done       chan struct{}
-	mu         sync.Mutex
-	finished   bool
-	exitCode   int
-	killed     bool
-	duration   time.Duration
-	waitErr    error
+	done     chan struct{}
+	termOnce sync.Once
+	mu       sync.Mutex
+	finished bool
+	exitCode int
+	killed   bool
+	duration time.Duration
+	waitErr  error
 }
 
 // Start launches a command in an isolated process group without blocking until exit.
-// Callers inspect output with Output(), wait with Done(), and terminate with Terminate().
+// If ctx is cancelled or expires after launch, the process group is terminated.
+// Callers inspect output with Snapshot(), wait with Done(), and terminate with Terminate().
 func Start(ctx context.Context, opts ExecutionOptions) (*Process, error) {
 	if opts.Command == "" {
 		return nil, errors.New("command argument cannot be empty")
@@ -395,7 +399,6 @@ func Start(ctx context.Context, opts ExecutionOptions) (*Process, error) {
 			}
 		}
 		closeExtra()
-		_ = sup.Close()
 
 		p.mu.Lock()
 		p.finished = true
@@ -406,7 +409,43 @@ func Start(ctx context.Context, opts ExecutionOptions) (*Process, error) {
 		close(p.done)
 	}()
 
+	// Watch caller context for timeout/cancellation after launch.
+	go func() {
+		select {
+		case <-p.done:
+		case <-ctx.Done():
+			p.Terminate()
+		}
+		p.closeSupervisor()
+	}()
+
 	return p, nil
+}
+
+func (p *Process) closeSupervisor() {
+	p.supMu.Lock()
+	defer p.supMu.Unlock()
+	if !p.supClosed {
+		p.supClosed = true
+		_ = p.sup.Close()
+	}
+}
+
+func (p *Process) signalGroup(graceful bool) {
+	p.supMu.Lock()
+	defer p.supMu.Unlock()
+	if !p.supClosed {
+		_ = p.sup.Terminate(graceful)
+	}
+}
+
+func (p *Process) groupAlive() bool {
+	p.supMu.Lock()
+	defer p.supMu.Unlock()
+	if p.supClosed {
+		return false
+	}
+	return p.sup.IsAlive()
 }
 
 // Done returns a channel that is closed when the process exits.
@@ -451,24 +490,52 @@ func (p *Process) Snapshot() ProcessSnapshot {
 	}
 }
 
-// Terminate stops the entire process group using graceful SIGTERM followed by SIGKILL if needed.
+// Terminate stops the entire process group using graceful SIGTERM followed by SIGKILL
+// if the leader or any descendant process remains alive past the grace period.
 func (p *Process) Terminate() ProcessSnapshot {
 	p.mu.Lock()
 	alreadyDone := p.finished
-	p.killed = true
+	if !alreadyDone {
+		p.killed = true
+	}
 	p.mu.Unlock()
 
 	if !alreadyDone {
-		_ = p.sup.Terminate(true)
-		timer := time.NewTimer(p.grace)
-		defer timer.Stop()
-		select {
-		case <-p.done:
-		case <-timer.C:
-			_ = p.sup.Terminate(false)
-			<-p.done
-		}
+		p.termOnce.Do(func() {
+			p.signalGroup(true) // Phase 1: Graceful SIGTERM
+			timer := time.NewTimer(p.grace)
+			defer timer.Stop()
+
+			select {
+			case <-p.done:
+				// Leader exited. Check if descendants in the process group are still alive.
+				if p.groupAlive() {
+					ticker := time.NewTicker(25 * time.Millisecond)
+					defer ticker.Stop()
+				descendantLoop:
+					for {
+						select {
+						case <-timer.C:
+							p.signalGroup(false) // Phase 2: Forced SIGKILL
+							time.Sleep(10 * time.Millisecond)
+							break descendantLoop
+						case <-ticker.C:
+							if !p.groupAlive() {
+								break descendantLoop
+							}
+						}
+					}
+				}
+			case <-timer.C:
+				// Grace period expired; escalate to forced SIGKILL.
+				p.signalGroup(false)
+				<-p.done
+			}
+		})
+	} else {
+		<-p.done
 	}
+	p.closeSupervisor()
 	return p.Snapshot()
 }
 
