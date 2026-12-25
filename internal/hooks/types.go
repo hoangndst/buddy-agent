@@ -12,19 +12,31 @@ type Event string
 
 // Supported lifecycle hook events.
 const (
-	EventSessionStart     Event = "SessionStart"
-	EventUserPromptSubmit Event = "UserPromptSubmit"
-	EventPreToolUse       Event = "PreToolUse"
-	EventPostToolUse      Event = "PostToolUse"
-	EventSubagentStop     Event = "SubagentStop"
+	EventSessionStart       Event = "SessionStart"
+	EventSessionEnd         Event = "SessionEnd"
+	EventUserPromptSubmit   Event = "UserPromptSubmit"
+	EventPreToolUse         Event = "PreToolUse"
+	EventPostToolUse        Event = "PostToolUse"
+	EventPostToolUseFailure Event = "PostToolUseFailure"
+	EventPermissionRequest  Event = "PermissionRequest"
+	EventPreCompact         Event = "PreCompact"
+	EventNotification       Event = "Notification"
+	EventStop               Event = "Stop"
+	EventSubagentStop       Event = "SubagentStop"
 )
 
 // AllEvents lists every supported lifecycle hook event.
 var AllEvents = []Event{
 	EventSessionStart,
+	EventSessionEnd,
 	EventUserPromptSubmit,
 	EventPreToolUse,
 	EventPostToolUse,
+	EventPostToolUseFailure,
+	EventPermissionRequest,
+	EventPreCompact,
+	EventNotification,
+	EventStop,
 	EventSubagentStop,
 }
 
@@ -83,7 +95,17 @@ type Result struct {
 // IsValidEvent reports whether e is one of the supported lifecycle events.
 func IsValidEvent(e Event) bool {
 	switch e {
-	case EventSessionStart, EventUserPromptSubmit, EventPreToolUse, EventPostToolUse, EventSubagentStop:
+	case EventSessionStart,
+		EventSessionEnd,
+		EventUserPromptSubmit,
+		EventPreToolUse,
+		EventPostToolUse,
+		EventPostToolUseFailure,
+		EventPermissionRequest,
+		EventPreCompact,
+		EventNotification,
+		EventStop,
+		EventSubagentStop:
 		return true
 	default:
 		return false

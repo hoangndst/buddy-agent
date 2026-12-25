@@ -238,3 +238,105 @@ func TestProjectTrust_RejectsSymlinkedBuddyDir(t *testing.T) {
 		t.Fatalf("expected LoadRunner to reject symlinked .buddy directory")
 	}
 }
+
+func TestAllLifecycleEvents_ValidAndRun(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script test requires Unix sh")
+	}
+
+	newEvents := []Event{
+		EventStop,
+		EventPreCompact,
+		EventNotification,
+		EventSessionEnd,
+		EventPermissionRequest,
+		EventPostToolUseFailure,
+	}
+
+	eventSet := make(map[Event]bool, len(AllEvents))
+	for _, ev := range AllEvents {
+		eventSet[ev] = true
+		if !IsValidEvent(ev) {
+			t.Fatalf("AllEvents entry %q reported invalid by IsValidEvent", ev)
+		}
+	}
+	if IsValidEvent(Event("NonExistentEvent")) {
+		t.Fatalf("expected unknown event to be invalid")
+	}
+
+	hooksMap := make(map[Event][]MatchRule, len(newEvents))
+	for _, ev := range newEvents {
+		if !eventSet[ev] {
+			t.Fatalf("expected %q in AllEvents", ev)
+		}
+		hooksMap[ev] = []MatchRule{
+			{
+				Hooks: []HookCommand{
+					{Type: "command", Command: "cat"},
+				},
+			},
+		}
+	}
+
+	runner := NewRunner(&Config{Hooks: hooksMap})
+	for _, ev := range newEvents {
+		if !runner.HasHooks(ev) {
+			t.Fatalf("expected HasHooks(%q) to be true", ev)
+		}
+		res := runner.Run(context.Background(), ev, Payload{
+			SessionID: "sess-all",
+			ToolName:  "bash",
+			ToolError: "boom",
+		})
+		if res.Blocked || len(res.Warnings) != 0 {
+			t.Fatalf("unexpected block/warnings for %q: %+v", ev, res)
+		}
+		want := `"event":"` + string(ev) + `"`
+		if len(res.Outputs) != 1 || !strings.Contains(res.Outputs[0], want) {
+			t.Fatalf("expected payload containing %s, got %+v", want, res.Outputs)
+		}
+	}
+}
+
+func TestLifecycleEvents_BlockOnExit2(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script test requires Unix sh")
+	}
+
+	cfg := &Config{
+		Hooks: map[Event][]MatchRule{
+			EventPermissionRequest: {
+				{
+					Matcher: "bash",
+					Hooks: []HookCommand{
+						{Type: "command", Command: `echo "permission denied by hook" >&2; exit 2`},
+					},
+				},
+			},
+			EventStop: {
+				{
+					Hooks: []HookCommand{
+						{Type: "command", Command: `echo "keep going" >&2; exit 2`},
+					},
+				},
+			},
+		},
+	}
+
+	runner := NewRunner(cfg)
+
+	res := runner.Run(context.Background(), EventPermissionRequest, Payload{ToolName: "bash"})
+	if !res.Blocked || res.ExitCode != 2 || !strings.Contains(res.Feedback, "permission denied by hook") {
+		t.Fatalf("expected PermissionRequest block, got %+v", res)
+	}
+
+	res = runner.Run(context.Background(), EventPermissionRequest, Payload{ToolName: "read_file"})
+	if res.Blocked {
+		t.Fatalf("expected non-matching PermissionRequest tool to be allowed")
+	}
+
+	res = runner.Run(context.Background(), EventStop, Payload{SessionID: "sess-stop"})
+	if !res.Blocked || res.ExitCode != 2 || !strings.Contains(res.Feedback, "keep going") {
+		t.Fatalf("expected Stop block, got %+v", res)
+	}
+}
