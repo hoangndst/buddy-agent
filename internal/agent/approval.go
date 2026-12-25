@@ -111,10 +111,10 @@ func matchBashGlob(pattern, s string) bool {
 }
 
 func containsShellChainMeta(segment string) bool {
-	if strings.ContainsAny(segment, ";|`\n\r") {
+	if strings.ContainsAny(segment, ";|&><`\n\r") {
 		return true
 	}
-	if strings.Contains(segment, "&&") || strings.Contains(segment, "||") || strings.Contains(segment, "$(") {
+	if strings.Contains(segment, "$(") {
 		return true
 	}
 	return false

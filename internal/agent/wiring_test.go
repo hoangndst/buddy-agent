@@ -317,6 +317,15 @@ func TestBashCommandPatternMatchingAndValidation(t *testing.T) {
 	if MatchBashCommandPattern("go test *", "go test ./...; echo pwn") {
 		t.Fatal("expected semicolon chaining to be rejected by glob pattern")
 	}
+	if MatchBashCommandPattern("go test *", "go test . & whoami") {
+		t.Fatal("expected background '&' command separator to be rejected by glob pattern")
+	}
+	if MatchBashCommandPattern("go test *", "go test . > /tmp/pwn") {
+		t.Fatal("expected redirection '>' to be rejected by glob pattern")
+	}
+	if MatchBashCommandPattern("go test *", "go test . <(whoami)") {
+		t.Fatal("expected process substitution '<(' to be rejected by glob pattern")
+	}
 	if err := ValidateBashCommandPattern("*", "go test ./..."); err == nil {
 		t.Fatal("expected bare '*' wildcard to be rejected")
 	}
