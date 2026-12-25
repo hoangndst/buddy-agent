@@ -252,6 +252,7 @@ type Store interface {
 	// Sessions
 	CreateSession(ctx context.Context, session *SessionRecord) error
 	CreateConversation(ctx context.Context, request *ConversationStartRequest) (*ConversationStartResult, error)
+	ForkConversation(ctx context.Context, sourceConversationID, newConversationID string) (*SessionRecord, error)
 	GetConversationProviderProfile(ctx context.Context, conversationID string) (*ConversationProviderProfile, error)
 	SaveConversationProviderProfile(ctx context.Context, conversationID string, profile *ConversationProviderProfile) error
 	CreateConversationTurn(ctx context.Context, turn *ConversationTurnRecord) error

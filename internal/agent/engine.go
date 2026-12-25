@@ -31,6 +31,11 @@ type EngineOption func(*Engine)
 // ToolInterceptor authorizes a tool call and may replace its JSON arguments.
 type ToolInterceptor func(ctx context.Context, tool string, args json.RawMessage) (allow bool, modifiedArgs json.RawMessage, err error)
 
+// PostEditDiagnosticsFunc returns formatted diagnostics for recently modified workspace-relative paths.
+type PostEditDiagnosticsFunc func(ctx context.Context, paths []string) string
+
+const postEditDiagnosticsTimeout = 2 * time.Second
+
 // ToolDeniedError reports an explicit user denial without aborting the ReAct turn.
 type ToolDeniedError struct{ Reason string }
 
@@ -39,6 +44,12 @@ func (e *ToolDeniedError) Error() string { return e.Reason }
 // WithToolInterceptor configures human authorization for tool execution.
 func WithToolInterceptor(interceptor ToolInterceptor) EngineOption {
 	return func(e *Engine) { e.SetToolInterceptor(interceptor) }
+}
+
+// WithPostEditDiagnostics configures a callback invoked after successful file edits
+// to append LSP diagnostics directly to the tool output returned to the model.
+func WithPostEditDiagnostics(fn PostEditDiagnosticsFunc) EngineOption {
+	return func(e *Engine) { e.postEditDiagnostics = fn }
 }
 
 // WithMaxContextTokens sets the hard context token ceiling on the engine.
@@ -242,6 +253,7 @@ type Engine struct {
 	eventHandler             EventHandler
 	policy                   policy.Policy
 	toolInterceptor          ToolInterceptor
+	postEditDiagnostics      PostEditDiagnosticsFunc
 	hookRunner               *hooks.Runner
 	store                    persistence.Store
 	workspaceDir             string
@@ -1570,6 +1582,9 @@ func (e *Engine) executeLoop(
 					}
 				}
 			}
+			if !blockedByPlanMode && denied == nil && !blockedByHook && exitCode == 0 {
+				result = e.maybeAppendPostEditDiagnostics(ctx, tc.Name, args, exitCode, result)
+			}
 
 			// Telemetry hook: track execution errors for StateTracker
 			if exitCode != 0 {
@@ -2052,6 +2067,88 @@ func parseToolExitCode(output string) int {
 	}
 
 	return 0
+}
+
+func (e *Engine) maybeAppendPostEditDiagnostics(ctx context.Context, toolName string, args json.RawMessage, exitCode int, result string) string {
+	if e.postEditDiagnostics == nil || exitCode != 0 {
+		return result
+	}
+	paths := extractModifiedToolPaths(e.workspaceDir, toolName, args)
+	if len(paths) == 0 {
+		return result
+	}
+	diagCtx, cancel := context.WithTimeout(ctx, postEditDiagnosticsTimeout)
+	defer cancel()
+	ch := make(chan string, 1)
+	go func() {
+		ch <- e.postEditDiagnostics(diagCtx, paths)
+	}()
+	select {
+	case diag := <-ch:
+		if trimmed := strings.TrimSpace(diag); trimmed != "" {
+			return result + "\n\n[LSP Diagnostics]\n" + trimmed
+		}
+	case <-diagCtx.Done():
+	}
+	return result
+}
+
+func extractModifiedToolPaths(workspaceDir, toolName string, args json.RawMessage) []string {
+	normalize := func(p string) string {
+		if workspaceDir != "" {
+			return normalizeWorkspacePath(workspaceDir, p)
+		}
+		p = filepath.Clean(p)
+		if p == "." || p == ".." || strings.HasPrefix(p, ".."+string(filepath.Separator)) {
+			return ""
+		}
+		return filepath.ToSlash(p)
+	}
+
+	switch toolName {
+	case "edit_file", "write_file":
+		var fileArgs struct {
+			Path string `json:"path"`
+		}
+		if json.Unmarshal(args, &fileArgs) != nil || fileArgs.Path == "" {
+			return nil
+		}
+		if p := normalize(fileArgs.Path); p != "" {
+			return []string{p}
+		}
+		return nil
+	case "apply_patch":
+		var patchArgs struct {
+			Files []struct {
+				Path string `json:"path"`
+			} `json:"files"`
+		}
+		if json.Unmarshal(args, &patchArgs) != nil || len(patchArgs.Files) == 0 {
+			return nil
+		}
+		seen := make(map[string]struct{}, len(patchArgs.Files))
+		paths := make([]string, 0, len(patchArgs.Files))
+		for _, f := range patchArgs.Files {
+			if f.Path == "" {
+				continue
+			}
+			p := normalize(f.Path)
+			if p == "" {
+				continue
+			}
+			if _, ok := seen[p]; ok {
+				continue
+			}
+			seen[p] = struct{}{}
+			paths = append(paths, p)
+		}
+		if len(paths) == 0 {
+			return nil
+		}
+		return paths
+	default:
+		return nil
+	}
 }
 
 func normalizeWorkspacePath(workspace, path string) string {
