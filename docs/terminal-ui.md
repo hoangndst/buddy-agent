@@ -57,7 +57,7 @@ When you submit a prompt containing `@<path>` tokens ending in `.png`, `.jpg`, `
 ### 3. Slash Commands
 Built-in slash commands:
 * `/status`: Show workspace, model, runtime, approvals, and tool access policy.
-* `/help`: Show available built-in and custom commands.
+* `/help`: Open the 2-column keybinding and slash-command help modal (also bound to `?` on an empty composer).
 * `/clear`: Clear the visible transcript viewport.
 * `/quit` (or `/exit`): Detach from the session and leave background daemon tasks running.
 * `/resume` or `/sessions`: Open the workspace and conversation switcher picker (also bound to `Ctrl+G`).
@@ -67,21 +67,30 @@ Built-in slash commands:
 * `/copy`: Request an OSC 52 clipboard copy of the transcript text currently loaded in the client.
 * `/copy-last`: Copy the latest completed assistant response.
 * `/diff`: Review changed files in the active conversation workspace, with labels for pre-existing changes and Buddy file-tool edits.
-* `/theme [name]`: List or switch color themes at runtime (`buddy`, `tokyo-night`, `catppuccin`, `gruvbox`, `mono`) and persist the choice to `~/.buddy/preferences.json`.
+* `/theme [name]`: Open the interactive theme picker with live preview (or switch directly by name) and persist the choice to `~/.buddy/preferences.json`.
 * `/context`: Show model, theme, plan mode, estimated context usage, and transcript block counts.
 * `/usage`: Show session token usage, reasoning tokens, prompt-cache hit rate, and estimated USD cost.
 * `/cost`: Alias for `/usage` displaying estimated session cost and token telemetry.
 * `/compact`: Request context compaction.
-* `/model [name]`: Show the active model or switch the model used for new turns/conversations.
+* `/model [name]`: Open the interactive model picker or switch directly by name.
 * `/effort [none|low|medium|high]`: Show or update live reasoning effort for the active conversation.
 * `/plan`: Toggle read-only `plan` mode in the footer status line.
 * `/export [file.md]`: Export the conversation transcript as Markdown to a workspace-relative file (default `buddy-transcript-<YYYYMMDD-HHMMSS>.md`) using root-confined atomic writes.
-* `/rewind [code|chat|both]`: Open the shadow-git checkpoint picker to rewind files, conversation history, or both (also accessible via double-`Esc` when the composer is empty).
+* `/rewind [code|chat|both]`: Open the 2-step shadow-git checkpoint picker (showing diff stats, then selecting `Code + Chat`, `Code only`, or `Chat only`), or pass a mode directly. Also accessible via double-`Esc` when the composer is empty.
 * `/fork`: Atomically fork the current conversation into a new branch without mutating the source conversation.
 * `/doctor`: Run environment and workspace diagnostics inline.
 * `/memory`: Show `SOUL.md`/`USER.md`/`MEMORY.md` presence, loaded `AGENTS.md`/`CLAUDE.md` hierarchy, and progressive skills index.
 * `/init`: Inspect the workspace and write or update a concise, accurate `AGENTS.md`.
 * `/review [base]`: Review uncommitted changes (or `git diff <base>...HEAD` when `<base>` is supplied) for bugs, security/race issues, and missing tests.
+* `/mcp`: Open the interactive MCP server picker.
+* `/permissions`: Open the interactive permission rules picker.
+* `/hooks`: Open the interactive lifecycle hooks picker.
+* `/rename <title>`: Set the display title for the active conversation.
+* `/recap`: Show a summary of turns, tools, git branch, estimated tokens, and cost.
+* `/btw <question>`: Submit a brief side question without altering the current plan.
+* `/loop <interval> <prompt>` / `/loop stop`: Periodically submit a prompt while idle (minimum interval `5s`).
+* `/skills`: List loaded workspace and global skills.
+* `/worktree`: List git worktrees for the current repository.
 
 Custom slash commands can also be added as Markdown files under `~/.buddy/commands/*.md` or `<workspace>/.buddy/commands/*.md`. They automatically register in the `/` autocomplete menu with their frontmatter `description`. For CLI environment diagnostics, run `buddy doctor`.
 
@@ -104,7 +113,16 @@ Press `1` to allow once, `2` to allow matching read-only tools or the exact same
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+J` | Composer / Approval editor | Insert a newline. |
 | `Up` / `Down` | Composer | Navigate prompt history at the first or last line; otherwise move within the draft. |
 | `Ctrl+P` / `Ctrl+N` | Composer | Navigate prompt history from any line. |
-| `Ctrl+E` | TUI (pending prompts) | Open the queued/steering prompt editor picker. |
+| `Ctrl+E` / `Alt+Q` | TUI (pending prompts) | Open the queued/steering prompt editor picker (`Alt+Q` always; `Ctrl+E` when composer is empty). |
+| `Shift+Tab` | Composer | Cycle mode (`normal` → `accept-edits` → `plan`). |
+| `Tab` | Composer (while running) | Queue current draft behind the active turn. |
+| `Ctrl+R` | Composer | Interactive reverse history search. |
+| `Ctrl+X` `Ctrl+E` | Composer | Open draft in `$VISUAL`/`$EDITOR`. |
+| `Ctrl+U` / `Ctrl+K` / `Ctrl+W` / `Ctrl+Y` | Composer | Kill text to kill-ring and yank back. |
+| `Ctrl+F` / `n` / `N` | Transcript | Search transcript blocks and jump between matches. |
+| `Alt+Up` / `Alt+Down` | Transcript | Jump between user turns. |
+| `?` | Empty composer | Open the 2-column help modal. |
+| `s` | `/diff` | Toggle side-by-side diff view (auto-enabled at width ≥ 120). |
 | `Ctrl+G` | TUI | Open the workspace and conversation switcher picker (`/sessions`). |
 | `Ctrl+T` | TUI | Expand or collapse all `▸ Thinking…` reasoning blocks. |
 | `Ctrl+O` | TUI | Expand or collapse all tool activity groups. |

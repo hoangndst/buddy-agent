@@ -19,10 +19,13 @@ import (
 	"github.com/hoangndst/buddy-agent/internal/agent"
 	"github.com/hoangndst/buddy-agent/internal/agent/provider"
 	"github.com/hoangndst/buddy-agent/internal/client"
+	croncmd "github.com/hoangndst/buddy-agent/internal/cmd/cron"
 	daemoncmd "github.com/hoangndst/buddy-agent/internal/cmd/daemon"
 	"github.com/hoangndst/buddy-agent/internal/cmd/doc"
+	hookscmd "github.com/hoangndst/buddy-agent/internal/cmd/hooks"
 	mcpcmd "github.com/hoangndst/buddy-agent/internal/cmd/mcp"
 	sessioncmd "github.com/hoangndst/buddy-agent/internal/cmd/session"
+	worktreecmd "github.com/hoangndst/buddy-agent/internal/cmd/worktree"
 	"github.com/hoangndst/buddy-agent/internal/cmdutil"
 	"github.com/hoangndst/buddy-agent/internal/config"
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
@@ -195,6 +198,9 @@ three-partition context memory compaction, and Model Context Protocol (MCP) inte
 	rootCmd.AddCommand(NewCmdAttach(f))
 	rootCmd.AddCommand(NewStatsCmd(f))
 	rootCmd.AddCommand(NewDoctorCmd(f))
+	rootCmd.AddCommand(hookscmd.NewHooksCmd(f))
+	rootCmd.AddCommand(worktreecmd.NewWorktreeCmd(f))
+	rootCmd.AddCommand(croncmd.NewCronCmd(f))
 
 	return rootCmd
 }

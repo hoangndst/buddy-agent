@@ -2583,11 +2583,21 @@ func TestRichSlashCommandsThemePlanModelContextCompact(t *testing.T) {
 		startParams: protocol.ConversationStartParams{Model: "gpt-5.4", MaxContextTokens: 1000},
 		ui:          testTUIModel(100, 24),
 	}
-	// /theme list & switch
+	// /theme picker & switch
 	m.handlePromptInput("/theme")
-	if !strings.Contains(m.ui.Transcript.Blocks[len(m.ui.Transcript.Blocks)-1].Body, "tokyo-night") {
-		t.Fatal("/theme listing missing tokyo-night")
+	if m.ui.Picker != tui.PickerTheme {
+		t.Fatalf("expected PickerTheme, got %v", m.ui.Picker)
 	}
+	foundTokyo := false
+	for _, c := range m.ui.Choices {
+		if c.ID == "tokyo-night" {
+			foundTokyo = true
+		}
+	}
+	if !foundTokyo {
+		t.Fatal("/theme picker missing tokyo-night")
+	}
+	_, _ = m.ui.Update(tui.Event{Kind: tui.EventPickerClosed})
 	m.handlePromptInput("/theme gruvbox")
 	if tui.ActiveTheme() != "gruvbox" {
 		t.Fatalf("expected active theme gruvbox, got %q", tui.ActiveTheme())
@@ -2605,11 +2615,21 @@ func TestRichSlashCommandsThemePlanModelContextCompact(t *testing.T) {
 	if m.planMode {
 		t.Fatal("expected planMode false after second /plan")
 	}
-	// /model show & switch
+	// /model picker & switch
 	m.handlePromptInput("/model")
-	if !strings.Contains(m.ui.Transcript.Blocks[len(m.ui.Transcript.Blocks)-1].Body, "gpt-5.4") {
-		t.Fatal("/model did not report current model")
+	if m.ui.Picker != tui.PickerModel {
+		t.Fatalf("expected PickerModel, got %v", m.ui.Picker)
 	}
+	foundActive := false
+	for _, c := range m.ui.Choices {
+		if c.ID == "gpt-5.4" {
+			foundActive = true
+		}
+	}
+	if !foundActive {
+		t.Fatal("/model picker missing active model gpt-5.4")
+	}
+	_, _ = m.ui.Update(tui.Event{Kind: tui.EventPickerClosed})
 	m.handlePromptInput("/model o3-mini")
 	if m.startParams.Model != "o3-mini" {
 		t.Fatalf("expected model switched to o3-mini, got %q", m.startParams.Model)

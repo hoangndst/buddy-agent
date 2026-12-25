@@ -35,6 +35,7 @@ import (
 	"github.com/hoangndst/buddy-agent/internal/persistence"
 	"github.com/hoangndst/buddy-agent/internal/policy"
 	"github.com/hoangndst/buddy-agent/internal/tui"
+	"github.com/hoangndst/buddy-agent/internal/worktree"
 	"golang.org/x/term"
 )
 
@@ -88,6 +89,13 @@ type conversationTUI struct {
 	configLoader            func() (*config.Config, error)
 	checkpoints             []protocol.ConversationCheckpoint
 	rewindMode              string
+	selectedCheckpointID    string
+	acceptEdits             bool
+	conversationTitle       string
+	loopCancel              context.CancelFunc
+	loopPrompt              string
+	loopInterval            time.Duration
+	turnStartedAt           time.Time
 	lastEscAt               time.Time
 	customCommands          map[string]ext.CustomCommand
 	reasoningEffort         string
@@ -114,6 +122,16 @@ type shellCommandResultMsg struct {
 type linkOpenedMsg struct {
 	url string
 	err error
+}
+
+type editorFinishedMsg struct {
+	path string
+	err  error
+}
+
+type loopTickMsg struct {
+	prompt   string
+	interval time.Duration
 }
 
 type pendingApprovalRequest struct {
@@ -414,6 +432,15 @@ func runConversationTUIWithAPI(ctx context.Context, f *cmdutil.Factory, api conv
 		{Name: "/memory", Description: "Show memory files, instructions hierarchy, and skills"},
 		{Name: "/init", Description: "Inspect the workspace and create or update AGENTS.md"},
 		{Name: "/review", Description: "Review uncommitted changes or diff against a base ref", ArgsHint: "[base]"},
+		{Name: "/mcp", Description: "Inspect configured MCP servers"},
+		{Name: "/permissions", Description: "Inspect active permission rules"},
+		{Name: "/hooks", Description: "Inspect configured lifecycle hooks"},
+		{Name: "/rename", Description: "Rename the active conversation title", ArgsHint: "<title>"},
+		{Name: "/recap", Description: "Summarize conversation status, turns, and cost"},
+		{Name: "/btw", Description: "Ask a quick side question", ArgsHint: "<question>"},
+		{Name: "/loop", Description: "Repeat a prompt on an interval", ArgsHint: "<interval> <prompt>|stop"},
+		{Name: "/skills", Description: "List loaded workspace and global skills"},
+		{Name: "/worktree", Description: "List git worktrees for this repository"},
 	} {
 		m.ui.Composer.Commands.Register(command)
 	}
@@ -789,6 +816,36 @@ func (m *conversationTUI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case tui.FileIndexScannedMsg:
+		_, cmd := m.ui.Update(msg)
+		return m, cmd
+	case editorFinishedMsg:
+		defer func() { _ = os.Remove(msg.path) }()
+		if msg.err != nil {
+			m.errorText = "Editor failed: " + msg.err.Error()
+			return m, nil
+		}
+		data, err := os.ReadFile(msg.path)
+		if err != nil {
+			m.errorText = "Read edited prompt failed: " + err.Error()
+			return m, nil
+		}
+		m.ui.Composer.SetValue(strings.TrimRight(string(data), "\r\n"), m.ui.Width, m.ui.Height)
+		m.ui.Composer.Editor.Focus()
+		m.noticeText = "Loaded prompt from editor."
+		return m, nil
+	case loopTickMsg:
+		if m.loopCancel == nil || m.loopPrompt == "" {
+			return m, nil
+		}
+		var cmds []tea.Cmd
+		if m.state == "idle" || m.state == "" {
+			cmds = append(cmds, m.submit(msg.prompt, persistence.SubmissionQueue))
+		}
+		cmds = append(cmds, tea.Tick(msg.interval, func(time.Time) tea.Msg {
+			return loopTickMsg{prompt: msg.prompt, interval: msg.interval}
+		}))
+		return m, tea.Batch(cmds...)
 	case linkOpenedMsg:
 		if msg.err != nil {
 			m.errorText = "Could not open link: " + msg.err.Error()
@@ -1018,8 +1075,12 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if preview == "" {
 				preview = cp.ID
 			}
-			label := fmt.Sprintf("%s · %s (%s)", cp.ID, preview, cp.CreatedAt)
-			choices = append(choices, tui.Choice{ID: cp.ID, Label: label, Timestamp: cp.CreatedAt})
+			label := fmt.Sprintf("%s · %s", cp.ID, preview)
+			detail := ""
+			if cp.FilesChanged > 0 || cp.Additions > 0 || cp.Deletions > 0 {
+				detail = fmt.Sprintf("+%d -%d · %d files", cp.Additions, cp.Deletions, cp.FilesChanged)
+			}
+			choices = append(choices, tui.Choice{ID: cp.ID, Label: label, Detail: detail, Timestamp: cp.CreatedAt})
 		}
 		_, _ = m.ui.Update(tui.Event{
 			Kind:             tui.EventPickerSnapshot,
@@ -1103,6 +1164,17 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.openQueuedPromptPicker()
 		case tui.ActionOpenSessions:
 			return m, m.listWorkspaces(m.nextPickerGeneration())
+		case tui.ActionCycleMode:
+			return m, m.cycleMode()
+		case tui.ActionQueuePrompt:
+			prompt := strings.TrimSpace(msg.Action.Prompt)
+			if prompt == "" {
+				return m, nil
+			}
+			m.ui.Composer.SetValue("", m.ui.Width, m.ui.Height)
+			return m, m.submit(prompt, persistence.SubmissionQueue)
+		case tui.ActionOpenEditor:
+			return m, m.openPromptInEditor()
 		case tui.ActionInterruptTurn:
 			return m, m.interruptTurn()
 		case tui.ActionOpenOutput:
@@ -1172,16 +1244,61 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.ui.Composer.Editor.Focus()
 				m.noticeText = "Editing pending prompt · Enter save · Esc cancel"
 				return m, nil
-			case tui.PickerRewind:
+			case tui.PickerModel:
 				_, _ = m.ui.Update(tui.Event{Kind: tui.EventPickerClosed})
-				mode := m.rewindMode
-				if mode == "" {
-					mode = protocol.RewindModeCodeAndConversation
+				return m, m.applyModelChoice(msg.Action.ChoiceID)
+			case tui.PickerTheme:
+				_, _ = m.ui.Update(tui.Event{Kind: tui.EventPickerClosed})
+				return m, m.applyThemeChoice(msg.Action.ChoiceID)
+			case tui.PickerMCP:
+				_, _ = m.ui.Update(tui.Event{Kind: tui.EventPickerClosed})
+				m.noticeText = "MCP server: " + msg.Action.ChoiceID
+				return m, nil
+			case tui.PickerPermissions:
+				_, _ = m.ui.Update(tui.Event{Kind: tui.EventPickerClosed})
+				m.noticeText = "Permission rule: " + msg.Action.ChoiceID
+				return m, nil
+			case tui.PickerHooks:
+				_, _ = m.ui.Update(tui.Event{Kind: tui.EventPickerClosed})
+				m.noticeText = "Hook: " + msg.Action.ChoiceID
+				return m, nil
+			case tui.PickerRewind:
+				if m.rewindMode != "" {
+					_, _ = m.ui.Update(tui.Event{Kind: tui.EventPickerClosed})
+					mode := m.rewindMode
+					m.rewindMode = ""
+					return m, m.rewindToCheckpoint(msg.Action.ChoiceID, mode)
 				}
-				return m, m.rewindToCheckpoint(msg.Action.ChoiceID, mode)
+				m.selectedCheckpointID = msg.Action.ChoiceID
+				_, _ = m.ui.Update(tui.Event{
+					Kind:             tui.EventPickerSnapshot,
+					PickerKind:       tui.PickerRewindMode,
+					PickerGeneration: generation,
+					Choices:          tui.RewindModeChoices(),
+				})
+				return m, nil
+			case tui.PickerRewindMode:
+				_, _ = m.ui.Update(tui.Event{Kind: tui.EventPickerClosed})
+				cpID := m.selectedCheckpointID
+				m.selectedCheckpointID = ""
+				if cpID == "" {
+					return m, nil
+				}
+				mode := protocol.RewindModeCodeAndConversation
+				switch msg.Action.ChoiceID {
+				case "code":
+					mode = protocol.RewindModeCodeOnly
+				case "chat":
+					mode = protocol.RewindModeConversationOnly
+				}
+				return m, m.rewindToCheckpoint(cpID, mode)
 			}
 			return m, nil
 		case tui.ActionCancelPicker:
+			if msg.Action.PickerKind == tui.PickerRewind || msg.Action.PickerKind == tui.PickerRewindMode {
+				m.selectedCheckpointID = ""
+				m.rewindMode = ""
+			}
 			if msg.Action.PickerKind != tui.PickerNone && msg.Action.PickerGeneration != 0 && msg.Action.PickerGeneration == m.pickerGeneration {
 				m.pickerGeneration++
 			}
@@ -1301,6 +1418,10 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		_, renderCmd := m.ui.Update(event)
 		m.syncUIRenderState()
 		if event.Kind == tui.EventTurnFinished || event.Kind == tui.EventFailure {
+			if event.Kind == tui.EventTurnFinished && !m.turnStartedAt.IsZero() && time.Since(m.turnStartedAt) >= 10*time.Second {
+				m.emitTerminalNotification("Buddy", "Turn finished")
+			}
+			m.turnStartedAt = time.Time{}
 			cmds := []tea.Cmd{renderCmd, m.syncConversation()}
 			if m.conversation != "" {
 				if reader, ok := m.client.(conversationContextReader); ok {
@@ -1322,6 +1443,7 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			request := protocol.PermissionRequestNotification(msg)
 			m.addPendingApproval(request)
 			m.state = "awaiting_approval"
+			m.emitTerminalNotification("Buddy", "Approval required: "+request.Tool)
 		}
 		return m, m.watchPermission()
 	case permissionRespondedMsg:
@@ -1580,41 +1702,9 @@ func (m *conversationTUI) handlePromptInput(input string) tea.Cmd {
 	if text == "/theme" || strings.HasPrefix(text, "/theme ") {
 		name := strings.TrimSpace(strings.TrimPrefix(text, "/theme"))
 		if name == "" {
-			active := tui.ActiveTheme()
-			var b strings.Builder
-			b.WriteString("Available themes:\n")
-			for _, tName := range tui.ThemeNames() {
-				marker := "  "
-				if tName == active {
-					marker = "› "
-				}
-				desc := ""
-				if p, ok := tui.ThemePresetByName(tName); ok && p.Description != "" {
-					desc = " — " + p.Description
-				}
-				fmt.Fprintf(&b, "%s%s%s\n", marker, tName, desc)
-			}
-			m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Themes", Body: strings.TrimSpace(b.String()), CreatedAt: time.Now()})
-			return nil
+			return m.openThemePicker()
 		}
-		if !tui.SetTheme(name) {
-			m.errorText = fmt.Sprintf("Unknown theme %q. Choose one of: %s", name, strings.Join(tui.ThemeNames(), ", "))
-			return nil
-		}
-		m.ui.Composer.RefreshTheme()
-		m.ui.Transcript.ClearCache()
-		home := m.userHome
-		if home == "" {
-			home, _ = os.UserHomeDir()
-		}
-		if home != "" {
-			if err := tui.SaveThemePreference(home, name); err != nil {
-				m.errorText = fmt.Sprintf("Theme set to %s (failed to save preference: %v)", strings.ToLower(name), err)
-				return nil
-			}
-		}
-		m.noticeText = fmt.Sprintf("Theme set to %s.", strings.ToLower(name))
-		return nil
+		return m.applyThemeChoice(name)
 	}
 	if text == "/plan" {
 		nextPlan := !m.planMode
@@ -1643,31 +1733,9 @@ func (m *conversationTUI) handlePromptInput(input string) tea.Cmd {
 	if text == "/model" || strings.HasPrefix(text, "/model ") {
 		target := strings.TrimSpace(strings.TrimPrefix(text, "/model"))
 		if target == "" {
-			model := m.startParams.Model
-			if model == "" {
-				model = "default"
-			}
-			m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Model", Body: fmt.Sprintf("Active model: %s\nUse /model <name> to switch models.", model), CreatedAt: time.Now()})
-			return nil
+			return m.openModelPicker()
 		}
-		if m.conversation != "" {
-			if setter, ok := m.client.(conversationConfigSetter); ok {
-				convID := m.conversation
-				modelName := target
-				return func() tea.Msg {
-					res, err := setter.SetConversationConfig(protocol.ConversationSetConfigParams{
-						ConversationID: convID,
-						Model:          &modelName,
-					})
-					return conversationConfigUpdatedMsg{result: res, kind: "model", err: err}
-				}
-			}
-		}
-		m.startParams.Model = target
-		m.ui.Metadata.Model = target
-		m.noticeText = fmt.Sprintf("Model set to %s (applies to new conversations).", target)
-		m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Body: fmt.Sprintf("Switched model to %s (takes effect on new conversations).", target), CreatedAt: time.Now()})
-		return nil
+		return m.applyModelChoice(target)
 	}
 	if text == "/effort" || strings.HasPrefix(text, "/effort ") {
 		target := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(text, "/effort")))
@@ -1813,9 +1881,11 @@ func (m *conversationTUI) handlePromptInput(input string) tea.Cmd {
 	}
 	if text == "/rewind" || strings.HasPrefix(text, "/rewind ") {
 		arg := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(text, "/rewind")))
-		mode := protocol.RewindModeCodeAndConversation
+		mode := ""
 		switch arg {
-		case "", "both", protocol.RewindModeCodeAndConversation:
+		case "":
+			mode = ""
+		case "both", protocol.RewindModeCodeAndConversation:
 			mode = protocol.RewindModeCodeAndConversation
 		case "code", protocol.RewindModeCodeOnly:
 			mode = protocol.RewindModeCodeOnly
@@ -1836,11 +1906,128 @@ func (m *conversationTUI) handlePromptInput(input string) tea.Cmd {
 		return nil
 	}
 	if text == "/help" {
-		var help strings.Builder
-		for _, command := range m.ui.Composer.Commands.Commands() {
-			help.WriteString(command.Name + " " + command.ArgsHint + "  " + command.Description + "\n")
+		m.ui.OpenHelpModal()
+		return nil
+	}
+	if text == "/mcp" {
+		return m.openMCPPicker()
+	}
+	if text == "/permissions" {
+		return m.openPermissionsPicker()
+	}
+	if text == "/hooks" {
+		return m.openHooksPicker()
+	}
+	if text == "/rename" || strings.HasPrefix(text, "/rename ") {
+		title := strings.TrimSpace(strings.TrimPrefix(text, "/rename"))
+		if title == "" {
+			m.errorText = "Usage: /rename <title>"
+			return nil
 		}
-		m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Help", Body: strings.TrimSpace(help.String()), CreatedAt: time.Now()})
+		m.conversationTitle = title
+		m.noticeText = "Renamed conversation to: " + title
+		m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Rename", Body: "Conversation title set to: " + title, CreatedAt: time.Now()})
+		return nil
+	}
+	if text == "/recap" {
+		var userTurns, toolCalls int
+		for _, b := range m.ui.Transcript.Blocks {
+			if b.Kind == BlockUserMessage {
+				userTurns++
+			}
+			if b.Kind == BlockToolActivity || b.Kind == BlockSubagentActivity {
+				toolCalls++
+			}
+		}
+		title := fallbackString(m.conversationTitle, fallbackString(m.conversation, "New conversation"))
+		body := fmt.Sprintf("Conversation: %s\nWorkspace: %s (%s)\nModel: %s · Mode: %s\nTurns: %d user · %d tool calls\nEst. tokens: ~%d · Est. cost: $%.4f",
+			title, filepath.Base(m.workspace), fallbackString(m.gitBranch, "detached"),
+			fallbackString(m.startParams.Model, "default"), fallbackString(m.modeLabel(), "normal"),
+			userTurns, toolCalls, m.estimatedContextTokens(), m.estimatedCostUSD)
+		m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Recap", Body: body, CreatedAt: time.Now()})
+		return nil
+	}
+	if text == "/btw" || strings.HasPrefix(text, "/btw ") {
+		q := strings.TrimSpace(strings.TrimPrefix(text, "/btw"))
+		if q == "" {
+			m.errorText = "Usage: /btw <question>"
+			return nil
+		}
+		m.noticeText = "Sending side question…"
+		return m.submit("[Side question — answer briefly without altering the current plan] "+q, persistence.SubmissionQueue)
+	}
+	if text == "/loop" || strings.HasPrefix(text, "/loop ") {
+		args := strings.TrimSpace(strings.TrimPrefix(text, "/loop"))
+		if args == "stop" {
+			if m.loopCancel != nil {
+				m.loopCancel()
+				m.loopCancel = nil
+			}
+			m.loopPrompt = ""
+			m.loopInterval = 0
+			m.noticeText = "Stopped /loop."
+			return nil
+		}
+		parts := strings.SplitN(args, " ", 2)
+		if len(parts) < 2 {
+			m.errorText = "Usage: /loop <interval> <prompt>  or  /loop stop"
+			return nil
+		}
+		d, err := time.ParseDuration(parts[0])
+		if err != nil || d < 5*time.Second {
+			m.errorText = "Invalid interval (minimum 5s, e.g. 30s, 2m)."
+			return nil
+		}
+		if m.loopCancel != nil {
+			m.loopCancel()
+		}
+		_, cancel := context.WithCancel(context.Background())
+		m.loopCancel = cancel
+		m.loopInterval = d
+		m.loopPrompt = strings.TrimSpace(parts[1])
+		m.noticeText = fmt.Sprintf("Loop started (%s): %s", d, m.loopPrompt)
+		prompt := m.loopPrompt
+		return tea.Tick(d, func(time.Time) tea.Msg {
+			return loopTickMsg{prompt: prompt, interval: d}
+		})
+	}
+	if text == "/skills" {
+		mm := memory.NewManager(m.workspace)
+		skills, err := mm.ListSkills()
+		if err != nil {
+			m.errorText = "List skills failed: " + err.Error()
+			return nil
+		}
+		if len(skills) == 0 {
+			m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Skills", Body: "No skills found.", CreatedAt: time.Now()})
+			return nil
+		}
+		var b strings.Builder
+		for _, s := range skills {
+			fmt.Fprintf(&b, "- %s: %s\n", s.Name, s.Description)
+		}
+		m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Skills", Body: strings.TrimSpace(b.String()), CreatedAt: time.Now()})
+		return nil
+	}
+	if text == "/worktree" {
+		ctx := m.ctx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		wts, err := worktree.List(ctx, m.workspace)
+		if err != nil {
+			m.errorText = "List worktrees failed: " + err.Error()
+			return nil
+		}
+		if len(wts) == 0 {
+			m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Worktrees", Body: "No git worktrees found.", CreatedAt: time.Now()})
+			return nil
+		}
+		var b strings.Builder
+		for _, wt := range wts {
+			fmt.Fprintf(&b, "- %s (%s) %s\n", wt.Name, wt.Branch, wt.Path)
+		}
+		m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Worktrees", Body: strings.TrimSpace(b.String()), CreatedAt: time.Now()})
 		return nil
 	}
 	if text == "/doctor" {
@@ -2139,7 +2326,20 @@ func (m *conversationTUI) View() tea.View {
 	if m.errorText != "" {
 		status = "Needs attention"
 	}
-	m.ui.SetScreenContent(tui.ScreenContent{Footer: footer, WelcomeStatus: status, Version: tui.BuildVersion()})
+	var header []string
+	if len(m.ui.Transcript.Blocks) > 0 {
+		header = tui.RenderHeader(tui.Header{
+			Width:     width,
+			Workspace: filepath.Base(m.workspace),
+			GitBranch: m.gitBranch,
+			Model:     m.startParams.Model,
+			PlanMode:  m.planMode,
+			Mode:      m.modeLabel(),
+			State:     m.ui.State,
+			Standard:  false,
+		})
+	}
+	m.ui.SetScreenContent(tui.ScreenContent{Header: header, Footer: footer, WelcomeStatus: status, Version: tui.BuildVersion()})
 	return m.ui.View()
 }
 
@@ -2382,6 +2582,7 @@ func (m *conversationTUI) start(prompt string) tea.Cmd {
 	params.StartID, params.SubmissionID = newConversationID("start"), newConversationID("submission")
 	params.Prompt = prompt
 	params.Images = images
+	m.turnStartedAt = time.Now()
 	return func() tea.Msg {
 		result, err := m.client.StartConversation(params)
 		if err != nil {
@@ -2506,6 +2707,9 @@ func (m *conversationTUI) submit(prompt string, mode persistence.SubmissionMode)
 	}
 	m.state = "running"
 	m.errorText = ""
+	if m.turnStartedAt.IsZero() {
+		m.turnStartedAt = time.Now()
+	}
 	return func() tea.Msg {
 		result, err := m.client.SubmitConversation(params)
 		return conversationSubmittedMsg{result: result, prompt: prompt, mode: mode, err: err}
@@ -3060,6 +3264,9 @@ func (m *conversationTUI) viewportOverhead() int {
 		footerHeight += 2
 	}
 	overhead := footerHeight
+	if len(m.ui.Transcript.Blocks) > 0 {
+		overhead++
+	}
 	if m.hasPendingApproval() {
 		if height <= 1 {
 			return 1

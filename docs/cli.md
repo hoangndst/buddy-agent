@@ -205,7 +205,38 @@ buddy resume [session-id]
 * Rebuilds engine state and memory partitions from the latest durable snapshot.
 * Resumes execution at the next pending step.
 
-Other subcommand groups include `buddy mcp` (manage/trust MCP servers), `buddy session`, and `buddy doc`.
+Other subcommand groups include `buddy mcp` (manage/trust MCP servers, plus `buddy mcp login <server>` for OAuth2 PKCE login), `buddy hooks` (`list`, `trust`, `untrust`), `buddy worktree` (`list`, `remove [--force]`), `buddy cron` (`add`, `list`, `pause`, `resume`, `remove`), `buddy session`, and `buddy doc`.
+
+### `buddy hooks`
+Inspect and manage trust for project lifecycle hooks:
+```bash
+buddy hooks list
+buddy hooks trust
+buddy hooks untrust
+```
+
+### `buddy worktree`
+List and clean up isolated git worktrees under `.buddy/worktrees/`:
+```bash
+buddy worktree list
+buddy worktree remove <name> [--force]
+```
+
+### `buddy cron`
+Manage scheduled automation jobs stored in `~/.buddy/cron.json`:
+```bash
+buddy cron add "<5-field-cron>" "<prompt>"
+buddy cron list
+buddy cron pause <id>
+buddy cron resume <id>
+buddy cron remove <id>
+```
+
+### `buddy mcp login <server>`
+Run an OAuth2 PKCE S256 loopback login flow for an HTTP MCP server and store credentials in `~/.buddy/mcp-oauth.json` (`0600`):
+```bash
+buddy mcp login <server>
+```
 
 ## Tool Environment
 

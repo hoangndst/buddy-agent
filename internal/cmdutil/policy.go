@@ -47,11 +47,16 @@ func NativeToolsWithCleanup(p policy.Policy, workspace string, limit int, env []
 		lspMgr = lsp.NewManager(lsp.ManagerConfig{IdleTimeout: -1})
 		lsp.RegisterTools(reg, lspMgr, workspace)
 		reg.Register(repomap.NewRepoMapTool(workspace))
+		reg.Register(tools.NewGitStatusTool(workspace))
+		reg.Register(tools.NewGitDiffTool(workspace))
 	}
 	if p.Sandbox != "read-only" && p.Approval != "never" {
 		reg.Register(tools.NewWriteFileTool(workspace))
 		reg.Register(tools.NewEditFileTool(workspace))
 		reg.Register(tools.NewApplyPatchTool(workspace))
+		if workspace != "" {
+			reg.Register(tools.NewGitCommitTool(workspace))
+		}
 	}
 	var bgMgr *tools.BackgroundShellManager
 	if p.Approval != "never" && (p.ExternalTools() || subprocess.SandboxInstalled()) {
