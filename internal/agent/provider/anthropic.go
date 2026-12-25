@@ -635,6 +635,9 @@ func (p *AnthropicProvider) GenerateStreamWithCallbacks(ctx context.Context, req
 			case "input_json_delta":
 				if tb, ok := activeTools[ev.Index]; ok {
 					tb.args.WriteString(ev.Delta.PartialJSON)
+					if ev.Delta.PartialJSON != "" && cb.OnToolArgDelta != nil {
+						cb.OnToolArgDelta(tb.id, tb.name, ev.Delta.PartialJSON)
+					}
 				}
 			}
 		case "message_delta":

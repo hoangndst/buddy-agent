@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -96,6 +97,11 @@ func (r *ReadFileTool) Execute(_ context.Context, raw json.RawMessage) (string, 
 	if !info.Mode().IsRegular() {
 		return "", errors.New("expected a regular file")
 	}
+
+	if IsImagePath(targetPath) {
+		return readImageResult(root, targetPath, input.Path, info.Size())
+	}
+
 	file, err := root.Open(targetPath)
 	if err != nil {
 		return "", fmt.Errorf("failed to open file: %w", err)
@@ -810,6 +816,78 @@ func extractSnippet(line, query string, maxContext int) string {
 		suffix = "..."
 	}
 	return prefix + snippet + suffix
+}
+
+// MaxReadImageBytes caps image files read via read_file at 10 MiB.
+const MaxReadImageBytes = 10 << 20
+
+var readFileImageExts = map[string]bool{
+	".png":  true,
+	".jpg":  true,
+	".jpeg": true,
+	".webp": true,
+	".gif":  true,
+}
+
+var readFileAllowedImageMIMEs = map[string]bool{
+	"image/png":  true,
+	"image/jpeg": true,
+	"image/webp": true,
+	"image/gif":  true,
+}
+
+// IsImagePath reports whether path has a supported image file extension.
+func IsImagePath(path string) bool {
+	return readFileImageExts[strings.ToLower(filepath.Ext(strings.TrimSpace(path)))]
+}
+
+func readImageResult(root *os.Root, relPath, displayPath string, fileSize int64) (string, error) {
+	if fileSize > MaxReadImageBytes {
+		return "", fmt.Errorf("image %q exceeds maximum size of %d bytes (got %d)", displayPath, MaxReadImageBytes, fileSize)
+	}
+	f, err := root.Open(relPath)
+	if err != nil {
+		return "", fmt.Errorf("failed to open image: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(f, MaxReadImageBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("failed to read image: %w", err)
+	}
+	if len(data) == 0 {
+		return "", fmt.Errorf("image %q is empty", displayPath)
+	}
+	if len(data) > MaxReadImageBytes {
+		return "", fmt.Errorf("image %q exceeds maximum size of %d bytes", displayPath, MaxReadImageBytes)
+	}
+
+	mimeType := http.DetectContentType(data)
+	if semi := strings.IndexByte(mimeType, ';'); semi != -1 {
+		mimeType = strings.TrimSpace(mimeType[:semi])
+	}
+	if !readFileAllowedImageMIMEs[mimeType] {
+		return "", fmt.Errorf("unsupported image MIME type %q for %q (allowed: image/png, image/jpeg, image/webp, image/gif)", mimeType, displayPath)
+	}
+
+	payload := struct {
+		Type      string `json:"type"`
+		Path      string `json:"path"`
+		MIMEType  string `json:"mime_type"`
+		SizeBytes int    `json:"size_bytes"`
+		Message   string `json:"message"`
+	}{
+		Type:      "image",
+		Path:      filepath.ToSlash(relPath),
+		MIMEType:  mimeType,
+		SizeBytes: len(data),
+		Message:   "Image loaded and attached for visual inspection.",
+	}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
 }
 
 // resolvePath canonicalizes target path and ensures it stays strictly within the workspace.

@@ -35,9 +35,10 @@ type oauthLoginOptions struct {
 	Timeout      time.Duration
 	TokenPath    string
 	Out          io.Writer
-	HTTPClient   *http.Client
-	OpenBrowser  func(string) error
-	OnAuthURL    func(string) // Optional hook used by tests to drive the callback flow.
+	HTTPClient           *http.Client
+	OpenBrowser          func(string) error
+	OnAuthURL            func(string) // Optional hook used by tests to drive the callback flow.
+	registrationEndpoint string
 }
 
 // NewCmdLogin constructs the 'buddy mcp login <server>' command implementing
@@ -70,6 +71,9 @@ func NewCmdLogin(f *cmdutil.Factory) *cobra.Command {
 				return fmt.Errorf("%w: %s", core.ErrServerNotFound, opts.Server)
 			}
 			if srv.OAuth != nil {
+				if opts.AuthURL == "" {
+					opts.AuthURL = srv.OAuth.AuthURL
+				}
 				if opts.TokenURL == "" {
 					opts.TokenURL = srv.OAuth.TokenURL
 				}
@@ -87,14 +91,36 @@ func NewCmdLogin(f *cmdutil.Factory) *cobra.Command {
 				opts.TokenPath = core.OAuthTokenPath(home)
 			}
 
+			var discoveredMeta *core.OAuthMetadata
+			if (opts.AuthURL == "" || opts.TokenURL == "" || opts.ClientID == "") && strings.TrimSpace(srv.URL) != "" {
+				meta, dErr := core.DiscoverOAuthMetadataWithClient(cmd.Context(), opts.HTTPClient, srv.URL)
+				if dErr == nil {
+					discoveredMeta = meta
+					if opts.AuthURL == "" {
+						opts.AuthURL = meta.AuthorizationEndpoint
+					}
+					if opts.TokenURL == "" {
+						opts.TokenURL = meta.TokenEndpoint
+					}
+					if len(opts.Scopes) == 0 && len(meta.ScopesSupported) > 0 {
+						opts.Scopes = append([]string(nil), meta.ScopesSupported...)
+					}
+				} else if opts.AuthURL == "" || opts.TokenURL == "" {
+					return fmt.Errorf("auto-discover OAuth metadata for %q failed: %w (specify --auth-url and --token-url manually)", opts.Server, dErr)
+				}
+			}
+
 			if opts.AuthURL == "" {
-				return errors.New("authorization URL is required (specify --auth-url)")
+				return errors.New("authorization URL is required (specify --auth-url or configure oauth.authUrl)")
 			}
 			if opts.TokenURL == "" {
 				return errors.New("token URL is required (specify --token-url or configure oauth.tokenUrl)")
 			}
-			if opts.ClientID == "" {
+			if opts.ClientID == "" && (discoveredMeta == nil || discoveredMeta.RegistrationEndpoint == "") {
 				return errors.New("client ID is required (specify --client-id or configure oauth.clientId)")
+			}
+			if discoveredMeta != nil {
+				opts.registrationEndpoint = discoveredMeta.RegistrationEndpoint
 			}
 
 			tok, err := performOAuthPKCELogin(cmd.Context(), opts)
@@ -176,6 +202,17 @@ func performOAuthPKCELogin(ctx context.Context, opts oauthLoginOptions) (*oauth2
 		return nil, fmt.Errorf("start loopback callback listener: %w", err)
 	}
 	redirectURI := fmt.Sprintf("http://%s/callback", ln.Addr().String())
+
+	if opts.ClientID == "" && opts.registrationEndpoint != "" {
+		cid, csec, regErr := core.RegisterOAuthClient(loginCtx, opts.HTTPClient, opts.registrationEndpoint, "buddy-agent", redirectURI, opts.Scopes)
+		if regErr != nil {
+			return nil, fmt.Errorf("dynamic client registration: %w", regErr)
+		}
+		opts.ClientID = cid
+		if opts.ClientSecret == "" {
+			opts.ClientSecret = csec
+		}
+	}
 
 	resultCh := make(chan callbackResult, 1)
 	var once sync.Once

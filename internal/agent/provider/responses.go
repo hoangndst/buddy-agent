@@ -54,9 +54,35 @@ func (p *ResponsesProvider) GenerateStreamWithCallbacks(ctx context.Context, req
 
 	var completed *responses.Response
 	var reasoningBuilder strings.Builder
+	type streamToolInfo struct {
+		id   string
+		name string
+	}
+	activeTools := make(map[string]streamToolInfo)
 	for stream.Next() {
 		event := stream.Current()
 		switch event.Type {
+		case "response.output_item.added":
+			if event.Item.Type == "function_call" {
+				id := event.Item.CallID
+				if id == "" {
+					id = event.Item.ID
+				}
+				activeTools[event.Item.ID] = streamToolInfo{
+					id:   id,
+					name: event.Item.Name,
+				}
+			}
+		case "response.function_call_arguments.delta":
+			delta := event.Delta.OfString
+			if delta != "" && cb.OnToolArgDelta != nil {
+				info := activeTools[event.ItemID]
+				toolID := info.id
+				if toolID == "" {
+					toolID = event.ItemID
+				}
+				cb.OnToolArgDelta(toolID, info.name, delta)
+			}
 		case "response.output_text.delta", "response.refusal.delta":
 			delta := event.Delta.OfString
 			if delta != "" && cb.OnTextDelta != nil {
