@@ -223,3 +223,27 @@ func (h *InputHistoryRing) Reset() {
 func (h *InputHistoryRing) AtEnd() bool {
 	return h.index == len(h.entries)
 }
+
+// Len returns the number of entries currently in history.
+func (h *InputHistoryRing) Len() int {
+	return len(h.entries)
+}
+
+// SearchBackward returns the newest entry at or before startIndex containing query
+// (case-insensitive). Pass startIndex < 0 or >= Len() to search from the newest entry.
+func (h *InputHistoryRing) SearchBackward(query string, startIndex int) (string, int, bool) {
+	if len(h.entries) == 0 {
+		return "", -1, false
+	}
+	if startIndex < 0 || startIndex >= len(h.entries) {
+		startIndex = len(h.entries) - 1
+	}
+	q := strings.ToLower(query)
+	for i := startIndex; i >= 0; i-- {
+		prompt := h.entries[i].Prompt
+		if q == "" || strings.Contains(strings.ToLower(prompt), q) {
+			return prompt, i, true
+		}
+	}
+	return "", -1, false
+}

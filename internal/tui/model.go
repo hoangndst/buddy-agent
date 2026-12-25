@@ -159,6 +159,18 @@ const (
 	PickerQueuedPrompt
 	// PickerRewind selects a workspace checkpoint to rewind to.
 	PickerRewind
+	// PickerModel selects the active model.
+	PickerModel
+	// PickerTheme selects the active color theme with live preview.
+	PickerTheme
+	// PickerMCP displays and manages MCP server entries.
+	PickerMCP
+	// PickerPermissions displays and manages permission rules.
+	PickerPermissions
+	// PickerHooks displays and manages hook entries.
+	PickerHooks
+	// PickerRewindMode selects whether rewind affects code, chat, or both.
+	PickerRewindMode
 )
 
 // TodoItem is a protocol-neutral task checklist entry rendered in the TUI.
@@ -211,6 +223,10 @@ const (
 	ActionCloseInspection
 	ActionOpenQueuedPicker
 	ActionOpenSessions
+	ActionCycleMode
+	ActionQueuePrompt
+	ActionOpenEditor
+	ActionRespondAskUser
 )
 
 // Action is a protocol-neutral runtime intent.
@@ -226,6 +242,7 @@ type Action struct {
 	ChoiceID             string
 	InspectionGeneration uint64
 	PageDelta            int
+	SelectedOptions      []string
 }
 
 // ActionMsg carries a UI intent through Bubble Tea's message loop.
