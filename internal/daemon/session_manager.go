@@ -708,6 +708,75 @@ func (sm *SessionManager) ForkConversation(ctx context.Context, params protocol.
 	}, nil
 }
 
+// ArchiveConversation marks a conversation as archived in persistence.
+func (sm *SessionManager) ArchiveConversation(ctx context.Context, conversationID string) error {
+	if conversationID == "" {
+		return errors.New("conversation_id is required")
+	}
+	worker, ok := sm.GetConversation(conversationID)
+	if ok {
+		return worker.store.ArchiveConversation(ctx, conversationID)
+	}
+	sm.mu.RLock()
+	catalog := sm.workspaceCatalog
+	pool := sm.storePool
+	sm.mu.RUnlock()
+	if catalog != nil && pool != nil {
+		if workspaces, err := catalog.List(ctx); err == nil {
+			for _, ws := range workspaces {
+				if store, release, openErr := pool.Get(ws.DatabasePath, nil); openErr == nil && store != nil {
+					err := store.ArchiveConversation(ctx, conversationID)
+					if release != nil {
+						release()
+					}
+					if err == nil {
+						return nil
+					}
+				}
+			}
+		}
+	}
+	return persistence.ErrSessionNotFound
+}
+
+// DeleteConversation permanently deletes a conversation and stops its resident worker if any.
+func (sm *SessionManager) DeleteConversation(ctx context.Context, conversationID string) error {
+	if conversationID == "" {
+		return errors.New("conversation_id is required")
+	}
+	worker, ok := sm.GetConversation(conversationID)
+	if ok {
+		if err := worker.store.DeleteConversation(ctx, conversationID); err != nil {
+			return err
+		}
+		sm.mu.Lock()
+		delete(sm.conversations, conversationID)
+		sm.mu.Unlock()
+		worker.Evict()
+		return nil
+	}
+	sm.mu.RLock()
+	catalog := sm.workspaceCatalog
+	pool := sm.storePool
+	sm.mu.RUnlock()
+	if catalog != nil && pool != nil {
+		if workspaces, err := catalog.List(ctx); err == nil {
+			for _, ws := range workspaces {
+				if store, release, openErr := pool.Get(ws.DatabasePath, nil); openErr == nil && store != nil {
+					err := store.DeleteConversation(ctx, conversationID)
+					if release != nil {
+						release()
+					}
+					if err == nil {
+						return nil
+					}
+				}
+			}
+		}
+	}
+	return persistence.ErrSessionNotFound
+}
+
 func (sm *SessionManager) ResumeConversation(ctx context.Context, params protocol.ConversationResumeParams, controller ClientConn) (*ConversationWorker, *persistence.SessionRecord, error) {
 	if err := params.Policy.Validate(); err != nil {
 		return nil, nil, err

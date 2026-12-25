@@ -15,6 +15,7 @@ import (
 	"github.com/hoangndst/buddy-agent/internal/client"
 	"github.com/hoangndst/buddy-agent/internal/cmdutil"
 	"github.com/hoangndst/buddy-agent/internal/config"
+	"github.com/hoangndst/buddy-agent/internal/cron"
 	"github.com/hoangndst/buddy-agent/internal/daemon"
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
 	"github.com/hoangndst/buddy-agent/internal/execenv"
@@ -136,6 +137,11 @@ func newCmdStart(f *cmdutil.Factory) *cobra.Command {
 			sessionMgr.SetStorePool(storePool)
 			sessionMgr.SetWorkspaceCatalog(workspaceCatalog)
 			server := daemon.NewServer(sockMgr, sessionMgr)
+			if home, homeErr := f.UserHome(); homeErr == nil && home != "" {
+				if sched, schedErr := cron.NewScheduler(filepath.Join(home, ".buddy", "cron.json")); schedErr == nil {
+					server.SetCronScheduler(sched)
+				}
+			}
 
 			if err := server.Start(); err != nil {
 				sessionMgr.Drain(0)

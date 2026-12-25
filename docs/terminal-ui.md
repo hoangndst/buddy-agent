@@ -71,10 +71,15 @@ Built-in slash commands:
 * `/context`: Show model, theme, plan mode, estimated context usage, and transcript block counts.
 * `/usage`: Show session token usage, reasoning tokens, prompt-cache hit rate, and estimated USD cost.
 * `/cost`: Alias for `/usage` displaying estimated session cost and token telemetry.
-* `/compact`: Request context compaction.
+* `/compact [instructions]`: Request context compaction, optionally with focus instructions.
 * `/model [name]`: Open the interactive model picker or switch directly by name.
 * `/effort [none|low|medium|high]`: Show or update live reasoning effort for the active conversation.
 * `/plan`: Toggle read-only `plan` mode in the footer status line.
+* `/vim`: Toggle Vim keybindings (normal/insert modes) in the composer.
+* `/ps`: Open the background shell jobs picker (`k`/`x`/`Enter` kills a job).
+* `/new`: Start a fresh conversation.
+* `/archive`: Archive the current conversation.
+* `/delete`: Delete the current conversation.
 * `/export [file.md]`: Export the conversation transcript as Markdown to a workspace-relative file (default `buddy-transcript-<YYYYMMDD-HHMMSS>.md`) using root-confined atomic writes.
 * `/rewind [code|chat|both]`: Open the 2-step shadow-git checkpoint picker (showing diff stats, then selecting `Code + Chat`, `Code only`, or `Chat only`), or pass a mode directly. Also accessible via double-`Esc` when the composer is empty.
 * `/fork`: Atomically fork the current conversation into a new branch without mutating the source conversation.
@@ -82,9 +87,9 @@ Built-in slash commands:
 * `/memory`: Show `SOUL.md`/`USER.md`/`MEMORY.md` presence, loaded `AGENTS.md`/`CLAUDE.md` hierarchy, and progressive skills index.
 * `/init`: Inspect the workspace and write or update a concise, accurate `AGENTS.md`.
 * `/review [base]`: Review uncommitted changes (or `git diff <base>...HEAD` when `<base>` is supplied) for bugs, security/race issues, and missing tests.
-* `/mcp`: Open the interactive MCP server picker.
-* `/permissions`: Open the interactive permission rules picker.
-* `/hooks`: Open the interactive lifecycle hooks picker.
+* `/mcp`: Open the interactive MCP server picker (`r`/`Enter` reloads config and registers MCP prompts as `/mcp:<server>:<prompt>`).
+* `/permissions`: Open the interactive permission rules picker (`d`/`x`/`Backspace` removes local rules).
+* `/hooks`: Open the interactive lifecycle hooks picker (`t`/`Enter` toggles project trust).
 * `/rename <title>`: Set the display title for the active conversation.
 * `/recap`: Show a summary of turns, tools, git branch, estimated tokens, and cost.
 * `/btw <question>`: Submit a brief side question without altering the current plan.
@@ -117,6 +122,7 @@ Press `1` to allow once, `2` to allow matching read-only tools or the exact same
 | `Shift+Tab` | Composer | Cycle mode (`normal` → `accept-edits` → `plan`). |
 | `Tab` | Composer (while running) | Queue current draft behind the active turn. |
 | `Ctrl+R` | Composer | Interactive reverse history search. |
+| `Ctrl+V` | Composer | Paste an image from the system clipboard as an attachment chip. |
 | `Ctrl+X` `Ctrl+E` | Composer | Open draft in `$VISUAL`/`$EDITOR`. |
 | `Ctrl+U` / `Ctrl+K` / `Ctrl+W` / `Ctrl+Y` | Composer | Kill text to kill-ring and yank back. |
 | `Ctrl+F` / `n` / `N` | Transcript | Search transcript blocks and jump between matches. |

@@ -67,6 +67,12 @@ buddy --standalone [task...]
 * Uses an in-process conversation runtime and SQLite store.
 * Tool calls still require approval when running in-process.
 
+### 7. Import External Conversations (`buddy import`)
+Import conversations from external coding-agent stores into Buddy's SQLite history:
+```bash
+buddy import [flags]
+```
+
 ### Execution Policy
 
 Choose a policy on the command line. For a review that can automatically read workspace files, use:

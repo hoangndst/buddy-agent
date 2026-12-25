@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -136,6 +137,7 @@ type ConversationWorker struct {
 	currentTurnCtx      context.Context
 	currentCancel       context.CancelFunc
 	pendingApproval     *pendingConversationApproval
+	pendingAskUser      *pendingAskUserRequest
 	approvalTimeout     time.Duration
 	detachedTimeout     time.Duration
 	sessionToolAllow    map[string]struct{}
@@ -171,6 +173,12 @@ type pendingConversationApproval struct {
 	responded    bool
 }
 
+type pendingAskUserRequest struct {
+	request   protocol.AskUserRequestNotification
+	result    chan protocol.AskUserRespondParams
+	responded bool
+}
+
 func earlierTime(a, b time.Time) time.Time {
 	if a.IsZero() || b.Before(a) {
 		return b
@@ -203,6 +211,7 @@ func NewConversationWorker(parent context.Context, id string, engine *agent.Engi
 		w.subscribers[controller] = struct{}{}
 	}
 	w.attachTodoTool(engine)
+	w.attachAskUserTool(engine)
 	engine.SetConversationCommitHook(w.commitWithEvents)
 	engine.SetConversationBoundaryHook(w.beforeModelRequest)
 	engine.SetToolInterceptor(w.interceptTool)
@@ -642,6 +651,7 @@ func (w *ConversationWorker) ReplaceBlockedExecution(engine *agent.Engine, runti
 	w.engine, w.runtime, w.cleanup = engine, runtime, cleanup
 	w.executionBlocked = ""
 	w.attachTodoTool(engine)
+	w.attachAskUserTool(engine)
 	engine.SetToolInterceptor(w.interceptTool)
 	engine.SetConversationCommitHook(w.commitWithEvents)
 	engine.SetConversationBoundaryHook(w.beforeModelRequest)
@@ -710,6 +720,12 @@ func (w *ConversationWorker) Attach(c ClientConn, epoch string, after uint64, ta
 	}
 	for _, pending := range w.pendingPermissionForController(c) {
 		if err := sendPermissionRequest(c, pending); err != nil {
+			w.Detach(c)
+			return role, true, err
+		}
+	}
+	for _, pending := range w.pendingAskUserForController(c) {
+		if err := sendAskUserRequest(c, pending); err != nil {
 			w.Detach(c)
 			return role, true, err
 		}
@@ -1760,7 +1776,7 @@ func (w *ConversationWorker) capturePreTurnCheckpoint(ctx context.Context, turnI
 }
 
 // Compact triggers immediate history compaction on the active conversation engine.
-func (w *ConversationWorker) Compact(ctx context.Context) (*protocol.ConversationCompactResult, error) {
+func (w *ConversationWorker) Compact(ctx context.Context, instructions ...string) (*protocol.ConversationCompactResult, error) {
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()
@@ -1775,7 +1791,11 @@ func (w *ConversationWorker) Compact(ctx context.Context) (*protocol.Conversatio
 	if engine == nil {
 		return nil, errors.New("conversation engine is unavailable")
 	}
-	before, after, err := engine.ForceCompact(ctx)
+	instr := ""
+	if len(instructions) > 0 {
+		instr = instructions[0]
+	}
+	before, after, err := engine.ForceCompactWithInstructions(ctx, instr)
 	if err != nil {
 		return nil, err
 	}
@@ -1840,6 +1860,7 @@ func (w *ConversationWorker) ContextBreakdown() (*protocol.ConversationContextRe
 		CompactedStep:     bd.CompactedStep,
 		HasActiveSession:  bd.HasActiveSession,
 		PlanMode:          engine.PlanMode(),
+		AcceptEdits:       engine.AcceptEdits(),
 		Model:             model,
 		InputTokens:       int64(usage.PromptTokens),
 		OutputTokens:      int64(usage.CompletionTokens),
@@ -1852,7 +1873,7 @@ func (w *ConversationWorker) ContextBreakdown() (*protocol.ConversationContextRe
 	}, nil
 }
 
-// SetConfig hot-swaps plan mode, model name, and/or reasoning effort on the active conversation engine.
+// SetConfig hot-swaps plan mode, accept-edits, model name, and/or reasoning effort on the active conversation engine.
 func (w *ConversationWorker) SetConfig(params protocol.ConversationSetConfigParams) (*protocol.ConversationSetConfigResult, error) {
 	w.mu.Lock()
 	if w.closed {
@@ -1860,6 +1881,7 @@ func (w *ConversationWorker) SetConfig(params protocol.ConversationSetConfigPara
 		return nil, errors.New("conversation worker is closed")
 	}
 	engine := w.engine
+	store := w.store
 	w.mu.Unlock()
 	if engine == nil {
 		return nil, errors.New("conversation engine is unavailable")
@@ -1867,9 +1889,27 @@ func (w *ConversationWorker) SetConfig(params protocol.ConversationSetConfigPara
 	if params.PlanMode != nil {
 		engine.SetPlanMode(*params.PlanMode)
 	}
+	if params.AcceptEdits != nil {
+		engine.SetAcceptEdits(*params.AcceptEdits)
+	}
 	if params.Model != nil {
 		if model := strings.TrimSpace(*params.Model); model != "" {
-			engine.SetModelProvider(nil, model)
+			var newProv provider.ModelProvider
+			if targetAPI, apiKey, baseURL := resolveProviderForModel(model); targetAPI != "" && targetAPI != strings.ToLower(strings.TrimSpace(engine.ProviderAPIType())) && apiKey != "" {
+				if p, err := provider.NewProvider(provider.FactoryConfig{
+					APIType: targetAPI,
+					BaseURL: baseURL,
+					APIKey:  apiKey,
+				}); err == nil {
+					newProv = p
+				}
+			}
+			engine.SetModelProvider(newProv, model)
+			if store != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				_ = store.UpdateConversationModel(ctx, w.conversationID, model)
+				cancel()
+			}
 		}
 	}
 	if params.ReasoningEffort != nil {
@@ -1880,8 +1920,271 @@ func (w *ConversationWorker) SetConfig(params protocol.ConversationSetConfigPara
 	return &protocol.ConversationSetConfigResult{
 		ConversationID:  w.conversationID,
 		PlanMode:        engine.PlanMode(),
+		AcceptEdits:     engine.AcceptEdits(),
 		Model:           engine.ModelName(),
 		ReasoningEffort: engine.ReasoningEffort(),
+	}, nil
+}
+
+func resolveProviderForModel(model string) (apiType, apiKey, baseURL string) {
+	m := strings.ToLower(strings.TrimSpace(model))
+	switch {
+	case strings.HasPrefix(m, "claude"):
+		key := strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY"))
+		return "anthropic", key, "https://api.anthropic.com"
+	case strings.HasPrefix(m, "gemini"):
+		key := strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))
+		if key == "" {
+			key = strings.TrimSpace(os.Getenv("GOOGLE_API_KEY"))
+		}
+		return "gemini", key, "https://generativelanguage.googleapis.com"
+	case strings.HasPrefix(m, "gpt") || strings.HasPrefix(m, "o1") || strings.HasPrefix(m, "o3") || strings.HasPrefix(m, "o4"):
+		key := strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
+		return "auto", key, ""
+	default:
+		return "", "", ""
+	}
+}
+
+func (w *ConversationWorker) attachAskUserTool(engine *agent.Engine) {
+	if engine == nil || engine.Registry() == nil {
+		return
+	}
+	if existing, ok := engine.Registry().Get("ask_user_question"); ok {
+		if ask, ok := existing.(*tools.AskUserQuestionTool); ok {
+			ask.SetHandler(w.handleAskUser)
+			return
+		}
+	}
+	engine.Registry().Register(tools.NewAskUserQuestionTool(w.handleAskUser))
+}
+
+func (w *ConversationWorker) handleAskUser(ctx context.Context, req tools.AskUserRequest) (string, error) {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return "", errors.New("conversation worker is closed")
+	}
+	controller := w.controller
+	turnID := w.currentTurn
+	timeout := w.approvalTimeout
+	if timeout <= 0 {
+		timeout = 15 * time.Minute
+	}
+	notif := protocol.AskUserRequestNotification{
+		RequestID:      generateWorkerID("ask"),
+		ConversationID: w.conversationID,
+		TurnID:         turnID,
+		Question:       req.Question,
+		Options:        append([]string(nil), req.Options...),
+		MultiSelect:    req.MultiSelect,
+	}
+	pending := &pendingAskUserRequest{
+		request: notif,
+		result:  make(chan protocol.AskUserRespondParams, 1),
+	}
+	w.pendingAskUser = pending
+	w.mu.Unlock()
+
+	defer func() {
+		w.mu.Lock()
+		if w.pendingAskUser == pending {
+			w.pendingAskUser = nil
+		}
+		w.mu.Unlock()
+	}()
+
+	if controller == nil {
+		return "", errors.New("no interactive controller attached to answer ask_user_question")
+	}
+	if err := sendAskUserRequest(controller, notif); err != nil {
+		return "", fmt.Errorf("send ask_user_question request: %w", err)
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case resp := <-pending.result:
+		if resp.Canceled {
+			return "", errors.New("user canceled the question")
+		}
+		if len(resp.SelectedOptions) > 0 && strings.TrimSpace(resp.Answer) == "" {
+			return strings.Join(resp.SelectedOptions, ", "), nil
+		}
+		return strings.TrimSpace(resp.Answer), nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-w.ctx.Done():
+		return "", w.ctx.Err()
+	case <-timer.C:
+		return "", errors.New("timed out waiting for user response")
+	}
+}
+
+// RespondAskUser fulfills a pending ask_user_question prompt owned by conn.
+func (w *ConversationWorker) RespondAskUser(conn ClientConn, params protocol.AskUserRespondParams) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if conn == nil || w.controller != conn {
+		return errors.New("only the conversation controller may respond to ask_user requests")
+	}
+	pending := w.pendingAskUser
+	if pending == nil || pending.responded {
+		return errors.New("no pending ask_user request")
+	}
+	if params.RequestID != "" && pending.request.RequestID != params.RequestID {
+		return errors.New("ask_user request ID does not match active prompt")
+	}
+	pending.responded = true
+	select {
+	case pending.result <- params:
+		return nil
+	default:
+		pending.responded = false
+		return errors.New("ask_user response channel busy")
+	}
+}
+
+func (w *ConversationWorker) pendingAskUserForController(conn ClientConn) []protocol.AskUserRequestNotification {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if conn == nil || w.controller != conn || w.pendingAskUser == nil || w.pendingAskUser.responded {
+		return nil
+	}
+	return []protocol.AskUserRequestNotification{w.pendingAskUser.request}
+}
+
+func sendAskUserRequest(conn ClientConn, req protocol.AskUserRequestNotification) error {
+	msg, err := protocol.NewNotification(protocol.NotifyAskUserRequested, req)
+	if err != nil {
+		return err
+	}
+	return conn.SendWithTimeout(msg, time.Second)
+}
+
+// Rename persists a new display title for this conversation.
+func (w *ConversationWorker) Rename(ctx context.Context, title string) (*protocol.ConversationRenameResult, error) {
+	trimmed := strings.TrimSpace(title)
+	if trimmed == "" {
+		return nil, errors.New("title cannot be empty")
+	}
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return nil, errors.New("conversation worker is closed")
+	}
+	store := w.store
+	w.mu.Unlock()
+	if err := store.UpdateConversationTitle(ctx, w.conversationID, trimmed); err != nil {
+		return nil, err
+	}
+	return &protocol.ConversationRenameResult{
+		ConversationID: w.conversationID,
+		Title:          trimmed,
+	}, nil
+}
+
+// SideQuestion answers an ephemeral question (/btw) without mutating history.
+func (w *ConversationWorker) SideQuestion(ctx context.Context, question string) (*protocol.ConversationSideQuestionResult, error) {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return nil, errors.New("conversation worker is closed")
+	}
+	engine := w.engine
+	w.mu.Unlock()
+	if engine == nil {
+		return nil, errors.New("conversation engine is unavailable")
+	}
+	answer, err := engine.SideQuestion(ctx, question)
+	if err != nil {
+		return nil, err
+	}
+	return &protocol.ConversationSideQuestionResult{
+		ConversationID: w.conversationID,
+		Answer:         answer,
+	}, nil
+}
+
+func (w *ConversationWorker) bgShellManager() *tools.BackgroundShellManager {
+	w.mu.Lock()
+	engine := w.engine
+	w.mu.Unlock()
+	if engine == nil || engine.Registry() == nil {
+		return nil
+	}
+	t, ok := engine.Registry().Get("bash_output")
+	if !ok {
+		return nil
+	}
+	bo, ok := t.(*tools.BashOutputTool)
+	if !ok {
+		return nil
+	}
+	return bo.Manager()
+}
+
+func bgShellInfoFromStatus(st tools.BackgroundShellStatus) protocol.BGShellInfo {
+	return protocol.BGShellInfo{
+		ID:         st.ID,
+		Command:    st.Command,
+		Status:     st.Status,
+		ExitCode:   st.ExitCode,
+		DurationMS: st.Duration.Milliseconds(),
+		Stdout:     st.Stdout,
+		Stderr:     st.Stderr,
+	}
+}
+
+// ListBGShells returns active and completed background shell jobs for this conversation.
+func (w *ConversationWorker) ListBGShells() (*protocol.BGShellListResult, error) {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return nil, errors.New("conversation worker is closed")
+	}
+	w.mu.Unlock()
+	mgr := w.bgShellManager()
+	if mgr == nil {
+		return &protocol.BGShellListResult{
+			ConversationID: w.conversationID,
+			Jobs:           []protocol.BGShellInfo{},
+		}, nil
+	}
+	statuses := mgr.List()
+	jobs := make([]protocol.BGShellInfo, 0, len(statuses))
+	for _, st := range statuses {
+		jobs = append(jobs, bgShellInfoFromStatus(st))
+	}
+	return &protocol.BGShellListResult{
+		ConversationID: w.conversationID,
+		Jobs:           jobs,
+	}, nil
+}
+
+// KillBGShell terminates a background shell job owned by this conversation.
+func (w *ConversationWorker) KillBGShell(jobID string) (*protocol.BGShellKillResult, error) {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return nil, errors.New("conversation worker is closed")
+	}
+	w.mu.Unlock()
+	id := strings.TrimSpace(jobID)
+	if id == "" {
+		return nil, errors.New("job_id is required")
+	}
+	mgr := w.bgShellManager()
+	if mgr == nil {
+		return nil, errors.New("background shell manager is unavailable")
+	}
+	st, err := mgr.Kill(id)
+	if err != nil {
+		return nil, err
+	}
+	return &protocol.BGShellKillResult{
+		ConversationID: w.conversationID,
+		Job:            bgShellInfoFromStatus(st),
 	}, nil
 }
 

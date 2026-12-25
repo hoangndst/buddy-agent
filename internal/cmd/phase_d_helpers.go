@@ -1,9 +1,12 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -11,7 +14,9 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
 	"github.com/hoangndst/buddy-agent/internal/hooks"
+	"github.com/hoangndst/buddy-agent/internal/mcp"
 	"github.com/hoangndst/buddy-agent/internal/policy"
+	"github.com/hoangndst/buddy-agent/internal/repomap"
 	"github.com/hoangndst/buddy-agent/internal/tui"
 )
 
@@ -46,12 +51,14 @@ func (m *conversationTUI) cycleMode() tea.Cmd {
 		if setter, ok := m.client.(conversationConfigSetter); ok {
 			convID := m.conversation
 			plan := nextPlan
+			accept := nextAccept
 			return func() tea.Msg {
 				res, err := setter.SetConversationConfig(protocol.ConversationSetConfigParams{
 					ConversationID: convID,
 					PlanMode:       &plan,
+					AcceptEdits:    &accept,
 				})
-				return conversationConfigUpdatedMsg{result: res, kind: "plan", err: err}
+				return conversationConfigUpdatedMsg{result: res, kind: "mode", err: err}
 			}
 		}
 	}
@@ -315,4 +322,244 @@ func (m *conversationTUI) emitTerminalNotification(title, body string) {
 	if seq := tui.FormatTerminalNotification(title, body); seq != "" {
 		_, _ = os.Stderr.WriteString(seq)
 	}
+}
+
+func (m *conversationTUI) openBGJobsPicker() tea.Cmd {
+	if m.conversation == "" {
+		m.noticeText = "Start a conversation before inspecting background jobs."
+		return nil
+	}
+	lister, ok := m.client.(bgShellClient)
+	if !ok {
+		m.errorText = "Background shell management is not supported by this client."
+		return nil
+	}
+	gen := m.nextPickerGeneration()
+	convID := m.conversation
+	return func() tea.Msg {
+		res, err := lister.ListBGShells(protocol.BGShellListParams{ConversationID: convID})
+		return bgShellListMsg{generation: gen, result: res, err: err}
+	}
+}
+
+func (m *conversationTUI) killBGJob(jobID string) tea.Cmd {
+	if m.conversation == "" || jobID == "" {
+		return nil
+	}
+	killer, ok := m.client.(bgShellClient)
+	if !ok {
+		m.errorText = "Background shell management is not supported by this client."
+		return nil
+	}
+	convID := m.conversation
+	return func() tea.Msg {
+		res, err := killer.KillBGShell(protocol.BGShellKillParams{ConversationID: convID, JobID: jobID})
+		return bgShellKilledMsg{result: res, err: err}
+	}
+}
+
+func (m *conversationTUI) deletePermissionRule(choiceID string) tea.Cmd {
+	decisionStr, rule, ok := strings.Cut(choiceID, ":")
+	if !ok || rule == "" {
+		return nil
+	}
+	decision := policy.PermissionDecision(decisionStr)
+	removed, err := policy.RemoveLocalRule(m.workspace, decision, rule)
+	if err != nil {
+		m.errorText = "Remove permission rule failed: " + err.Error()
+		return nil
+	}
+	if !removed {
+		m.noticeText = fmt.Sprintf("Rule %q is not in .buddy/permissions.local.json.", rule)
+	} else {
+		m.noticeText = fmt.Sprintf("Removed local %s rule: %s", decision, rule)
+	}
+	return m.openPermissionsPicker()
+}
+
+func (m *conversationTUI) toggleHookTrust() tea.Cmd {
+	home := m.userHome
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	if hooks.IsProjectTrusted(m.workspace, home) {
+		if err := hooks.UntrustProject(m.workspace, home); err != nil {
+			m.errorText = "Untrust project hooks failed: " + err.Error()
+			return nil
+		}
+		m.noticeText = "Project hooks marked untrusted."
+	} else {
+		if err := hooks.TrustProject(m.workspace, home); err != nil {
+			m.errorText = "Trust project hooks failed: " + err.Error()
+			return nil
+		}
+		m.noticeText = "Project hooks trusted."
+	}
+	return m.openHooksPicker()
+}
+
+func (m *conversationTUI) reconnectMCP(serverName string) tea.Cmd {
+	if m.loadWorkspaceMCPConfig == nil {
+		m.noticeText = "MCP configuration is not available in this mode."
+		return nil
+	}
+	ws := m.workspace
+	ctx := m.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return func() tea.Msg {
+		cfg, err := m.loadWorkspaceMCPConfig(ws)
+		if err != nil {
+			return mcpReconnectedMsg{server: serverName, err: err}
+		}
+		var prompts []mcp.PromptInfo
+		if cfg != nil && len(cfg.MCPServers) > 0 {
+			mgr := mcp.NewClientManager(cfg)
+			pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			if startErr := mgr.StartAll(pCtx); startErr == nil {
+				prompts, _ = mgr.ListPrompts(pCtx)
+				_ = mgr.Close()
+			}
+		}
+		return mcpReconnectedMsg{server: serverName, config: cfg, prompts: prompts}
+	}
+}
+
+func (m *conversationTUI) loadWorkspaceSymbols() tea.Cmd {
+	ws := m.workspace
+	if strings.TrimSpace(ws) == "" {
+		return nil
+	}
+	return func() tea.Msg {
+		root, err := os.OpenRoot(ws)
+		if err != nil {
+			return symbolsLoadedMsg{}
+		}
+		defer func() { _ = root.Close() }()
+		seen := make(map[string]struct{}, 256)
+		var syms []string
+		const maxSymbols = 500
+		const maxFiles = 200
+		scanned := 0
+		_ = fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() {
+				name := d.Name()
+				if name == ".git" || name == "node_modules" || name == "vendor" || name == "bin" || (p != "." && strings.HasPrefix(name, ".")) {
+					return fs.SkipDir
+				}
+				return nil
+			}
+			if scanned >= maxFiles || len(syms) >= maxSymbols {
+				return fs.SkipAll
+			}
+			ext := strings.ToLower(filepath.Ext(p))
+			if !repomap.IsSupportedExt(ext) {
+				return nil
+			}
+			info, statErr := d.Info()
+			if statErr != nil || info.Size() > repomap.MaxFileSize {
+				return nil
+			}
+			data, readErr := root.ReadFile(p)
+			if readErr != nil {
+				return nil
+			}
+			scanned++
+			if fi, ok := repomap.ExtractFile(p, data); ok && fi != nil {
+				for _, sym := range fi.Symbols {
+					name := strings.TrimSpace(sym.Name)
+					if name == "" {
+						continue
+					}
+					if _, exists := seen[name]; !exists {
+						seen[name] = struct{}{}
+						syms = append(syms, name)
+						if len(syms) >= maxSymbols {
+							return fs.SkipAll
+						}
+					}
+				}
+			}
+			return nil
+		})
+		sort.Strings(syms)
+		return symbolsLoadedMsg{workspace: ws, symbols: syms}
+	}
+}
+
+func (m *conversationTUI) pasteClipboardImage() tea.Cmd {
+	ctx := m.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return func() tea.Msg {
+		pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		img, err := ReadClipboardImage(pCtx)
+		if err != nil {
+			return clipboardImagePastedMsg{err: err}
+		}
+		return clipboardImagePastedMsg{
+			image: protocol.ImageAttachment{
+				MIMEType:   img.MIMEType,
+				Base64Data: img.Base64Data,
+				Filename:   img.Filename,
+			},
+		}
+	}
+}
+
+func (m *conversationTUI) collectSubmitImages(prompt string) ([]protocol.ImageAttachment, []string) {
+	images, names := extractImageAttachments(m.workspace, prompt)
+	if len(m.pastedImages) > 0 {
+		for _, img := range m.pastedImages {
+			images = append(images, img)
+			name := img.Filename
+			if name == "" {
+				name = "clipboard.png"
+			}
+			names = append(names, name)
+		}
+		m.pastedImages = nil
+		m.ui.Composer.ClearImages()
+	}
+	return images, names
+}
+
+func (m *conversationTUI) startFreshConversation() tea.Cmd {
+	m.nextResumeGeneration()
+	m.nextPickerGeneration()
+	m.conversation = ""
+	m.conversationTitle = ""
+	m.workerEpoch = ""
+	m.lastSequence = 0
+	m.state = "ready"
+	m.startPending = false
+	m.pendingStart = nil
+	m.pendingStartInFlight = false
+	m.pendingApprovals = nil
+	m.pendingAskUser = nil
+	m.queued = nil
+	m.steers = nil
+	m.queuedPrompts = nil
+	m.queuedPromptOrder = nil
+	m.queuedPromptStatuses = nil
+	m.editingSubmissionID = ""
+	m.queuedEditDraft = ""
+	m.errorText = ""
+	m.noticeText = "Started a new conversation."
+	m.turnStartedAt = time.Time{}
+	m.pastedImages = nil
+	m.ui.Composer.ClearImages()
+	m.ui.ClearActiveBlock()
+	m.ui.Transcript.Replace(nil)
+	m.ui.Transcript.ScrollOffset = 0
+	m.ui.Todos = nil
+	m.ui.ResetStreaming()
+	return nil
 }

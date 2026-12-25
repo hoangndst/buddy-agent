@@ -291,6 +291,14 @@ func NewBashOutputTool(manager *BackgroundShellManager) *BashOutputTool {
 	return &BashOutputTool{manager: manager}
 }
 
+// Manager returns the underlying BackgroundShellManager.
+func (t *BashOutputTool) Manager() *BackgroundShellManager {
+	if t == nil {
+		return nil
+	}
+	return t.manager
+}
+
 // Name returns the identifier of the tool.
 func (t *BashOutputTool) Name() string { return "bash_output" }
 

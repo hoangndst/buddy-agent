@@ -57,6 +57,9 @@ type conversationTUI struct {
 	lastSequence            uint64
 	ui                      *tui.Model
 	pendingApprovals        []pendingApprovalRequest
+	pendingAskUser          *protocol.AskUserRequestNotification
+	pastedImages            []protocol.ImageAttachment
+	mcpPrompts              map[string]mcp.PromptInfo
 	approvalGeneration      uint64
 	pickerGeneration        uint64
 	resumeGeneration        uint64
@@ -207,6 +210,72 @@ type conversationCheckpointer interface {
 
 type conversationForker interface {
 	ForkConversation(protocol.ConversationForkParams) (*protocol.ConversationForkResult, error)
+}
+
+type askUserClient interface {
+	AskUserRequests() <-chan protocol.AskUserRequestNotification
+	RespondAskUser(protocol.AskUserRespondParams) error
+}
+
+type conversationRenamer interface {
+	RenameConversation(protocol.ConversationRenameParams) (*protocol.ConversationRenameResult, error)
+}
+
+type conversationSideQuestioner interface {
+	SideQuestion(protocol.ConversationSideQuestionParams) (*protocol.ConversationSideQuestionResult, error)
+}
+
+type conversationLifecycleClient interface {
+	ArchiveConversation(protocol.ConversationArchiveParams) (*protocol.ConversationArchiveResult, error)
+	DeleteConversation(protocol.ConversationDeleteParams) (*protocol.ConversationDeleteResult, error)
+}
+
+type bgShellClient interface {
+	ListBGShells(protocol.BGShellListParams) (*protocol.BGShellListResult, error)
+	KillBGShell(protocol.BGShellKillParams) (*protocol.BGShellKillResult, error)
+}
+
+type askUserRequestMsg protocol.AskUserRequestNotification
+type askUserRespondedMsg struct{ err error }
+type symbolsLoadedMsg struct {
+	workspace string
+	symbols   []string
+}
+type clipboardImagePastedMsg struct {
+	image protocol.ImageAttachment
+	err   error
+}
+type bgShellListMsg struct {
+	generation uint64
+	result     *protocol.BGShellListResult
+	err        error
+}
+type bgShellKilledMsg struct {
+	result *protocol.BGShellKillResult
+	err    error
+}
+type conversationRenamedMsg struct {
+	result *protocol.ConversationRenameResult
+	err    error
+}
+type conversationSideQuestionMsg struct {
+	question string
+	result   *protocol.ConversationSideQuestionResult
+	err      error
+}
+type conversationArchivedMsg struct {
+	conversationID string
+	err            error
+}
+type conversationDeletedMsg struct {
+	conversationID string
+	err            error
+}
+type mcpReconnectedMsg struct {
+	server  string
+	config  *mcp.Config
+	prompts []mcp.PromptInfo
+	err     error
 }
 
 type conversationForkedMsg struct {
@@ -389,6 +458,11 @@ func runConversationTUIWithAPI(ctx context.Context, f *cmdutil.Factory, api conv
 	history, historyErr := tui.NewInputHistoryRing(historyPath)
 	uiModel := tui.NewModel(tui.Header{Model: params.Model, Workspace: workspace})
 	uiModel.Composer.History = history
+	if f != nil && f.ConfigLoader != nil {
+		if cfg, cfgErr := f.ConfigLoader(); cfgErr == nil && cfg != nil && len(cfg.Keybindings) > 0 {
+			uiModel.SetKeybindings(cfg.Keybindings)
+		}
+	}
 	m := &conversationTUI{
 		ctx:             ctx,
 		client:          api,
@@ -420,10 +494,15 @@ func runConversationTUIWithAPI(ctx context.Context, f *cmdutil.Factory, api conv
 		{Name: "/context", Description: "Show context and session breakdown"},
 		{Name: "/usage", Description: "Show token usage, cache hit rate, and estimated cost"},
 		{Name: "/cost", Description: "Show estimated session cost and token telemetry"},
-		{Name: "/compact", Description: "Request context compaction"},
+		{Name: "/compact", Description: "Request context compaction", ArgsHint: "[instructions]"},
 		{Name: "/model", Description: "Show or switch active model", ArgsHint: "[name]"},
 		{Name: "/effort", Description: "Show or set reasoning effort", ArgsHint: "[none|low|medium|high]"},
 		{Name: "/plan", Description: "Toggle read-only plan mode"},
+		{Name: "/vim", Description: "Toggle Vim keybindings in the composer"},
+		{Name: "/ps", Description: "List and manage background shell jobs"},
+		{Name: "/new", Description: "Start a fresh conversation"},
+		{Name: "/archive", Description: "Archive the current conversation"},
+		{Name: "/delete", Description: "Delete the current conversation"},
 		{Name: "/export", Description: "Export transcript to Markdown file", ArgsHint: "[file.md]"},
 		{Name: "/rewind", Description: "Rewind files/context to a checkpoint", ArgsHint: "[code|chat|both]"},
 		{Name: "/fork", Description: "Fork the current conversation into a new branch"},
@@ -794,9 +873,9 @@ func (m *conversationTUI) scheduleShimmer(cmd tea.Cmd) tea.Cmd {
 
 func (m *conversationTUI) Init() tea.Cmd {
 	m.ensureUIModel()
-	cmd := m.loadGitBranch()
+	cmd := tea.Batch(m.loadGitBranch(), m.loadWorkspaceSymbols())
 	if m.conversation != "" {
-		cmd = tea.Batch(cmd, m.watchEvent(), m.watchPermission())
+		cmd = tea.Batch(cmd, m.watchEvent(), m.watchPermission(), m.watchAskUser())
 	}
 	return m.scheduleShimmer(cmd)
 }
@@ -819,6 +898,136 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tui.FileIndexScannedMsg:
 		_, cmd := m.ui.Update(msg)
 		return m, cmd
+	case symbolsLoadedMsg:
+		if msg.workspace == m.workspace && len(msg.symbols) > 0 {
+			m.ui.Composer.SetSymbols(msg.symbols)
+		}
+		return m, nil
+	case clipboardImagePastedMsg:
+		if msg.err != nil {
+			m.errorText = "Paste image failed: " + msg.err.Error()
+			return m, nil
+		}
+		label := msg.image.Filename
+		if label == "" {
+			label = "clipboard.png"
+		}
+		m.pastedImages = append(m.pastedImages, msg.image)
+		m.ui.Composer.AddImage(label)
+		m.noticeText = "Attached image from clipboard: " + label
+		return m, nil
+	case askUserRequestMsg:
+		if msg.ConversationID == m.conversation && msg.Question != "" {
+			req := protocol.AskUserRequestNotification(msg)
+			m.pendingAskUser = &req
+			m.ui.OpenAskUserModal(req.Question, req.Options, req.MultiSelect)
+			m.emitTerminalNotification("Buddy", "Question: "+req.Question)
+		}
+		return m, m.watchAskUser()
+	case askUserRespondedMsg:
+		if msg.err != nil {
+			m.errorText = "Send answer failed: " + msg.err.Error()
+		}
+		return m, nil
+	case bgShellListMsg:
+		if msg.generation != m.pickerGeneration {
+			return m, nil
+		}
+		if msg.err != nil {
+			m.errorText = "List background jobs failed: " + msg.err.Error()
+			return m, nil
+		}
+		if msg.result == nil || len(msg.result.Jobs) == 0 {
+			m.noticeText = "No background shell jobs."
+			return m, nil
+		}
+		choices := make([]tui.Choice, 0, len(msg.result.Jobs))
+		for _, job := range msg.result.Jobs {
+			detail := fmt.Sprintf("%s · %dms", job.Status, job.DurationMS)
+			choices = append(choices, tui.Choice{ID: job.ID, Label: job.ID + "  " + job.Command, Detail: detail, State: job.Status})
+		}
+		_, _ = m.ui.Update(tui.Event{
+			Kind:             tui.EventPickerSnapshot,
+			PickerKind:       tui.PickerBGJobs,
+			PickerGeneration: msg.generation,
+			Choices:          choices,
+		})
+		return m, nil
+	case bgShellKilledMsg:
+		if msg.err != nil {
+			m.errorText = "Kill background job failed: " + msg.err.Error()
+			return m, nil
+		}
+		if msg.result != nil {
+			m.noticeText = fmt.Sprintf("Killed background job %s.", msg.result.Job.ID)
+		}
+		return m, m.openBGJobsPicker()
+	case conversationRenamedMsg:
+		if msg.err != nil {
+			m.errorText = "Rename failed: " + msg.err.Error()
+			return m, nil
+		}
+		if msg.result != nil {
+			m.conversationTitle = msg.result.Title
+			m.noticeText = "Renamed conversation to: " + msg.result.Title
+		}
+		return m, nil
+	case conversationSideQuestionMsg:
+		if msg.err != nil {
+			m.errorText = "Side question failed: " + msg.err.Error()
+			return m, nil
+		}
+		answer := ""
+		if msg.result != nil {
+			answer = msg.result.Answer
+		}
+		m.appendBlock(TranscriptBlock{
+			ID:        newConversationID("block"),
+			Kind:      BlockSystemStatus,
+			Role:      "system",
+			Header:    "BTW: " + msg.question,
+			Body:      answer,
+			CreatedAt: time.Now(),
+		})
+		return m, nil
+	case conversationArchivedMsg:
+		if msg.err != nil {
+			m.errorText = "Archive failed: " + msg.err.Error()
+			return m, nil
+		}
+		m.noticeText = "Archived conversation " + msg.conversationID
+		return m, m.startFreshConversation()
+	case conversationDeletedMsg:
+		if msg.err != nil {
+			m.errorText = "Delete failed: " + msg.err.Error()
+			return m, nil
+		}
+		m.noticeText = "Deleted conversation " + msg.conversationID
+		return m, m.startFreshConversation()
+	case mcpReconnectedMsg:
+		if msg.err != nil {
+			m.errorText = "Reconnect MCP failed: " + msg.err.Error()
+			return m, nil
+		}
+		if len(msg.prompts) > 0 {
+			if m.mcpPrompts == nil {
+				m.mcpPrompts = make(map[string]mcp.PromptInfo, len(msg.prompts))
+			}
+			for _, p := range msg.prompts {
+				slash := "/mcp:" + p.Server + ":" + p.Name
+				m.mcpPrompts[slash] = p
+				m.ui.Composer.Commands.Register(tui.SlashCommand{
+					Name:        slash,
+					Description: p.Description,
+				})
+			}
+			m.noticeText = fmt.Sprintf("Reloaded MCP (%d prompt(s) registered).", len(msg.prompts))
+		} else if msg.server != "" {
+			m.noticeText = "Reloaded MCP server: " + msg.server
+		} else {
+			m.noticeText = "Reloaded MCP configuration."
+		}
+		return m, m.openMCPPicker()
 	case editorFinishedMsg:
 		defer func() { _ = os.Remove(msg.path) }()
 		if msg.err != nil {
@@ -983,6 +1192,7 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.result != nil {
 			r := msg.result
 			m.planMode = r.PlanMode
+			m.acceptEdits = r.AcceptEdits
 			if r.Model != "" {
 				m.startParams.Model = r.Model
 				m.ui.Metadata.Model = r.Model
@@ -1022,12 +1232,15 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.result != nil {
 			m.planMode = msg.result.PlanMode
+			m.acceptEdits = msg.result.AcceptEdits
 			if msg.result.Model != "" {
 				m.startParams.Model = msg.result.Model
 				m.ui.Metadata.Model = msg.result.Model
 			}
 			m.reasoningEffort = msg.result.ReasoningEffort
 			switch msg.kind {
+			case "mode":
+				m.noticeText = "Mode: " + fallbackString(m.modeLabel(), "normal")
 			case "plan":
 				if msg.result.PlanMode {
 					m.noticeText = "Plan mode enabled (read-only enforcement active)."
@@ -1303,6 +1516,50 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.pickerGeneration++
 			}
 			return m, nil
+		case tui.ActionRespondAskUser:
+			req := m.pendingAskUser
+			m.pendingAskUser = nil
+			if req == nil {
+				return m, nil
+			}
+			asker, ok := m.client.(askUserClient)
+			if !ok {
+				m.errorText = "ask_user response is not supported by this client."
+				return m, nil
+			}
+			resp := protocol.AskUserRespondParams{
+				RequestID:       req.RequestID,
+				ConversationID:  req.ConversationID,
+				TurnID:          req.TurnID,
+				Answer:          msg.Action.Prompt,
+				SelectedOptions: msg.Action.SelectedOptions,
+				Canceled:        msg.Action.Prompt == "" && len(msg.Action.SelectedOptions) == 0,
+			}
+			return m, func() tea.Msg {
+				return askUserRespondedMsg{err: asker.RespondAskUser(resp)}
+			}
+		case tui.ActionPasteImage:
+			return m, m.pasteClipboardImage()
+		case tui.ActionDeletePermissionRule:
+			if msg.Action.PickerKind == tui.PickerPermissions {
+				return m, m.deletePermissionRule(msg.Action.ChoiceID)
+			}
+			return m, nil
+		case tui.ActionToggleHookTrust:
+			if msg.Action.PickerKind == tui.PickerHooks {
+				return m, m.toggleHookTrust()
+			}
+			return m, nil
+		case tui.ActionReconnectMCP:
+			if msg.Action.PickerKind == tui.PickerMCP {
+				return m, m.reconnectMCP(msg.Action.ChoiceID)
+			}
+			return m, nil
+		case tui.ActionKillBGJob:
+			if msg.Action.PickerKind == tui.PickerBGJobs {
+				return m, m.killBGJob(msg.Action.ChoiceID)
+			}
+			return m, nil
 		}
 		return m, nil
 	case conversationStartedMsg:
@@ -1326,7 +1583,7 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.nextResumeGeneration()
 		m.conversation = msg.result.ConversationID
 		m.state = "running"
-		cmds := []tea.Cmd{m.syncConversation(), m.watchPermission()}
+		cmds := []tea.Cmd{m.syncConversation(), m.watchPermission(), m.watchAskUser()}
 		if m.planMode {
 			if setter, ok := m.client.(conversationConfigSetter); ok {
 				convID := m.conversation
@@ -1532,7 +1789,7 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.startParams.MCPConfig = msg.mcpConfig
 		}
 		m.loadSync(msg.result)
-		return m, tea.Batch(m.loadGitBranch(), m.watchEvent(), m.watchPermission())
+		return m, tea.Batch(m.loadGitBranch(), m.watchEvent(), m.watchPermission(), m.watchAskUser())
 	case conversationSyncMsg:
 		if msg.fromWorkerEpoch != "" && msg.fromWorkerEpoch != m.workerEpoch {
 			return m, nil
@@ -1637,6 +1894,10 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 		if m.ui.HasInspection() {
+			_, cmd := m.ui.Update(msg)
+			return m, cmd
+		}
+		if msg.String() == "esc" && (m.ui.HasActiveOverlay() || (m.ui.Composer.VimMode() && m.ui.Composer.VimInsertMode())) {
 			_, cmd := m.ui.Update(msg)
 			return m, cmd
 		}
@@ -1864,13 +2125,17 @@ func (m *conversationTUI) handlePromptInput(input string) tea.Cmd {
 			return conversationForkedMsg{result: res, err: err}
 		}
 	}
-	if text == "/compact" {
+	if text == "/compact" || strings.HasPrefix(text, "/compact ") {
+		instructions := strings.TrimSpace(strings.TrimPrefix(text, "/compact"))
 		if m.conversation != "" {
 			if compactor, ok := m.client.(conversationCompactor); ok {
 				convID := m.conversation
 				m.noticeText = "Compacting conversation history…"
 				return func() tea.Msg {
-					res, err := compactor.CompactConversation(protocol.ConversationCompactParams{ConversationID: convID})
+					res, err := compactor.CompactConversation(protocol.ConversationCompactParams{
+						ConversationID: convID,
+						Instructions:   instructions,
+					})
 					return conversationCompactMsg{result: res, err: err}
 				}
 			}
@@ -1878,6 +2143,54 @@ func (m *conversationTUI) handlePromptInput(input string) tea.Cmd {
 		m.noticeText = "Compaction requested."
 		m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Body: "Context compaction notice: Buddy compacts history automatically when approaching the context limit.", CreatedAt: time.Now()})
 		return nil
+	}
+	if text == "/vim" {
+		next := !m.ui.Composer.VimMode()
+		m.ui.Composer.SetVimMode(next)
+		if next {
+			m.noticeText = "Vim mode enabled (normal/insert)."
+		} else {
+			m.noticeText = "Vim mode disabled."
+		}
+		return nil
+	}
+	if text == "/ps" {
+		return m.openBGJobsPicker()
+	}
+	if text == "/new" {
+		return m.startFreshConversation()
+	}
+	if text == "/archive" {
+		if m.conversation == "" {
+			m.errorText = "No active conversation to archive."
+			return nil
+		}
+		lc, ok := m.client.(conversationLifecycleClient)
+		if !ok {
+			m.errorText = "Archiving conversations is not supported by this client."
+			return nil
+		}
+		convID := m.conversation
+		return func() tea.Msg {
+			_, err := lc.ArchiveConversation(protocol.ConversationArchiveParams{ConversationID: convID})
+			return conversationArchivedMsg{conversationID: convID, err: err}
+		}
+	}
+	if text == "/delete" {
+		if m.conversation == "" {
+			m.errorText = "No active conversation to delete."
+			return nil
+		}
+		lc, ok := m.client.(conversationLifecycleClient)
+		if !ok {
+			m.errorText = "Deleting conversations is not supported by this client."
+			return nil
+		}
+		convID := m.conversation
+		return func() tea.Msg {
+			_, err := lc.DeleteConversation(protocol.ConversationDeleteParams{ConversationID: convID})
+			return conversationDeletedMsg{conversationID: convID, err: err}
+		}
 	}
 	if text == "/rewind" || strings.HasPrefix(text, "/rewind ") {
 		arg := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(text, "/rewind")))
@@ -1925,6 +2238,15 @@ func (m *conversationTUI) handlePromptInput(input string) tea.Cmd {
 			return nil
 		}
 		m.conversationTitle = title
+		if m.conversation != "" {
+			if renamer, ok := m.client.(conversationRenamer); ok {
+				convID := m.conversation
+				return func() tea.Msg {
+					res, err := renamer.RenameConversation(protocol.ConversationRenameParams{ConversationID: convID, Title: title})
+					return conversationRenamedMsg{result: res, err: err}
+				}
+			}
+		}
 		m.noticeText = "Renamed conversation to: " + title
 		m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Rename", Body: "Conversation title set to: " + title, CreatedAt: time.Now()})
 		return nil
@@ -1952,6 +2274,16 @@ func (m *conversationTUI) handlePromptInput(input string) tea.Cmd {
 		if q == "" {
 			m.errorText = "Usage: /btw <question>"
 			return nil
+		}
+		if m.conversation != "" {
+			if sq, ok := m.client.(conversationSideQuestioner); ok {
+				convID := m.conversation
+				m.noticeText = "Asking side question…"
+				return func() tea.Msg {
+					res, err := sq.SideQuestion(protocol.ConversationSideQuestionParams{ConversationID: convID, Question: q})
+					return conversationSideQuestionMsg{question: q, result: res, err: err}
+				}
+			}
 		}
 		m.noticeText = "Sending side question…"
 		return m.submit("[Side question — answer briefly without altering the current plan] "+q, persistence.SubmissionQueue)
@@ -2574,7 +2906,7 @@ func (m *conversationTUI) completionLines() []string {
 }
 
 func (m *conversationTUI) start(prompt string) tea.Cmd {
-	images, attachedNames := extractImageAttachments(m.workspace, prompt)
+	images, attachedNames := m.collectSubmitImages(prompt)
 	if len(attachedNames) > 0 {
 		m.noticeText = "Attached image: " + strings.Join(attachedNames, ", ")
 	}
@@ -2694,7 +3026,7 @@ func (m *conversationTUI) submit(prompt string, mode persistence.SubmissionMode)
 		m.pendingStart = append(m.pendingStart, pendingStartSubmission{prompt: prompt, mode: mode})
 		return m.submitNextPendingStart()
 	}
-	images, attachedNames := extractImageAttachments(m.workspace, prompt)
+	images, attachedNames := m.collectSubmitImages(prompt)
 	if len(attachedNames) > 0 {
 		m.noticeText = "Attached image: " + strings.Join(attachedNames, ", ")
 	}
@@ -2738,7 +3070,7 @@ func (m *conversationTUI) submitNextPendingStart() tea.Cmd {
 		return nil
 	}
 	submission := m.pendingStart[0]
-	images, attachedNames := extractImageAttachments(m.workspace, submission.prompt)
+	images, attachedNames := m.collectSubmitImages(submission.prompt)
 	if len(attachedNames) > 0 {
 		m.noticeText = "Attached image: " + strings.Join(attachedNames, ", ")
 	}
@@ -2784,6 +3116,24 @@ func (m *conversationTUI) watchPermission() tea.Cmd {
 				return nil
 			}
 			return permissionRequestMsg(request)
+		}
+	}
+}
+
+func (m *conversationTUI) watchAskUser() tea.Cmd {
+	asker, ok := m.client.(askUserClient)
+	if !ok {
+		return nil
+	}
+	return func() tea.Msg {
+		select {
+		case <-m.ctx.Done():
+			return nil
+		case request, ok := <-asker.AskUserRequests():
+			if !ok {
+				return nil
+			}
+			return askUserRequestMsg(request)
 		}
 	}
 }

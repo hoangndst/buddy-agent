@@ -32,6 +32,7 @@ type Client struct {
 	conversationEventGaps chan struct{}
 	conversationEvictions chan string
 	permissionCh          chan protocol.PermissionRequestNotification
+	askUserCh             chan protocol.AskUserRequestNotification
 	closed                atomic.Bool
 }
 
@@ -63,6 +64,7 @@ func Connect(sockPath string) (*Client, error) {
 		conversationEventGaps: make(chan struct{}, 1),
 		conversationEvictions: make(chan string, 16),
 		permissionCh:          make(chan protocol.PermissionRequestNotification, 128),
+		askUserCh:             make(chan protocol.AskUserRequestNotification, 32),
 	}
 
 	go c.readPump()
@@ -134,6 +136,7 @@ func (c *Client) readPump() {
 		close(c.conversationEventsCh)
 		close(c.conversationEventGaps)
 		close(c.permissionCh)
+		close(c.askUserCh)
 	}()
 
 	for {
@@ -213,6 +216,14 @@ func (c *Client) readPump() {
 			if err := json.Unmarshal(msg.Params, &req); err == nil {
 				select {
 				case c.permissionCh <- req:
+				default:
+				}
+			}
+		case protocol.NotifyAskUserRequested:
+			var req protocol.AskUserRequestNotification
+			if err := json.Unmarshal(msg.Params, &req); err == nil {
+				select {
+				case c.askUserCh <- req:
 				default:
 				}
 			}
@@ -581,6 +592,95 @@ func (c *Client) ForkConversation(params protocol.ConversationForkParams) (*prot
 		return nil, fmt.Errorf("failed to unmarshal conversation.fork result: %w", err)
 	}
 	return &result, nil
+}
+
+// RenameConversation updates the display title of a conversation.
+func (c *Client) RenameConversation(params protocol.ConversationRenameParams) (*protocol.ConversationRenameResult, error) {
+	resp, err := c.call(protocol.MethodConversationRename, params)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.ConversationRenameResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal conversation.rename result: %w", err)
+	}
+	return &result, nil
+}
+
+// SideQuestion answers an ephemeral /btw question without mutating conversation history.
+func (c *Client) SideQuestion(params protocol.ConversationSideQuestionParams) (*protocol.ConversationSideQuestionResult, error) {
+	resp, err := c.call(protocol.MethodConversationSideQuestion, params)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.ConversationSideQuestionResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal conversation.sideQuestion result: %w", err)
+	}
+	return &result, nil
+}
+
+// ArchiveConversation archives a conversation in persistence.
+func (c *Client) ArchiveConversation(params protocol.ConversationArchiveParams) (*protocol.ConversationArchiveResult, error) {
+	resp, err := c.call(protocol.MethodConversationArchive, params)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.ConversationArchiveResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal conversation.archive result: %w", err)
+	}
+	return &result, nil
+}
+
+// DeleteConversation permanently deletes a conversation.
+func (c *Client) DeleteConversation(params protocol.ConversationDeleteParams) (*protocol.ConversationDeleteResult, error) {
+	resp, err := c.call(protocol.MethodConversationDelete, params)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.ConversationDeleteResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal conversation.delete result: %w", err)
+	}
+	return &result, nil
+}
+
+// ListBGShells returns background shell jobs for a conversation.
+func (c *Client) ListBGShells(params protocol.BGShellListParams) (*protocol.BGShellListResult, error) {
+	resp, err := c.call(protocol.MethodBGShellList, params)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.BGShellListResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal bg_shell.list result: %w", err)
+	}
+	return &result, nil
+}
+
+// KillBGShell terminates a background shell job in a conversation.
+func (c *Client) KillBGShell(params protocol.BGShellKillParams) (*protocol.BGShellKillResult, error) {
+	resp, err := c.call(protocol.MethodBGShellKill, params)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.BGShellKillResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal bg_shell.kill result: %w", err)
+	}
+	return &result, nil
+}
+
+// RespondAskUser delivers the user's answer to a pending ask_user_question request.
+func (c *Client) RespondAskUser(params protocol.AskUserRespondParams) error {
+	_, err := c.call(protocol.MethodAskUserRespond, params)
+	return err
+}
+
+// AskUserRequests returns the channel receiving interactive ask_user_question requests.
+func (c *Client) AskUserRequests() <-chan protocol.AskUserRequestNotification {
+	return c.askUserCh
 }
 
 // AttachSession attaches to an existing session and replays missed events.

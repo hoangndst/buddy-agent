@@ -27,6 +27,7 @@ const (
 	MethodSessionCancel            = "session.cancel"
 	MethodSessionTakeControl       = "session.take_control"
 	MethodPermissionRespond        = "permission.respond"
+	MethodAskUserRespond           = "ask_user.respond"
 	MethodConversationStart        = "conversation.start"
 	MethodConversationResume       = "conversation.resume"
 	MethodConversationSubmit       = "conversation.submit"
@@ -41,6 +42,12 @@ const (
 	MethodConversationCheckpoints  = "conversation.checkpoints"
 	MethodConversationRewind       = "conversation.rewind"
 	MethodConversationFork         = "conversation.fork"
+	MethodConversationRename       = "conversation.rename"
+	MethodConversationSideQuestion = "conversation.sideQuestion"
+	MethodConversationArchive      = "conversation.archive"
+	MethodConversationDelete       = "conversation.delete"
+	MethodBGShellList              = "bg_shell.list"
+	MethodBGShellKill              = "bg_shell.kill"
 	MethodTurnInterrupt            = "turn.interrupt"
 	MethodOutputRead               = "output.read"
 	MethodDiffInspect              = "diff.inspect"
@@ -54,6 +61,7 @@ const (
 	NotifyConversationEvent   = "conversation.event"
 	NotifyConversationEvicted = "conversation.evicted"
 	NotifyPermissionRequired  = "permission.requested"
+	NotifyAskUserRequested    = "ask_user.requested"
 	NotifyDaemonShuttingDown  = "daemon.shutting_down"
 )
 
@@ -509,6 +517,7 @@ type DaemonStatusResult struct {
 // ConversationCompactParams requests immediate history compaction for a conversation.
 type ConversationCompactParams struct {
 	ConversationID string `json:"conversation_id"`
+	Instructions   string `json:"instructions,omitempty"`
 }
 
 // ConversationCompactResult reports token counts before and after compaction.
@@ -537,6 +546,7 @@ type ConversationContextResult struct {
 	CompactedStep     int     `json:"compacted_step,omitempty"`
 	HasActiveSession  bool    `json:"has_active_session,omitempty"`
 	PlanMode          bool    `json:"plan_mode"`
+	AcceptEdits       bool    `json:"accept_edits"`
 	Model             string  `json:"model"`
 	InputTokens       int64   `json:"input_tokens,omitempty"`
 	OutputTokens      int64   `json:"output_tokens,omitempty"`
@@ -548,10 +558,11 @@ type ConversationContextResult struct {
 	ReasoningEffort   string  `json:"reasoning_effort,omitempty"`
 }
 
-// ConversationSetConfigParams hot-swaps plan mode, model name, and/or reasoning effort mid-conversation.
+// ConversationSetConfigParams hot-swaps plan mode, accept-edits, model name, and/or reasoning effort mid-conversation.
 type ConversationSetConfigParams struct {
 	ConversationID  string  `json:"conversation_id"`
 	PlanMode        *bool   `json:"plan_mode,omitempty"`
+	AcceptEdits     *bool   `json:"accept_edits,omitempty"`
 	Model           *string `json:"model,omitempty"`
 	ReasoningEffort *string `json:"reasoning_effort,omitempty"`
 }
@@ -560,6 +571,7 @@ type ConversationSetConfigParams struct {
 type ConversationSetConfigResult struct {
 	ConversationID  string `json:"conversation_id"`
 	PlanMode        bool   `json:"plan_mode"`
+	AcceptEdits     bool   `json:"accept_edits"`
 	Model           string `json:"model"`
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
@@ -640,4 +652,104 @@ type ConversationForkParams struct {
 type ConversationForkResult struct {
 	SourceConversationID string `json:"source_conversation_id"`
 	ConversationID       string `json:"conversation_id"`
+}
+
+// AskUserRequestNotification prompts the client to answer a clarifying question from the agent.
+type AskUserRequestNotification struct {
+	RequestID      string   `json:"request_id"`
+	ConversationID string   `json:"conversation_id"`
+	TurnID         string   `json:"turn_id,omitempty"`
+	Question       string   `json:"question"`
+	Options        []string `json:"options,omitempty"`
+	MultiSelect    bool     `json:"multi_select,omitempty"`
+}
+
+// AskUserRespondParams delivers the user's answer to a pending ask_user_question tool call.
+type AskUserRespondParams struct {
+	RequestID       string   `json:"request_id"`
+	ConversationID  string   `json:"conversation_id"`
+	TurnID          string   `json:"turn_id,omitempty"`
+	Answer          string   `json:"answer,omitempty"`
+	SelectedOptions []string `json:"selected_options,omitempty"`
+	Canceled        bool     `json:"canceled,omitempty"`
+}
+
+// ConversationRenameParams updates the display title of a conversation.
+type ConversationRenameParams struct {
+	ConversationID string `json:"conversation_id"`
+	Title          string `json:"title"`
+}
+
+// ConversationRenameResult confirms the updated conversation title.
+type ConversationRenameResult struct {
+	ConversationID string `json:"conversation_id"`
+	Title          string `json:"title"`
+}
+
+// ConversationSideQuestionParams asks an ephemeral side question (/btw) without mutating history.
+type ConversationSideQuestionParams struct {
+	ConversationID string `json:"conversation_id"`
+	Question       string `json:"question"`
+}
+
+// ConversationSideQuestionResult returns the ephemeral side question answer.
+type ConversationSideQuestionResult struct {
+	ConversationID string `json:"conversation_id"`
+	Answer         string `json:"answer"`
+}
+
+// ConversationArchiveParams archives a conversation by ID.
+type ConversationArchiveParams struct {
+	ConversationID string `json:"conversation_id"`
+}
+
+// ConversationArchiveResult confirms conversation archival.
+type ConversationArchiveResult struct {
+	ConversationID string `json:"conversation_id"`
+	Status         string `json:"status"`
+}
+
+// ConversationDeleteParams permanently deletes a conversation by ID.
+type ConversationDeleteParams struct {
+	ConversationID string `json:"conversation_id"`
+}
+
+// ConversationDeleteResult confirms conversation deletion.
+type ConversationDeleteResult struct {
+	ConversationID string `json:"conversation_id"`
+	Status         string `json:"status"`
+}
+
+// BGShellListParams lists background shell jobs for a conversation.
+type BGShellListParams struct {
+	ConversationID string `json:"conversation_id"`
+}
+
+// BGShellInfo summarizes a background shell job.
+type BGShellInfo struct {
+	ID         string `json:"id"`
+	Command    string `json:"command"`
+	Status     string `json:"status"`
+	ExitCode   int    `json:"exit_code"`
+	DurationMS int64  `json:"duration_ms"`
+	Stdout     string `json:"stdout,omitempty"`
+	Stderr     string `json:"stderr,omitempty"`
+}
+
+// BGShellListResult contains background shell jobs for a conversation.
+type BGShellListResult struct {
+	ConversationID string        `json:"conversation_id"`
+	Jobs           []BGShellInfo `json:"jobs"`
+}
+
+// BGShellKillParams terminates a background shell job in a conversation.
+type BGShellKillParams struct {
+	ConversationID string `json:"conversation_id"`
+	JobID          string `json:"job_id"`
+}
+
+// BGShellKillResult reports the terminated background shell job status.
+type BGShellKillResult struct {
+	ConversationID string      `json:"conversation_id"`
+	Job            BGShellInfo `json:"job"`
 }

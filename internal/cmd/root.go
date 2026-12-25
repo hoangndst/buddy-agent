@@ -23,6 +23,7 @@ import (
 	daemoncmd "github.com/hoangndst/buddy-agent/internal/cmd/daemon"
 	"github.com/hoangndst/buddy-agent/internal/cmd/doc"
 	hookscmd "github.com/hoangndst/buddy-agent/internal/cmd/hooks"
+	"github.com/hoangndst/buddy-agent/internal/cmd/importer"
 	mcpcmd "github.com/hoangndst/buddy-agent/internal/cmd/mcp"
 	sessioncmd "github.com/hoangndst/buddy-agent/internal/cmd/session"
 	worktreecmd "github.com/hoangndst/buddy-agent/internal/cmd/worktree"
@@ -201,6 +202,7 @@ three-partition context memory compaction, and Model Context Protocol (MCP) inte
 	rootCmd.AddCommand(hookscmd.NewHooksCmd(f))
 	rootCmd.AddCommand(worktreecmd.NewWorktreeCmd(f))
 	rootCmd.AddCommand(croncmd.NewCronCmd(f))
+	rootCmd.AddCommand(importer.NewImportCmd(f))
 
 	return rootCmd
 }

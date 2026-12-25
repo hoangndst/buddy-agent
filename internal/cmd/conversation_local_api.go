@@ -30,6 +30,7 @@ type localClientConn struct {
 	closed      bool
 	events      chan protocol.SessionEventNotification
 	permissions chan protocol.PermissionRequestNotification
+	askUsers    chan protocol.AskUserRequestNotification
 	evictions   chan string
 }
 
@@ -46,7 +47,12 @@ func newLocalConversationAPI(ctx context.Context, f *cmdutil.Factory) (*localCon
 		return daemoncmd.BuildEngineForSession(ctx, f, sessionID, params, emit)
 	})
 	manager.SetWorkspaceCatalog(catalog)
-	conn := &localClientConn{events: make(chan protocol.SessionEventNotification, 2048), permissions: make(chan protocol.PermissionRequestNotification, 32), evictions: make(chan string, 16)}
+	conn := &localClientConn{
+		events:      make(chan protocol.SessionEventNotification, 2048),
+		permissions: make(chan protocol.PermissionRequestNotification, 32),
+		askUsers:    make(chan protocol.AskUserRequestNotification, 16),
+		evictions:   make(chan string, 16),
+	}
 	return &localConversationAPI{ctx: ctx, manager: manager, conn: conn, evictions: conn.evictions}, nil
 }
 
@@ -56,8 +62,10 @@ func (a *localConversationAPI) Capabilities() (*protocol.DaemonCapabilitiesResul
 		protocol.MethodConversationSync, protocol.MethodConversationList, protocol.MethodConversationWorkspaces,
 		protocol.MethodConversationCompact, protocol.MethodConversationContext, protocol.MethodConversationSetConfig,
 		protocol.MethodConversationInjectNote, protocol.MethodConversationCheckpoints, protocol.MethodConversationRewind,
-		protocol.MethodConversationFork, protocol.MethodTurnInterrupt, protocol.MethodPermissionRespond,
-		protocol.MethodOutputRead, protocol.MethodDiffInspect,
+		protocol.MethodConversationFork, protocol.MethodConversationRename, protocol.MethodConversationSideQuestion,
+		protocol.MethodConversationArchive, protocol.MethodConversationDelete, protocol.MethodBGShellList,
+		protocol.MethodBGShellKill, protocol.MethodTurnInterrupt, protocol.MethodPermissionRespond,
+		protocol.MethodAskUserRespond, protocol.MethodOutputRead, protocol.MethodDiffInspect,
 	}}, nil
 }
 
@@ -182,7 +190,7 @@ func (a *localConversationAPI) CompactConversation(params protocol.ConversationC
 	if !worker.IsController(a.conn) {
 		return nil, errors.New("conversation is controlled by another client")
 	}
-	return worker.Compact(a.ctx)
+	return worker.Compact(a.ctx, params.Instructions)
 }
 
 func (a *localConversationAPI) ConversationContext(params protocol.ConversationContextParams) (*protocol.ConversationContextResult, error) {
@@ -236,6 +244,70 @@ func (a *localConversationAPI) RewindConversation(params protocol.ConversationRe
 
 func (a *localConversationAPI) ForkConversation(params protocol.ConversationForkParams) (*protocol.ConversationForkResult, error) {
 	return a.manager.ForkConversation(a.ctx, params)
+}
+
+func (a *localConversationAPI) RenameConversation(params protocol.ConversationRenameParams) (*protocol.ConversationRenameResult, error) {
+	worker, ok := a.manager.GetConversation(params.ConversationID)
+	if !ok {
+		return nil, persistence.ErrSessionNotFound
+	}
+	return worker.Rename(a.ctx, params.Title)
+}
+
+func (a *localConversationAPI) SideQuestion(params protocol.ConversationSideQuestionParams) (*protocol.ConversationSideQuestionResult, error) {
+	worker, ok := a.manager.GetConversation(params.ConversationID)
+	if !ok {
+		return nil, persistence.ErrSessionNotFound
+	}
+	return worker.SideQuestion(a.ctx, params.Question)
+}
+
+func (a *localConversationAPI) ArchiveConversation(params protocol.ConversationArchiveParams) (*protocol.ConversationArchiveResult, error) {
+	if err := a.manager.ArchiveConversation(a.ctx, params.ConversationID); err != nil {
+		return nil, err
+	}
+	return &protocol.ConversationArchiveResult{ConversationID: params.ConversationID, Status: "archived"}, nil
+}
+
+func (a *localConversationAPI) DeleteConversation(params protocol.ConversationDeleteParams) (*protocol.ConversationDeleteResult, error) {
+	if err := a.manager.DeleteConversation(a.ctx, params.ConversationID); err != nil {
+		return nil, err
+	}
+	return &protocol.ConversationDeleteResult{ConversationID: params.ConversationID, Status: "deleted"}, nil
+}
+
+func (a *localConversationAPI) ListBGShells(params protocol.BGShellListParams) (*protocol.BGShellListResult, error) {
+	worker, ok := a.manager.GetConversation(params.ConversationID)
+	if !ok {
+		return nil, persistence.ErrSessionNotFound
+	}
+	return worker.ListBGShells()
+}
+
+func (a *localConversationAPI) KillBGShell(params protocol.BGShellKillParams) (*protocol.BGShellKillResult, error) {
+	worker, ok := a.manager.GetConversation(params.ConversationID)
+	if !ok {
+		return nil, persistence.ErrSessionNotFound
+	}
+	if !worker.IsController(a.conn) {
+		return nil, errors.New("only the conversation controller may kill background shells")
+	}
+	return worker.KillBGShell(params.JobID)
+}
+
+func (a *localConversationAPI) RespondAskUser(params protocol.AskUserRespondParams) error {
+	worker, ok := a.manager.GetConversation(params.ConversationID)
+	if !ok {
+		return persistence.ErrSessionNotFound
+	}
+	if !worker.IsController(a.conn) {
+		return errors.New("only the conversation controller may respond to ask_user requests")
+	}
+	return worker.RespondAskUser(a.conn, params)
+}
+
+func (a *localConversationAPI) AskUserRequests() <-chan protocol.AskUserRequestNotification {
+	return a.conn.askUsers
 }
 
 func (a *localConversationAPI) RespondConversationPermissionParams(params protocol.PermissionRespondParams) error {
@@ -304,6 +376,20 @@ func (c *localClientConn) SendWithTimeout(msg *protocol.JSONRPCMessage, timeout 
 			return nil
 		case <-timer.C:
 			return errors.New("local conversation permission queue is full")
+		}
+	}
+	if msg.Method == protocol.NotifyAskUserRequested {
+		var request protocol.AskUserRequestNotification
+		if err := json.Unmarshal(msg.Params, &request); err != nil {
+			return err
+		}
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case c.askUsers <- request:
+			return nil
+		case <-timer.C:
+			return errors.New("local conversation ask_user queue is full")
 		}
 	}
 	if msg.Method != protocol.NotifyConversationEvent {
