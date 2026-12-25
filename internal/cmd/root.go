@@ -349,10 +349,17 @@ func setupEngineWithEventHandlerAndSessionID(ctx context.Context, f *cmdutil.Fac
 	if f.Environ != nil {
 		callerEnv = execenv.Filter(f.Environ())
 	}
-	reg := cmdutil.NativeTools(f.Policy, cfg.WorkspaceDir, cfg.MaxOutputChars, callerEnv, memMgr)
+	reg, nativeCleanup, err := cmdutil.NativeToolsWithCleanup(f.Policy, cfg.WorkspaceDir, cfg.MaxOutputChars, callerEnv, memMgr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("initialize native tools: %w", err)
+	}
 
 	// Initialize MCP Client Engine and discover tools
-	cleanupFunc := func() {}
+	cleanupFunc := func() {
+		if nativeCleanup != nil {
+			nativeCleanup()
+		}
+	}
 	wd := cfg.WorkspaceDir
 	if wd == "" {
 		wd, _ = f.WorkDir()
@@ -366,8 +373,12 @@ func setupEngineWithEventHandlerAndSessionID(ctx context.Context, f *cmdutil.Fac
 	if mcpErr == nil && mcpCfg != nil && len(mcpCfg.MCPServers) > 0 {
 		mcpMgr := f.NewClientManager(mcpCfg, callerEnv)
 		_ = mcpMgr.StartAll(ctx)
+		prevCleanup := cleanupFunc
 		cleanupFunc = func() {
 			_ = mcpMgr.Close()
+			if prevCleanup != nil {
+				prevCleanup()
+			}
 		}
 
 		for _, t := range mcpMgr.Tools() {
@@ -505,6 +516,9 @@ func setupEngineWithEventHandlerAndSessionID(ctx context.Context, f *cmdutil.Fac
 	}
 	if hookRunner != nil {
 		engineOpts = append(engineOpts, agent.WithHookRunner(hookRunner))
+	}
+	if rules, ruleErr := policy.LoadRules(wd); ruleErr == nil {
+		engineOpts = append(engineOpts, agent.WithPermissionRules(&rules))
 	}
 
 	engine := agent.NewEngine(

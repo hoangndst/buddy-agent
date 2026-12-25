@@ -331,6 +331,11 @@ func (sm *SessionManager) attachEngineServices(engine *agent.Engine, workspace s
 			engine.SetHookRunner(runner)
 		}
 	}
+	if engine.PermissionRules() == nil && ws != "" {
+		if rules, err := policy.LoadRules(ws); err == nil {
+			engine.SetPermissionRules(&rules)
+		}
+	}
 }
 
 func (sm *SessionManager) closeStores() {

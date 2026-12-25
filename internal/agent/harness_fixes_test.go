@@ -183,10 +183,10 @@ func TestPermissionRules_EnforcedInParallelReadOnlyBatch(t *testing.T) {
 	if !strings.Contains(results["c1"], "hello world") {
 		t.Fatalf("ok.txt should succeed, got: %q", results["c1"])
 	}
-	if strings.Contains(results["c2"], "topsecret") || !strings.Contains(results["c2"], "blocked by permission rule") {
+	if strings.Contains(results["c2"], "topsecret") || !strings.Contains(results["c2"], "denied by permission rule") {
 		t.Fatalf(".env must be denied, got: %q", results["c2"])
 	}
-	if strings.Contains(results["c3"], "API=xyz") || !strings.Contains(results["c3"], "blocked by permission rule") {
+	if strings.Contains(results["c3"], "API=xyz") || !strings.Contains(results["c3"], "denied by permission rule") {
 		t.Fatalf("secrets/api.key must be denied, got: %q", results["c3"])
 	}
 	if !strings.Contains(results["c4"], "needs approval") {

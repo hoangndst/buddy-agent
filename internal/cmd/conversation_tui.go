@@ -2374,9 +2374,14 @@ func (m *conversationTUI) completionLines() []string {
 }
 
 func (m *conversationTUI) start(prompt string) tea.Cmd {
+	images, attachedNames := extractImageAttachments(m.workspace, prompt)
+	if len(attachedNames) > 0 {
+		m.noticeText = "Attached image: " + strings.Join(attachedNames, ", ")
+	}
 	params := m.startParams
 	params.StartID, params.SubmissionID = newConversationID("start"), newConversationID("submission")
 	params.Prompt = prompt
+	params.Images = images
 	return func() tea.Msg {
 		result, err := m.client.StartConversation(params)
 		if err != nil {
@@ -2529,7 +2534,17 @@ func (m *conversationTUI) submitNextPendingStart() tea.Cmd {
 		return nil
 	}
 	submission := m.pendingStart[0]
-	params := protocol.ConversationSubmitParams{ConversationID: m.conversation, SubmissionID: newConversationID("submission"), Prompt: submission.prompt, Mode: string(submission.mode)}
+	images, attachedNames := extractImageAttachments(m.workspace, submission.prompt)
+	if len(attachedNames) > 0 {
+		m.noticeText = "Attached image: " + strings.Join(attachedNames, ", ")
+	}
+	params := protocol.ConversationSubmitParams{
+		ConversationID: m.conversation,
+		SubmissionID:   newConversationID("submission"),
+		Prompt:         submission.prompt,
+		Mode:           string(submission.mode),
+		Images:         images,
+	}
 	m.pendingStartInFlight = true
 	return func() tea.Msg {
 		result, err := m.client.SubmitConversation(params)

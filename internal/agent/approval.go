@@ -310,7 +310,7 @@ func (e *Engine) authorize(next ToolInterceptor) ToolInterceptor {
 	return func(ctx context.Context, name string, raw json.RawMessage) (bool, json.RawMessage, error) {
 		ruleMatch := e.evaluatePermissionRuleMatch(name, raw)
 		if ruleMatch == ruleMatchDeny {
-			return false, nil, &ToolDeniedError{Reason: "blocked by permission rule"}
+			return false, nil, &ToolDeniedError{Reason: "denied by permission rule"}
 		}
 		if p == (policy.Policy{}) {
 			if ruleMatch == ruleMatchAllow {

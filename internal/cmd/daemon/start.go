@@ -22,6 +22,7 @@ import (
 	core "github.com/hoangndst/buddy-agent/internal/mcp"
 	"github.com/hoangndst/buddy-agent/internal/memory"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
+	"github.com/hoangndst/buddy-agent/internal/policy"
 	"github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
 	"github.com/spf13/cobra"
@@ -276,9 +277,23 @@ func buildEngineForSession(
 	}
 	memMgr := memory.NewManager(wsDir)
 	params.Env = execenv.Filter(params.Env)
-	reg := cmdutil.NativeTools(params.Policy, wsDir, outputLimit, params.Env, memMgr)
+	reg, nativeCleanup, err := cmdutil.NativeToolsWithCleanup(params.Policy, wsDir, outputLimit, params.Env, memMgr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("initialize native tools: %w", err)
+	}
 
 	var cleanups []func()
+	if nativeCleanup != nil {
+		cleanups = append(cleanups, nativeCleanup)
+	}
+	returnCleanups := true
+	defer func() {
+		if returnCleanups {
+			for _, c := range cleanups {
+				c()
+			}
+		}
+	}()
 
 	var mcpCfg *core.Config
 	var mcpErr error
@@ -377,13 +392,7 @@ func buildEngineForSession(
 		workingTailSize = params.WorkingTailSize
 	}
 
-	eng := agent.NewEngine(
-		prov,
-		model,
-		maxSteps,
-		reg,
-		memMgr,
-		emitHandler,
+	engineOpts := []agent.EngineOption{
 		agent.WithExecutionPolicy(params.Policy),
 		agent.WithMaxContextTokens(maxCtx),
 		agent.WithWorkingTailSize(workingTailSize),
@@ -393,6 +402,19 @@ func buildEngineForSession(
 		agent.WithStore(store),
 		agent.WithWorkspaceDir(wsDir),
 		agent.WithSessionIDOverride(sessionID),
+	}
+	if rules, ruleErr := policy.LoadRules(wsDir); ruleErr == nil {
+		engineOpts = append(engineOpts, agent.WithPermissionRules(&rules))
+	}
+
+	eng := agent.NewEngine(
+		prov,
+		model,
+		maxSteps,
+		reg,
+		memMgr,
+		emitHandler,
+		engineOpts...,
 	)
 
 	cleanup := func() {
@@ -401,6 +423,7 @@ func buildEngineForSession(
 		}
 	}
 
+	returnCleanups = false
 	return eng, cleanup, nil
 }
 
