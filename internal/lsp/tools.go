@@ -237,9 +237,9 @@ func (t *DefinitionTool) Execute(ctx context.Context, raw json.RawMessage) (stri
 		targetCol := loc.Range.Start.Character + 1
 		fmt.Fprintf(&sb, "%s:%d:%d\n", displayPath, targetLine, targetCol)
 
-		// Only read code snippets from files strictly inside the workspace.
-		if safeAbs, _, err := resolveWorkspacePath(absWorkspace, targetPath); err == nil {
-			if snippet := readLineSnippet(safeAbs, targetLine, definitionContextLines); snippet != "" {
+		// Only read code snippets from files strictly inside the workspace (via os.OpenRoot).
+		if _, safeRel, err := resolveWorkspacePath(absWorkspace, targetPath); err == nil {
+			if snippet := readLineSnippet(absWorkspace, safeRel, targetLine, definitionContextLines); snippet != "" {
 				sb.WriteString(snippet)
 				sb.WriteString("\n")
 			}
@@ -368,8 +368,8 @@ func (t *ReferencesTool) Execute(ctx context.Context, raw json.RawMessage) (stri
 		targetCol := loc.Range.Start.Character + 1
 
 		preview := ""
-		if safeAbs, _, err := resolveWorkspacePath(absWorkspace, targetPath); err == nil {
-			preview = readSingleLine(safeAbs, targetLine)
+		if _, safeRel, err := resolveWorkspacePath(absWorkspace, targetPath); err == nil {
+			preview = readSingleLine(absWorkspace, safeRel, targetLine)
 		}
 		if preview != "" {
 			fmt.Fprintf(&sb, "%s:%d:%d: %s\n", displayPath, targetLine, targetCol, preview)
@@ -486,12 +486,34 @@ func resolveWorkspacePath(absWorkspace, path string) (string, string, error) {
 		return "", "", fmt.Errorf("access denied: path %q is outside workspace directory", path)
 	}
 
-	if resolved, err := filepath.EvalSymlinks(target); err == nil {
+	resolved, evalErr := filepath.EvalSymlinks(target)
+	if evalErr == nil {
 		resolvedRel, relErr := filepath.Rel(absWorkspace, resolved)
 		if relErr != nil || !filepath.IsLocal(resolvedRel) {
 			return "", "", fmt.Errorf("access denied: path %q resolves outside workspace directory", path)
 		}
 		return resolved, resolvedRel, nil
+	}
+
+	// Reject broken symlinks (whose target may escape the workspace) and any non-ErrNotExist error.
+	if info, lstatErr := os.Lstat(target); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+		return "", "", fmt.Errorf("access denied: symlink %q cannot be resolved within workspace", path)
+	}
+	if !errors.Is(evalErr, os.ErrNotExist) {
+		return "", "", fmt.Errorf("access denied: failed to resolve path %q: %w", path, evalErr)
+	}
+
+	// For a non-existent path, verify its nearest existing ancestor does not escape the workspace via symlink.
+	parent := filepath.Dir(target)
+	for parent != absWorkspace && parent != filepath.Dir(parent) {
+		if resolvedParent, pErr := filepath.EvalSymlinks(parent); pErr == nil {
+			parentRel, relErr := filepath.Rel(absWorkspace, resolvedParent)
+			if relErr != nil || !filepath.IsLocal(parentRel) {
+				return "", "", fmt.Errorf("access denied: parent of %q resolves outside workspace directory", path)
+			}
+			break
+		}
+		parent = filepath.Dir(parent)
 	}
 
 	return target, rel, nil
@@ -504,8 +526,14 @@ func displayWorkspacePath(absWorkspace, path string) string {
 	return path
 }
 
-func readLineSnippet(absFile string, centerLine, contextLines int) string {
-	f, err := os.Open(absFile)
+func readLineSnippet(absWorkspace, relFile string, centerLine, contextLines int) string {
+	root, err := os.OpenRoot(absWorkspace)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = root.Close() }()
+
+	f, err := root.Open(relFile)
 	if err != nil {
 		return ""
 	}
@@ -538,8 +566,14 @@ func readLineSnippet(absFile string, centerLine, contextLines int) string {
 	return strings.TrimRight(sb.String(), "\n")
 }
 
-func readSingleLine(absFile string, targetLine int) string {
-	f, err := os.Open(absFile)
+func readSingleLine(absWorkspace, relFile string, targetLine int) string {
+	root, err := os.OpenRoot(absWorkspace)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = root.Close() }()
+
+	f, err := root.Open(relFile)
 	if err != nil {
 		return ""
 	}

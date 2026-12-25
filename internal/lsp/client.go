@@ -14,6 +14,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/hoangndst/buddy-agent/internal/execenv"
 )
 
 const (
@@ -83,6 +85,7 @@ type Client struct {
 // StartProcess spawns a language server process and attaches a JSON-RPC Client to its stdio.
 func StartProcess(ctx context.Context, command string, args []string, dir string, handler NotificationHandler) (*Client, error) {
 	cmd := exec.Command(command, args...)
+	cmd.Env = execenv.Filter(nil)
 	if dir != "" {
 		cmd.Dir = dir
 	}

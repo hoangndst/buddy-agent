@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -28,6 +29,16 @@ func TestHelperMockLSPProcess(t *testing.T) {
 	}
 	_, _ = fmt.Fprintln(os.Stderr, "mock-lsp-process: starting")
 	runMockServerLoop(os.Stdin, os.Stdout, os.Getenv("BUDDY_TEST_CRASH_ON_HOVER") == "1")
+	os.Exit(0)
+}
+
+// TestHelperEnvCheckLSPProcess verifies that StartProcess strips secret environment variables.
+func TestHelperEnvCheckLSPProcess(t *testing.T) {
+	args := flag.Args()
+	if len(args) == 0 || args[0] != "buddy-lsp-env-check" {
+		return
+	}
+	_, _ = fmt.Fprintf(os.Stderr, "OPENAI_API_KEY=%q\n", os.Getenv("OPENAI_API_KEY"))
 	os.Exit(0)
 }
 
@@ -563,6 +574,10 @@ func TestToolsEndToEndAndWorkspaceConfinement(t *testing.T) {
 	escapeLink := filepath.Join(ws, "escape.go")
 	_ = os.Symlink(outsideFile, escapeLink)
 
+	// Broken symlink inside workspace pointing outside workspace must also be blocked.
+	brokenEscapeLink := filepath.Join(ws, "broken_escape.go")
+	_ = os.Symlink(filepath.Join(outside, "nonexistent.go"), brokenEscapeLink)
+
 	mgr := NewManager(ManagerConfig{
 		IdleTimeout:    -1,
 		DiagnosticWait: 500 * time.Millisecond,
@@ -639,8 +654,8 @@ func TestToolsEndToEndAndWorkspaceConfinement(t *testing.T) {
 		t.Fatalf("unexpected hover output: %q", hoverOut)
 	}
 
-	// 5. Workspace confinement checks (path traversal, absolute outside path, symlink escape)
-	badPaths := []string{"../secret.go", outsideFile, "escape.go"}
+	// 5. Workspace confinement checks (path traversal, absolute outside path, symlink escape, broken symlink escape)
+	badPaths := []string{"../secret.go", outsideFile, "escape.go", "broken_escape.go"}
 	for _, bad := range badPaths {
 		args, _ := json.Marshal(map[string]any{"file": bad, "line": 1, "character": 1})
 		if _, err := NewHoverTool(mgr, ws).Execute(ctx, args); err == nil {
@@ -650,5 +665,38 @@ func TestToolsEndToEndAndWorkspaceConfinement(t *testing.T) {
 		if _, err := NewDiagnosticsTool(mgr, ws).Execute(ctx, diagArgs); err == nil {
 			t.Fatalf("expected diagnostics workspace confinement error for %q, got nil", bad)
 		}
+	}
+}
+
+func TestStartProcessFiltersSecretEnvVars(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "sk-secret-must-not-leak")
+	ws := t.TempDir()
+
+	client, err := StartProcess(
+		context.Background(),
+		os.Args[0],
+		[]string{"-test.run=^TestHelperEnvCheckLSPProcess$", "--", "buddy-lsp-env-check"},
+		ws,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("StartProcess failed: %v", err)
+	}
+	defer func() { _ = client.Shutdown(context.Background()) }()
+
+	select {
+	case <-client.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for env-check helper process")
+	}
+	// Ensure stderr capture finishes draining.
+	_ = client.Shutdown(context.Background())
+
+	stderr := client.Stderr()
+	if strings.Contains(stderr, "sk-secret-must-not-leak") {
+		t.Fatalf("secret env var leaked into LSP server process: %q", stderr)
+	}
+	if !strings.Contains(stderr, `OPENAI_API_KEY=""`) {
+		t.Fatalf("expected OPENAI_API_KEY to be empty in child env, got stderr: %q", stderr)
 	}
 }
