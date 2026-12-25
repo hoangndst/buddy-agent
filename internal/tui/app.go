@@ -138,6 +138,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.String() == "ctrl+e" && m.HasQueuedPrompts {
 			return m, EmitAction(Action{Kind: ActionOpenQueuedPicker})
 		}
+		if msg.String() == "ctrl+g" {
+			return m, EmitAction(Action{Kind: ActionOpenSessions})
+		}
+		if msg.String() == "ctrl+t" {
+			m.toggleReasoningBlocks()
+			return m, nil
+		}
 		if msg.String() == "ctrl+o" {
 			m.toggleActivityGroups()
 			return m, nil
@@ -335,7 +342,7 @@ func (m *Model) CurrentOutputPage() *OutputPage { return m.inspection.Output }
 func (m *Model) selectActivity(delta int) {
 	activities := make([]string, 0)
 	for _, block := range m.Transcript.Blocks {
-		if block.Kind == BlockActivityGroup {
+		if block.Kind == BlockActivityGroup || (block.Kind == BlockAssistantMessage && block.Role == "reasoning") {
 			activities = append(activities, block.ID)
 			continue
 		}
@@ -463,6 +470,28 @@ func (m *Model) activateSelectedActivity() tea.Cmd {
 		return nil
 	}
 	return nil
+}
+
+func (m *Model) toggleReasoningBlocks() {
+	allExpanded := true
+	found := false
+	for _, block := range m.Transcript.Blocks {
+		if block.Kind == BlockAssistantMessage && block.Role == "reasoning" {
+			found = true
+			if block.Collapsed {
+				allExpanded = false
+				break
+			}
+		}
+	}
+	if !found {
+		return
+	}
+	for index := range m.Transcript.Blocks {
+		if m.Transcript.Blocks[index].Kind == BlockAssistantMessage && m.Transcript.Blocks[index].Role == "reasoning" {
+			m.Transcript.Update(index, func(block *TranscriptBlock) { block.Collapsed = allExpanded }, m.Width)
+		}
+	}
 }
 
 func (m *Model) toggleActivityGroups() {
@@ -646,7 +675,31 @@ func (m *Model) reduce(event Event) tea.Cmd {
 			m.Transcript.Append(TranscriptBlock{ID: m.newBlockID(), TurnID: event.TurnID, Kind: BlockAssistantMessage, Role: "assistant", Header: "Buddy", Body: content, CreatedAt: at, Activity: event.Activity}, m.Width)
 		}
 	case EventReasoning:
-		// Reasoning events are model-internal; show progress through public activity instead.
+		if strings.TrimSpace(event.Text) == "" {
+			return nil
+		}
+		if n := len(m.Transcript.Blocks); n > 0 {
+			last := m.Transcript.Blocks[n-1]
+			if last.Kind == BlockAssistantMessage && last.Role == "reasoning" && (event.TurnID == "" || last.TurnID == event.TurnID) {
+				m.Transcript.Update(n-1, func(block *TranscriptBlock) {
+					if block.Body != "" && !strings.HasSuffix(block.Body, "\n") {
+						block.Body += "\n"
+					}
+					block.Body += event.Text
+				}, m.Width)
+				return nil
+			}
+		}
+		m.Transcript.Append(TranscriptBlock{
+			ID:        m.newBlockID(),
+			TurnID:    event.TurnID,
+			Kind:      BlockAssistantMessage,
+			Role:      "reasoning",
+			Header:    "Thinking…",
+			Body:      event.Text,
+			Collapsed: true,
+			CreatedAt: at,
+		}, m.Width)
 	case EventActivityStarted:
 		if event.Activity == nil {
 			return nil

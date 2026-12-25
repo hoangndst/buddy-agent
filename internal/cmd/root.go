@@ -14,7 +14,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
 	"github.com/hoangndst/buddy-agent/internal/agent"
 	"github.com/hoangndst/buddy-agent/internal/agent/provider"
 	"github.com/hoangndst/buddy-agent/internal/client"
@@ -35,12 +35,22 @@ import (
 )
 
 var (
-	thoughtStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("246")).Italic(true)
-	toolStyle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("214"))
-	resultStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
-	doneStyle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("42"))
-	errStyle     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("196"))
+	thoughtStyle = lipgloss.NewStyle()
+	toolStyle    = lipgloss.NewStyle()
+	resultStyle  = lipgloss.NewStyle()
+	doneStyle    = lipgloss.NewStyle()
+	errStyle     = lipgloss.NewStyle()
 )
+
+func init() {
+	if isInteractive(os.Stdout) && os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb" {
+		thoughtStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("246")).Italic(true)
+		toolStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("214"))
+		resultStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+		doneStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("42"))
+		errStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("196"))
+	}
+}
 
 // NewRootCmd constructs the primary buddy-agent root command tree.
 func NewRootCmd(source *cmdutil.Factory) *cobra.Command {

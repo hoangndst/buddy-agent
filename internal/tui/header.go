@@ -8,12 +8,15 @@ import (
 
 // Header contains display metadata for the conversation header.
 type Header struct {
-	Width     int
-	Model     string
-	Workspace string
-	GitBranch string
-	State     string
-	Standard  bool
+	Width              int
+	Model              string
+	Workspace          string
+	GitBranch          string
+	State              string
+	Standard           bool
+	ContextTokensUsed  int
+	ContextTokensLimit int
+	PlanMode           bool
 }
 
 // RenderHeader formats the compact or standard conversation header.

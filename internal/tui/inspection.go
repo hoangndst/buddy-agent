@@ -238,6 +238,7 @@ func styleDiffLine(fullLine, visible string) string {
 	if os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
 		return visible
 	}
+	t := currentTheme()
 	switch {
 	case strings.HasPrefix(fullLine, "diff --git "),
 		strings.HasPrefix(fullLine, "index "),
@@ -248,11 +249,11 @@ func styleDiffLine(fullLine, visible string) string {
 		strings.HasPrefix(fullLine, "rename "):
 		return lipgloss.NewStyle().Bold(true).Render(visible)
 	case strings.HasPrefix(fullLine, "@@"):
-		return lipgloss.NewStyle().Foreground(ThemeColor("#0E7490", "#67E8F9")).Render(visible)
+		return lipgloss.NewStyle().Foreground(pairColor(t.DiffHunk)).Render(visible)
 	case strings.HasPrefix(fullLine, "+"):
-		return lipgloss.NewStyle().Foreground(ThemeColor("#23744D", "#78C79D")).Render(visible)
+		return lipgloss.NewStyle().Foreground(pairColor(t.DiffAdd)).Render(visible)
 	case strings.HasPrefix(fullLine, "-"):
-		return lipgloss.NewStyle().Foreground(ThemeColor("#B42336", "#FF8088")).Render(visible)
+		return lipgloss.NewStyle().Foreground(pairColor(t.DiffDel)).Render(visible)
 	default:
 		return visible
 	}

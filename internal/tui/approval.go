@@ -227,7 +227,33 @@ func (m *ApprovalModal) View(request ApprovalRequest, width, height int) string 
 	}
 	rows = append(rows, row(title, panel.Bold(true)))
 	preview := approvalPreview(request)
-	if lipgloss.Width(preview) > width-2 && extra > 0 {
+	if isDiffTool(request.Tool) {
+		if diff := synthesizeToolDiff(request.Tool, request.ArgumentsJSON); diff != "" && extra > 1 {
+			diffLines := strings.Split(diff, "\n")
+			maxLines := min(maxDiffPreviewLines, extra)
+			truncated := len(diffLines) > maxLines
+			if truncated && maxLines > 1 {
+				maxLines--
+			}
+			limit := min(len(diffLines), maxLines)
+			rows = append(rows, row(preview, panel))
+			for _, line := range diffLines[:limit] {
+				clean := safeLine(line)
+				visible := ansi.Truncate("  "+clean, width, "…")
+				rows = append(rows, styleDiffLine(clean, visible))
+				extra--
+			}
+			if truncated && extra > 0 {
+				rows = append(rows, mutedStyle.Render(ansi.Truncate("  … press 4 to inspect full diff", width, "…")))
+				extra--
+			}
+		} else if lipgloss.Width(preview) > width-2 && extra > 0 {
+			rows = append(rows, row(preview, panel), row("… press 4 to inspect", panel.Bold(true)))
+			extra--
+		} else {
+			rows = append(rows, panel.Render(ansi.Truncate("  "+preview, width, "… [4 inspect]")))
+		}
+	} else if lipgloss.Width(preview) > width-2 && extra > 0 {
 		rows = append(rows, row(preview, panel), row("… press 4 to inspect", panel.Bold(true)))
 		extra--
 	} else {

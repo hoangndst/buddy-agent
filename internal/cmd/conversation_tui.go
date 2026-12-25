@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -78,6 +79,16 @@ type conversationTUI struct {
 	shimmerPending          bool
 	shimmerStart            time.Time
 	interruptOnStart        bool
+	planMode                bool
+}
+
+type shellCommandResultMsg struct {
+	blockID  string
+	command  string
+	output   string
+	exitCode int
+	elapsed  time.Duration
+	err      error
 }
 
 type linkOpenedMsg struct {
@@ -279,6 +290,12 @@ func runConversationTUIWithAPI(ctx context.Context, f *cmdutil.Factory, api conv
 		{Name: "/copy", Description: "Copy the transcript"},
 		{Name: "/copy-last", Description: "Copy the latest response"},
 		{Name: "/diff", Description: "Review working-tree changes"},
+		{Name: "/theme", Description: "Switch color theme", ArgsHint: "[name]"},
+		{Name: "/context", Description: "Show context and session breakdown"},
+		{Name: "/compact", Description: "Request context compaction"},
+		{Name: "/model", Description: "Show or switch active model", ArgsHint: "[name]"},
+		{Name: "/plan", Description: "Toggle read-only plan mode"},
+		{Name: "/sessions", Description: "Open workspace and session switcher"},
 	} {
 		m.ui.Composer.Commands.Register(command)
 	}
@@ -707,6 +724,8 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.workspace == m.workspace {
 			m.gitBranch = msg.branch
 		}
+	case shellCommandResultMsg:
+		return m, m.handleShellCommandResult(msg)
 	case tui.FlushMsg:
 		_, cmd := m.ui.Update(msg)
 		m.syncUIRenderState()
@@ -731,6 +750,8 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.submit(msg.Action.Prompt, mode)
 		case tui.ActionOpenQueuedPicker:
 			return m, m.openQueuedPromptPicker()
+		case tui.ActionOpenSessions:
+			return m, m.listWorkspaces(m.nextPickerGeneration())
 		case tui.ActionInterruptTurn:
 			return m, m.interruptTurn()
 		case tui.ActionOpenOutput:
@@ -1133,10 +1154,111 @@ func (m *conversationTUI) handlePromptInput(input string) tea.Cmd {
 	if err := m.ui.Composer.AddHistory(text); err != nil {
 		m.errorText = fmt.Sprintf("save prompt history: %v", err)
 	}
-	if text == "/resume" {
+	if text == "/resume" || text == "/sessions" {
 		return m.listWorkspaces(m.nextPickerGeneration())
 	}
 	m.pickerGeneration++
+	if strings.HasPrefix(text, "!") {
+		shellCmd := strings.TrimSpace(strings.TrimPrefix(text, "!"))
+		if shellCmd == "" {
+			m.errorText = "Usage: !<command>"
+			return nil
+		}
+		return m.runInlineShell(shellCmd)
+	}
+	if text == "/theme" || strings.HasPrefix(text, "/theme ") {
+		name := strings.TrimSpace(strings.TrimPrefix(text, "/theme"))
+		if name == "" {
+			active := tui.ActiveTheme()
+			var b strings.Builder
+			b.WriteString("Available themes:\n")
+			for _, tName := range tui.ThemeNames() {
+				marker := "  "
+				if tName == active {
+					marker = "› "
+				}
+				desc := ""
+				if p, ok := tui.ThemePresetByName(tName); ok && p.Description != "" {
+					desc = " — " + p.Description
+				}
+				fmt.Fprintf(&b, "%s%s%s\n", marker, tName, desc)
+			}
+			m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Themes", Body: strings.TrimSpace(b.String()), CreatedAt: time.Now()})
+			return nil
+		}
+		if !tui.SetTheme(name) {
+			m.errorText = fmt.Sprintf("Unknown theme %q. Choose one of: %s", name, strings.Join(tui.ThemeNames(), ", "))
+			return nil
+		}
+		m.ui.Composer.RefreshTheme()
+		m.ui.Transcript.ClearCache()
+		m.noticeText = fmt.Sprintf("Theme set to %s.", strings.ToLower(name))
+		return nil
+	}
+	if text == "/plan" {
+		m.planMode = !m.planMode
+		if m.planMode {
+			m.noticeText = "Plan mode enabled (read-only indicator)."
+			m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Body: "Plan mode ON — footer shows plan indicator.", CreatedAt: time.Now()})
+		} else {
+			m.noticeText = "Plan mode disabled."
+			m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Body: "Plan mode OFF.", CreatedAt: time.Now()})
+		}
+		return nil
+	}
+	if text == "/model" || strings.HasPrefix(text, "/model ") {
+		target := strings.TrimSpace(strings.TrimPrefix(text, "/model"))
+		if target == "" {
+			model := m.startParams.Model
+			if model == "" {
+				model = "default"
+			}
+			m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Model", Body: fmt.Sprintf("Active model: %s\nUse /model <name> to switch for new conversations.", model), CreatedAt: time.Now()})
+			return nil
+		}
+		m.startParams.Model = target
+		m.ui.Metadata.Model = target
+		m.noticeText = fmt.Sprintf("Model set to %s (applies to new conversations).", target)
+		m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Body: fmt.Sprintf("Switched model to %s (takes effect on new conversations).", target), CreatedAt: time.Now()})
+		return nil
+	}
+	if text == "/context" {
+		used := m.estimatedContextTokens()
+		limit := m.startParams.MaxContextTokens
+		var userCount, assistantCount, toolCount, reasoningCount int
+		for _, b := range m.ui.Transcript.Blocks {
+			switch b.Kind {
+			case BlockUserMessage:
+				userCount++
+			case BlockAssistantMessage:
+				if b.Role == "reasoning" {
+					reasoningCount++
+				} else {
+					assistantCount++
+				}
+			case BlockToolActivity, BlockSubagentActivity:
+				toolCount++
+			}
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "Model: %s\n", fallbackString(m.startParams.Model, "default"))
+		fmt.Fprintf(&b, "Theme: %s\n", tui.ActiveTheme())
+		fmt.Fprintf(&b, "Plan mode: %t\n", m.planMode)
+		if limit > 0 {
+			pct := min(100, max(0, used*100/limit))
+			fmt.Fprintf(&b, "Context usage (est.): ~%d / %d tokens (%d%%)\n", used, limit, pct)
+		} else {
+			fmt.Fprintf(&b, "Context usage (est.): ~%d tokens (limit not configured)\n", used)
+		}
+		fmt.Fprintf(&b, "Transcript blocks: %d user · %d assistant · %d reasoning · %d tools", userCount, assistantCount, reasoningCount, toolCount)
+		m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Context", Body: b.String(), CreatedAt: time.Now()})
+		return nil
+	}
+	if text == "/compact" {
+		m.noticeText = "Compaction requested."
+		m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Body: "Context compaction notice: Buddy compacts history automatically when approaching the context limit.", CreatedAt: time.Now()})
+		return nil
+	}
 	if text == "/status" {
 		body := m.policyView().Status(strconv.QuoteToGraphic(m.startParams.Model), strconv.QuoteToGraphic(m.workspace), m.standalone)
 		if m.outputIncomplete {
@@ -1306,7 +1428,144 @@ func (m *conversationTUI) renderBottom(emergency, standard bool) []string {
 		Queued: queued, Steering: steering, Error: renderedError, Notice: terminalText(m.noticeText),
 		HasError: m.errorText != "", Completion: m.completionLines(), Composer: composer,
 		State: m.state, StatusText: terminalText(m.errorText), Model: terminalText(m.startParams.Model), Workspace: terminalText(m.workspace),
+		ContextTokensUsed: m.estimatedContextTokens(), ContextTokensLimit: m.startParams.MaxContextTokens, PlanMode: m.planMode,
 	})
+}
+
+const (
+	inlineShellTimeout  = 30 * time.Second
+	inlineShellMaxBytes = 16 * 1024
+)
+
+type cappedBuffer struct {
+	mu        sync.Mutex
+	maxBytes  int
+	data      []byte
+	truncated bool
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	remaining := b.maxBytes - len(b.data)
+	if remaining <= 0 {
+		b.truncated = true
+		return len(p), nil
+	}
+	if len(p) > remaining {
+		b.data = append(b.data, p[:remaining]...)
+		b.truncated = true
+	} else {
+		b.data = append(b.data, p...)
+	}
+	return len(p), nil
+}
+
+func (b *cappedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	text := string(b.data)
+	if b.truncated {
+		text += "\n… (output truncated at 16 KiB)"
+	}
+	return text
+}
+
+func (m *conversationTUI) runInlineShell(command string) tea.Cmd {
+	blockID := newConversationID("shell")
+	workspace := m.workspace
+	startedAt := time.Now()
+	m.appendBlock(TranscriptBlock{
+		ID:        blockID,
+		Kind:      BlockToolActivity,
+		Role:      "tool",
+		Header:    "Running !" + command,
+		CreatedAt: startedAt,
+		Activity:  &tui.Activity{Tool: "shell", Summary: command, StartedAt: startedAt},
+	})
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(m.ctx, inlineShellTimeout)
+		defer cancel()
+		var cmd *exec.Cmd
+		if runtime.GOOS == "windows" {
+			cmd = exec.CommandContext(ctx, "cmd", "/C", command)
+		} else {
+			cmd = exec.CommandContext(ctx, "sh", "-c", command)
+		}
+		if workspace != "" {
+			cmd.Dir = workspace
+		}
+		cmd.Env = execenv.Filter(os.Environ())
+		cmd.WaitDelay = 500 * time.Millisecond
+		buf := &cappedBuffer{maxBytes: inlineShellMaxBytes}
+		cmd.Stdout = buf
+		cmd.Stderr = buf
+		err := cmd.Run()
+		elapsed := time.Since(startedAt)
+		exitCode := 0
+		if err != nil {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				exitCode = exitErr.ExitCode()
+				err = nil
+			} else {
+				exitCode = -1
+			}
+		}
+		return shellCommandResultMsg{
+			blockID:  blockID,
+			command:  command,
+			output:   strings.TrimRight(buf.String(), "\n"),
+			exitCode: exitCode,
+			elapsed:  elapsed,
+			err:      err,
+		}
+	}
+}
+
+func (m *conversationTUI) handleShellCommandResult(msg shellCommandResultMsg) tea.Cmd {
+	body := msg.output
+	if msg.err != nil {
+		if body != "" {
+			body += "\n"
+		}
+		body += "error: " + msg.err.Error()
+	}
+	exitCode := msg.exitCode
+	mark := "Done"
+	if exitCode != 0 {
+		mark = "Failed"
+	}
+	if idx := m.ui.Transcript.Index(msg.blockID); idx >= 0 {
+		m.ui.Transcript.Update(idx, func(block *TranscriptBlock) {
+			block.Header = fmt.Sprintf("%s !%s", mark, msg.command)
+			block.Body = body
+			block.Completed = true
+			block.Collapsed = len(body) > 1200
+			if block.Activity != nil {
+				block.Activity.Elapsed = msg.elapsed
+				block.Activity.ExitCode = &exitCode
+			}
+		}, m.ui.Width)
+	}
+	return nil
+}
+
+func (m *conversationTUI) estimatedContextTokens() int {
+	m.ensureUIModel()
+	chars := 0
+	for _, b := range m.ui.Transcript.Blocks {
+		chars += len(b.Body)
+	}
+	chars += len(m.ui.StreamingText())
+	return chars / 4
+}
+
+func fallbackString(val, fallback string) string {
+	if strings.TrimSpace(val) == "" {
+		return fallback
+	}
+	return val
 }
 
 func (m *conversationTUI) completionLines() []string {
