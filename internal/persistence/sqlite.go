@@ -491,6 +491,23 @@ func (s *SQLiteStore) Migrate(ctx context.Context) error {
 		}
 	}
 
+	if currentVersion < 9 {
+		tx, err := s.writerDB.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin migration 009: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		if err := ensureColumnTx(ctx, tx, "sessions", "title", "TEXT NOT NULL DEFAULT ''"); err != nil {
+			return fmt.Errorf("apply migration 009 (sessions.title): %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit migration 009: %w", err)
+		}
+		if _, err := s.writerDB.ExecContext(ctx, "PRAGMA user_version = 9;"); err != nil {
+			return fmt.Errorf("bump PRAGMA user_version to 9: %w", err)
+		}
+	}
+
 	return nil
 }
 
@@ -560,11 +577,11 @@ func (s *SQLiteStore) CreateSession(ctx context.Context, session *SessionRecord)
 
 	query := `
 	INSERT INTO sessions (
-		id, created_at, updated_at, status, task, model, working_dir,
+		id, created_at, updated_at, status, task, title, model, working_dir,
 		max_steps, total_steps, prompt_tokens, completion_tokens, reasoning_tokens,
 		cache_read_tokens, cache_write_tokens, total_tokens, error_message,
 		parent_session_id, role, depth, interaction_kind
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`
 
 	errMsg := ""
@@ -573,6 +590,8 @@ func (s *SQLiteStore) CreateSession(ctx context.Context, session *SessionRecord)
 	}
 	redactedTask := RedactSecrets(session.Task)
 	session.Task = redactedTask
+	redactedTitle := RedactSecrets(session.Title)
+	session.Title = redactedTitle
 
 	role := session.Role
 	if role == "" {
@@ -599,6 +618,7 @@ func (s *SQLiteStore) CreateSession(ctx context.Context, session *SessionRecord)
 		session.UpdatedAt.UTC(),
 		string(session.Status),
 		redactedTask,
+		redactedTitle,
 		session.Model,
 		session.WorkingDir,
 		session.MaxSteps,
@@ -683,18 +703,19 @@ func (s *SQLiteStore) CreateConversation(ctx context.Context, request *Conversat
 		session.UpdatedAt = session.CreatedAt
 	}
 	redactedTask := RedactSecrets(session.Task)
+	redactedTitle := RedactSecrets(session.Title)
 	var parentID sql.NullString
 	if session.ParentSessionID != nil && *session.ParentSessionID != "" {
 		parentID = sql.NullString{String: *session.ParentSessionID, Valid: true}
 	}
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO sessions (
-			id, created_at, updated_at, status, task, model, working_dir,
+			id, created_at, updated_at, status, task, title, model, working_dir,
 			max_steps, total_steps, prompt_tokens, completion_tokens, reasoning_tokens,
 			cache_read_tokens, cache_write_tokens, total_tokens, error_message,
 			parent_session_id, role, depth, interaction_kind, history_revision
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1);
-	`, session.ID, session.CreatedAt.UTC(), session.UpdatedAt.UTC(), string(session.Status), redactedTask,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1);
+	`, session.ID, session.CreatedAt.UTC(), session.UpdatedAt.UTC(), string(session.Status), redactedTask, redactedTitle,
 		session.Model, session.WorkingDir, session.MaxSteps, session.TotalSteps,
 		session.TokenUsage.PromptTokens, session.TokenUsage.CompletionTokens, session.TokenUsage.ReasoningTokens,
 		session.TokenUsage.CacheReadTokens, session.TokenUsage.CacheWriteTokens,
@@ -1298,7 +1319,7 @@ func (s *SQLiteStore) ListConversations(ctx context.Context, workingDir string, 
 		limit = 20
 	}
 	rows, err := s.readerDB.QueryContext(ctx, `
-		SELECT id, created_at, updated_at, status, task, model, working_dir, max_steps, total_steps,
+		SELECT id, created_at, updated_at, status, task, title, model, working_dir, max_steps, total_steps,
 		       prompt_tokens, completion_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, total_tokens, error_message,
 		       parent_session_id, role, depth, interaction_kind
 		FROM sessions WHERE working_dir = ? AND depth = 0 AND interaction_kind = ?
@@ -1504,7 +1525,7 @@ func (s *SQLiteStore) GetSession(ctx context.Context, idOrPrefix string) (*Sessi
 	}
 
 	query := `
-	SELECT id, created_at, updated_at, status, task, model, working_dir, max_steps, total_steps,
+	SELECT id, created_at, updated_at, status, task, title, model, working_dir, max_steps, total_steps,
 	       prompt_tokens, completion_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, total_tokens, error_message,
 	       parent_session_id, role, depth, interaction_kind
 	FROM sessions
@@ -1555,7 +1576,7 @@ func (s *SQLiteStore) GetSession(ctx context.Context, idOrPrefix string) (*Sessi
 // GetLatestResumableSession fetches the most recent interrupted, failed, or running root session in workingDir.
 func (s *SQLiteStore) GetLatestResumableSession(ctx context.Context, workingDir string) (*SessionRecord, error) {
 	query := `
-	SELECT id, created_at, updated_at, status, task, model, working_dir, max_steps, total_steps,
+	SELECT id, created_at, updated_at, status, task, title, model, working_dir, max_steps, total_steps,
 	       prompt_tokens, completion_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, total_tokens, error_message,
 	       parent_session_id, role, depth, interaction_kind
 	FROM sessions
@@ -1582,7 +1603,7 @@ func (s *SQLiteStore) ListSessions(ctx context.Context, workingDir string, limit
 	}
 
 	query := `
-	SELECT id, created_at, updated_at, status, task, model, working_dir, max_steps, total_steps,
+	SELECT id, created_at, updated_at, status, task, title, model, working_dir, max_steps, total_steps,
 	       prompt_tokens, completion_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, total_tokens, error_message,
 	       parent_session_id, role, depth, interaction_kind
 	FROM sessions
@@ -1615,7 +1636,7 @@ func (s *SQLiteStore) ListAllSessions(ctx context.Context, workingDir string, li
 	}
 
 	query := `
-	SELECT id, created_at, updated_at, status, task, model, working_dir, max_steps, total_steps,
+	SELECT id, created_at, updated_at, status, task, title, model, working_dir, max_steps, total_steps,
 	       prompt_tokens, completion_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, total_tokens, error_message,
 	       parent_session_id, role, depth, interaction_kind
 	FROM sessions
@@ -1644,7 +1665,7 @@ func (s *SQLiteStore) ListAllSessions(ctx context.Context, workingDir string, li
 // GetChildSessions returns all child sessions belonging to the specified parent session ID ordered by created_at ASC.
 func (s *SQLiteStore) GetChildSessions(ctx context.Context, parentID string) ([]*SessionRecord, error) {
 	query := `
-	SELECT id, created_at, updated_at, status, task, model, working_dir, max_steps, total_steps,
+	SELECT id, created_at, updated_at, status, task, title, model, working_dir, max_steps, total_steps,
 	       prompt_tokens, completion_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, total_tokens, error_message,
 	       parent_session_id, role, depth, interaction_kind
 	FROM sessions
@@ -1746,6 +1767,124 @@ func (s *SQLiteStore) UpdateSessionStatus(
 	)
 	if err != nil {
 		return fmt.Errorf("failed to update session status for %s: %w", id, err)
+	}
+	return nil
+}
+
+// UpdateConversationTitle updates the user-facing title of a session or conversation.
+func (s *SQLiteStore) UpdateConversationTitle(ctx context.Context, id, title string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	trimmedID := strings.TrimSpace(id)
+	if trimmedID == "" {
+		return ErrSessionNotFound
+	}
+	redactedTitle := RedactSecrets(strings.TrimSpace(title))
+	res, err := s.writerDB.ExecContext(ctx,
+		`UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?;`,
+		redactedTitle, time.Now().UTC(), trimmedID,
+	)
+	if err != nil {
+		return fmt.Errorf("failed to update conversation title for %s: %w", trimmedID, err)
+	}
+	affected, err := res.RowsAffected()
+	if err == nil && affected == 0 {
+		return ErrSessionNotFound
+	}
+	return nil
+}
+
+// UpdateConversationModel updates the stored model name for a session or conversation.
+func (s *SQLiteStore) UpdateConversationModel(ctx context.Context, id, model string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	trimmedID := strings.TrimSpace(id)
+	if trimmedID == "" {
+		return ErrSessionNotFound
+	}
+	res, err := s.writerDB.ExecContext(ctx,
+		`UPDATE sessions SET model = ?, updated_at = ? WHERE id = ?;`,
+		strings.TrimSpace(model), time.Now().UTC(), trimmedID,
+	)
+	if err != nil {
+		return fmt.Errorf("failed to update conversation model for %s: %w", trimmedID, err)
+	}
+	affected, err := res.RowsAffected()
+	if err == nil && affected == 0 {
+		return ErrSessionNotFound
+	}
+	return nil
+}
+
+// ArchiveConversation marks a session or conversation as archived.
+func (s *SQLiteStore) ArchiveConversation(ctx context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	trimmedID := strings.TrimSpace(id)
+	if trimmedID == "" {
+		return ErrSessionNotFound
+	}
+	res, err := s.writerDB.ExecContext(ctx,
+		`UPDATE sessions SET status = ?, updated_at = ? WHERE id = ?;`,
+		string(StatusArchived), time.Now().UTC(), trimmedID,
+	)
+	if err != nil {
+		return fmt.Errorf("failed to archive conversation %s: %w", trimmedID, err)
+	}
+	affected, err := res.RowsAffected()
+	if err == nil && affected == 0 {
+		return ErrSessionNotFound
+	}
+	return nil
+}
+
+// DeleteConversation atomically deletes a conversation/session and all its associated records.
+func (s *SQLiteStore) DeleteConversation(ctx context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	trimmedID := strings.TrimSpace(id)
+	if trimmedID == "" {
+		return ErrSessionNotFound
+	}
+
+	tx, err := s.writerDB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin delete conversation transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmts := []struct {
+		query string
+		label string
+	}{
+		{query: `DELETE FROM turns WHERE session_id = ?;`, label: "turns"},
+		{query: `DELETE FROM conversation_turns WHERE conversation_id = ?;`, label: "conversation_turns"},
+		{query: `DELETE FROM conversation_submissions WHERE conversation_id = ?;`, label: "conversation_submissions"},
+		{query: `DELETE FROM episodic_snapshots WHERE session_id = ?;`, label: "episodic_snapshots"},
+		{query: `DELETE FROM conversation_provider_profiles WHERE conversation_id = ?;`, label: "conversation_provider_profiles"},
+		{query: `DELETE FROM conversation_starts WHERE conversation_id = ?;`, label: "conversation_starts"},
+	}
+	for _, stmt := range stmts {
+		if _, err := tx.ExecContext(ctx, stmt.query, trimmedID); err != nil {
+			return fmt.Errorf("failed to delete %s for %s: %w", stmt.label, trimmedID, err)
+		}
+	}
+
+	res, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?;`, trimmedID)
+	if err != nil {
+		return fmt.Errorf("failed to delete session %s: %w", trimmedID, err)
+	}
+	affected, err := res.RowsAffected()
+	if err == nil && affected == 0 {
+		return ErrSessionNotFound
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit delete conversation %s: %w", trimmedID, err)
 	}
 	return nil
 }
@@ -2104,6 +2243,7 @@ func scanSession(scanner interface{ Scan(...interface{}) error }) (*SessionRecor
 		&sess.UpdatedAt,
 		&status,
 		&sess.Task,
+		&sess.Title,
 		&sess.Model,
 		&sess.WorkingDir,
 		&sess.MaxSteps,

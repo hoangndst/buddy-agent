@@ -241,6 +241,7 @@ type Engine struct {
 	customCompClient         bool
 	model                    string
 	planMode                 atomic.Bool
+	acceptEdits              atomic.Bool
 	activeSession            *history.Session
 	activeSessionID          string
 	reasoningEffort          string
@@ -481,6 +482,65 @@ func (e *Engine) PlanMode() bool {
 	return e.planMode.Load()
 }
 
+// SetAcceptEdits enables or disables auto-approval of workspace edit tools
+// (edit_file, write_file, apply_patch) while keeping bash and other tools gated.
+func (e *Engine) SetAcceptEdits(enabled bool) {
+	e.acceptEdits.Store(enabled)
+}
+
+// AcceptEdits reports whether workspace edit auto-approval is currently active.
+func (e *Engine) AcceptEdits() bool {
+	return e.acceptEdits.Load()
+}
+
+// SideQuestion answers a brief ephemeral question using a snapshot of the current
+// conversation context without mutating history.Session or SQLite persistence.
+func (e *Engine) SideQuestion(ctx context.Context, question string) (string, error) {
+	q := strings.TrimSpace(question)
+	if q == "" {
+		return "", errors.New("question cannot be empty")
+	}
+	e.stateMu.RLock()
+	session := e.activeSession
+	prov := e.provider
+	model := e.model
+	effort := e.reasoningEffort
+	maxCtx := e.maxContextTokens
+	isLocal := e.isLocal
+	e.stateMu.RUnlock()
+
+	if prov == nil {
+		return "", errors.New("no model provider configured for side question")
+	}
+
+	var msgs []openai.ChatCompletionMessageParamUnion
+	if session != nil {
+		compiled := session.CompileMessages()
+		msgs = make([]openai.ChatCompletionMessageParamUnion, len(compiled), len(compiled)+1)
+		copy(msgs, compiled)
+		maxCtx = session.MaxContextTokens()
+	} else if sysPrompt, err := e.currentSystemPrompt(); err == nil && sysPrompt != "" {
+		msgs = append(msgs, openai.SystemMessage(sysPrompt))
+	}
+	msgs = append(msgs, openai.UserMessage(
+		"[Ephemeral /btw side question — answer concisely in plain text without calling any tools or modifying any state.]\n\n"+q,
+	))
+
+	req := provider.GenerateRequest{
+		Model:           model,
+		Messages:        msgs,
+		Tools:           nil,
+		ReasoningEffort: effort,
+		IsLocal:         isLocal,
+		LocalNumCtx:     maxCtx,
+	}
+	resp, err := e.callProviderNonStreamingWithRetry(ctx, req)
+	if err != nil {
+		return "", fmt.Errorf("side question failed: %w", err)
+	}
+	return strings.TrimSpace(resp.Content), nil
+}
+
 // SetActiveSession binds the active history session and session ID for mid-conversation control APIs.
 func (e *Engine) SetActiveSession(sessionID string, session *history.Session) {
 	e.stateMu.Lock()
@@ -611,6 +671,12 @@ func estimateCompiledMessageTokens(msg openai.ChatCompletionMessageParamUnion) i
 // ForceCompact triggers immediate compaction on the active history session
 // and persists the updated episodic snapshot if a store is configured.
 func (e *Engine) ForceCompact(ctx context.Context) (beforeTokens, afterTokens int, err error) {
+	return e.ForceCompactWithInstructions(ctx, "")
+}
+
+// ForceCompactWithInstructions triggers immediate compaction on the active history session
+// with optional focus instructions and persists the updated episodic snapshot if a store is configured.
+func (e *Engine) ForceCompactWithInstructions(ctx context.Context, instructions string) (beforeTokens, afterTokens int, err error) {
 	e.stateMu.RLock()
 	session := e.activeSession
 	sessionID := e.activeSessionID
@@ -623,18 +689,32 @@ func (e *Engine) ForceCompact(ctx context.Context) (beforeTokens, afterTokens in
 	}
 
 	beforeTokens = session.CurrentTokens()
+	if e.hookRunner != nil && e.depth == 0 {
+		_ = e.hookRunner.Run(ctx, hooks.EventPreCompact, hooks.Payload{
+			Event:     hooks.EventPreCompact,
+			SessionID: sessionID,
+			Cwd:       e.workspaceDir,
+			Extra: map[string]any{
+				"before_tokens": beforeTokens,
+				"instructions":  strings.TrimSpace(instructions),
+				"trigger":       "manual",
+			},
+		})
+	}
 	e.eventHandler(Event{Type: EventCompactionStart, Timestamp: time.Now()})
 
-	err = session.ForceCompaction(ctx, compClient, model)
+	err = session.ForceCompactionWithInstructions(ctx, compClient, model, instructions)
 	afterTokens = session.CurrentTokens()
 	if err != nil {
 		if errors.Is(err, history.ErrContextExhausted) {
 			e.eventHandler(Event{Type: EventContextExhausted, Timestamp: time.Now(), Error: err})
+			e.emitNotification(ctx, sessionID, fmt.Sprintf("Context exhausted during compaction: %v", err))
 		}
 		return beforeTokens, afterTokens, err
 	}
 
 	e.eventHandler(Event{Type: EventCompactionDone, Timestamp: time.Now()})
+	e.emitNotification(ctx, sessionID, fmt.Sprintf("Compacted context from %d to %d tokens", beforeTokens, afterTokens))
 	if e.store != nil && sessionID != "" && session.EpisodicNarrative() != "" {
 		narrative, trackerJSON, currentTokens := session.ExtractSnapshot()
 		snapRec := &persistence.SnapshotRecord{
@@ -771,6 +851,19 @@ func (e *Engine) Run(ctx context.Context, task string) (string, error) {
 			Cwd:       e.workspaceDir,
 			Prompt:    task,
 		})
+		defer func() {
+			status := string(persistence.StatusFailed)
+			if e.lastExecutionResult != nil && e.lastExecutionResult.Status != "" {
+				status = string(e.lastExecutionResult.Status)
+			}
+			_ = e.hookRunner.Run(context.WithoutCancel(ctx), hooks.EventSessionEnd, hooks.Payload{
+				Event:     hooks.EventSessionEnd,
+				SessionID: sessionID,
+				Cwd:       e.workspaceDir,
+				Prompt:    task,
+				Extra:     map[string]any{"status": status},
+			})
+		}()
 		promptRes := e.hookRunner.Run(ctx, hooks.EventUserPromptSubmit, hooks.Payload{
 			Event:     hooks.EventUserPromptSubmit,
 			SessionID: sessionID,
@@ -1147,6 +1240,8 @@ func (e *Engine) executeLoop(
 					usage.PromptTokens += cUsage.PromptTokens
 					usage.CompletionTokens += cUsage.CompletionTokens
 					usage.ReasoningTokens += cUsage.ReasoningTokens
+					usage.CacheReadTokens += cUsage.CacheReadTokens
+					usage.CacheWriteTokens += cUsage.CacheWriteTokens
 					usage.TotalTokens += cUsage.TotalTokens
 				}
 			}
@@ -1218,6 +1313,8 @@ func (e *Engine) executeLoop(
 				cumulativeUsage.PromptTokens += resp.Usage.PromptTokens
 				cumulativeUsage.CompletionTokens += resp.Usage.CompletionTokens
 				cumulativeUsage.ReasoningTokens += resp.Usage.ReasoningTokens
+				cumulativeUsage.CacheReadTokens += resp.Usage.CacheReadTokens
+				cumulativeUsage.CacheWriteTokens += resp.Usage.CacheWriteTokens
 				cumulativeUsage.TotalTokens += resp.Usage.TotalTokens
 				e.addSessionUsage(resp.Usage)
 				genResp = resp
@@ -1254,6 +1351,7 @@ func (e *Engine) executeLoop(
 				Content:  fmt.Sprintf("Context limit exceeded; ratcheting down and forcing compaction (retry %d/%d)", retry+1, maxTurnRetries),
 				Error:    err,
 			})
+			e.emitNotification(ctx, sessionID, fmt.Sprintf("Context limit exceeded; compacting and retrying (%d/%d)", retry+1, maxTurnRetries))
 
 			if err := session.DownscaleWatermark(targetTokens); err != nil {
 				if errors.Is(err, history.ErrContextExhausted) {
@@ -1326,6 +1424,8 @@ func (e *Engine) executeLoop(
 						PromptTokens:     genResp.Usage.PromptTokens,
 						CompletionTokens: genResp.Usage.CompletionTokens,
 						ReasoningTokens:  genResp.Usage.ReasoningTokens,
+						CacheReadTokens:  genResp.Usage.CacheReadTokens,
+						CacheWriteTokens: genResp.Usage.CacheWriteTokens,
 						TotalTokens:      genResp.Usage.TotalTokens,
 					},
 					DurationMs: time.Since(stepStartTime).Milliseconds(),
@@ -1358,6 +1458,15 @@ func (e *Engine) executeLoop(
 			}
 			if e.store != nil && sessionID != "" {
 				_ = e.store.UpdateSessionStatus(ctx, sessionID, persistence.StatusCompleted, step, getBillingUsage(), "")
+			}
+			if e.hookRunner != nil && e.depth == 0 {
+				_ = e.hookRunner.Run(ctx, hooks.EventStop, hooks.Payload{
+					Event:     hooks.EventStop,
+					SessionID: sessionID,
+					Cwd:       e.workspaceDir,
+					Prompt:    lastUserPrompt(session),
+					Extra:     map[string]any{"step": step, "status": string(persistence.StatusCompleted)},
+				})
 			}
 			e.lastExecutionResult = &ExecutionResult{
 				SessionID:     sessionID,
@@ -1503,6 +1612,15 @@ func (e *Engine) executeLoop(
 									}
 									if parseToolExitCode(res) != 0 {
 										postPayload.ToolError = res
+										_ = e.hookRunner.Run(toolCtx, hooks.EventPostToolUseFailure, hooks.Payload{
+											Event:      hooks.EventPostToolUseFailure,
+											SessionID:  sessionID,
+											Cwd:        e.workspaceDir,
+											ToolName:   tc.Name,
+											ToolInput:  rawArgs,
+											ToolOutput: res,
+											ToolError:  res,
+										})
 									}
 									if postRes := e.hookRunner.Run(toolCtx, hooks.EventPostToolUse, postPayload); postRes.Blocked && postRes.Feedback != "" {
 										res = fmt.Sprintf("%s\n[PostToolUse hook feedback]: %s", res, postRes.Feedback)
@@ -1562,23 +1680,41 @@ func (e *Engine) executeLoop(
 			if e.PlanMode() && toolExists && !isPlanModeAllowedTool(tool) {
 				blockedByPlanMode = true
 			} else if e.toolInterceptor != nil && toolExists {
-				allow, modifiedArgs, err := e.toolInterceptor(ctx, tc.Name, args)
-				if err != nil && !errors.As(err, &denied) {
-					toolAuthorizationErr = fmt.Errorf("authorize tool %s: %w", tc.Name, err)
-					genResp.ToolCalls = genResp.ToolCalls[:i]
-					break
+				if e.hookRunner != nil {
+					permRes := e.hookRunner.Run(ctx, hooks.EventPermissionRequest, hooks.Payload{
+						Event:     hooks.EventPermissionRequest,
+						SessionID: sessionID,
+						Cwd:       e.workspaceDir,
+						ToolName:  tc.Name,
+						ToolInput: args,
+					})
+					if permRes.Blocked {
+						reason := strings.TrimSpace(permRes.Feedback)
+						if reason == "" {
+							reason = "blocked by PermissionRequest hook"
+						}
+						denied = &ToolDeniedError{Reason: reason}
+					}
 				}
-				if denied == nil && !allow {
-					denied = &ToolDeniedError{Reason: "denied by user"}
-				}
-				if denied == nil && len(modifiedArgs) > 0 {
-					if !json.Valid(modifiedArgs) {
-						toolAuthorizationErr = fmt.Errorf("authorize tool %s: modified arguments are not valid JSON", tc.Name)
+				if denied == nil {
+					allow, modifiedArgs, err := e.toolInterceptor(ctx, tc.Name, args)
+					if err != nil && !errors.As(err, &denied) {
+						toolAuthorizationErr = fmt.Errorf("authorize tool %s: %w", tc.Name, err)
 						genResp.ToolCalls = genResp.ToolCalls[:i]
 						break
 					}
-					args = modifiedArgs
-					tc.Arguments = string(modifiedArgs)
+					if denied == nil && !allow {
+						denied = &ToolDeniedError{Reason: "denied by user"}
+					}
+					if denied == nil && len(modifiedArgs) > 0 {
+						if !json.Valid(modifiedArgs) {
+							toolAuthorizationErr = fmt.Errorf("authorize tool %s: modified arguments are not valid JSON", tc.Name)
+							genResp.ToolCalls = genResp.ToolCalls[:i]
+							break
+						}
+						args = modifiedArgs
+						tc.Arguments = string(modifiedArgs)
+					}
 				}
 			}
 			// An approval may race cancellation, including a child deadline.
@@ -1643,6 +1779,15 @@ func (e *Engine) executeLoop(
 						}
 						if parseToolExitCode(result) != 0 {
 							postPayload.ToolError = result
+							_ = e.hookRunner.Run(toolCtx, hooks.EventPostToolUseFailure, hooks.Payload{
+								Event:      hooks.EventPostToolUseFailure,
+								SessionID:  sessionID,
+								Cwd:        e.workspaceDir,
+								ToolName:   tc.Name,
+								ToolInput:  args,
+								ToolOutput: result,
+								ToolError:  result,
+							})
 						}
 						if postRes := e.hookRunner.Run(toolCtx, hooks.EventPostToolUse, postPayload); postRes.Blocked && postRes.Feedback != "" {
 							result = fmt.Sprintf("%s\n[PostToolUse hook feedback]: %s", result, postRes.Feedback)
@@ -1734,6 +1879,8 @@ func (e *Engine) executeLoop(
 					PromptTokens:     genResp.Usage.PromptTokens,
 					CompletionTokens: genResp.Usage.CompletionTokens,
 					ReasoningTokens:  genResp.Usage.ReasoningTokens,
+					CacheReadTokens:  genResp.Usage.CacheReadTokens,
+					CacheWriteTokens: genResp.Usage.CacheWriteTokens,
 					TotalTokens:      genResp.Usage.TotalTokens,
 				},
 				DurationMs: time.Since(stepStartTime).Milliseconds(),
@@ -1773,12 +1920,24 @@ func (e *Engine) executeLoop(
 		// Watermark check: execute staged micro-pruning or macro-distillation
 		preTokens := session.CurrentTokens()
 		if preTokens >= int(float64(session.MaxContextTokens())*0.70) {
+			if e.hookRunner != nil && e.depth == 0 {
+				_ = e.hookRunner.Run(ctx, hooks.EventPreCompact, hooks.Payload{
+					Event:     hooks.EventPreCompact,
+					SessionID: sessionID,
+					Cwd:       e.workspaceDir,
+					Extra: map[string]any{
+						"before_tokens": preTokens,
+						"trigger":       "auto",
+					},
+				})
+			}
 			e.eventHandler(Event{Type: EventCompactionStart, Step: step, Timestamp: time.Now()})
 		}
 		_, wmModel, wmCompClient := e.currentProviderAndModel()
 		if err := session.EnsureWatermarks(ctx, wmCompClient, wmModel); err != nil {
 			if errors.Is(err, history.ErrContextExhausted) {
 				e.eventHandler(Event{Type: EventContextExhausted, Step: step, Error: err})
+				e.emitNotification(ctx, sessionID, fmt.Sprintf("Context exhausted: %v", err))
 				if e.store != nil && sessionID != "" {
 					_ = e.store.UpdateSessionStatus(ctx, sessionID, persistence.StatusFailed, step, getBillingUsage(), err.Error())
 				}
@@ -1795,6 +1954,7 @@ func (e *Engine) executeLoop(
 		}
 		if session.CurrentTokens() < preTokens {
 			e.eventHandler(Event{Type: EventCompactionDone, Step: step, Timestamp: time.Now()})
+			e.emitNotification(ctx, sessionID, fmt.Sprintf("Auto-compacted context from %d to %d tokens", preTokens, session.CurrentTokens()))
 			if e.store != nil && sessionID != "" && session.EpisodicNarrative() != "" {
 				narrative, trackerJSON, currentTokens := session.ExtractSnapshot()
 				snapRec := &persistence.SnapshotRecord{
@@ -1835,6 +1995,8 @@ func (e *Engine) executeLoop(
 			cumulativeUsage.PromptTokens += synthResp.Usage.PromptTokens
 			cumulativeUsage.CompletionTokens += synthResp.Usage.CompletionTokens
 			cumulativeUsage.ReasoningTokens += synthResp.Usage.ReasoningTokens
+			cumulativeUsage.CacheReadTokens += synthResp.Usage.CacheReadTokens
+			cumulativeUsage.CacheWriteTokens += synthResp.Usage.CacheWriteTokens
 			cumulativeUsage.TotalTokens += synthResp.Usage.TotalTokens
 			e.addSessionUsage(synthResp.Usage)
 
@@ -1850,6 +2012,8 @@ func (e *Engine) executeLoop(
 						PromptTokens:     synthResp.Usage.PromptTokens,
 						CompletionTokens: synthResp.Usage.CompletionTokens,
 						ReasoningTokens:  synthResp.Usage.ReasoningTokens,
+						CacheReadTokens:  synthResp.Usage.CacheReadTokens,
+						CacheWriteTokens: synthResp.Usage.CacheWriteTokens,
 						TotalTokens:      synthResp.Usage.TotalTokens,
 					},
 					DurationMs: 0,
@@ -2132,6 +2296,19 @@ func lastUserPrompt(session *history.Session) string {
 		}
 	}
 	return ""
+}
+
+func (e *Engine) emitNotification(ctx context.Context, sessionID, message string) {
+	if e.hookRunner == nil || e.depth != 0 {
+		return
+	}
+	_ = e.hookRunner.Run(ctx, hooks.EventNotification, hooks.Payload{
+		Event:     hooks.EventNotification,
+		SessionID: sessionID,
+		Cwd:       e.workspaceDir,
+		Prompt:    message,
+		Extra:     map[string]any{"message": message},
+	})
 }
 
 func generateSessionID() string {

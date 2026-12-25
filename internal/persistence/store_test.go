@@ -34,8 +34,8 @@ func TestMigrationRunner(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to query user_version: %v", err)
 	}
-	if version != 8 {
-		t.Errorf("expected user_version 8, got %d", version)
+	if version != 9 {
+		t.Errorf("expected user_version 9, got %d", version)
 	}
 }
 
@@ -110,8 +110,8 @@ func TestMigration003BackfillsExistingSessionsAsTasks(t *testing.T) {
 				t.Fatalf("expected legacy row kind %q, got %q", InteractionTask, kind)
 			}
 			var gotVersion int
-			if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&gotVersion); err != nil || gotVersion != 8 {
-				t.Fatalf("expected schema version 8, got %d (err=%v)", gotVersion, err)
+			if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&gotVersion); err != nil || gotVersion != 9 {
+				t.Fatalf("expected schema version 9, got %d (err=%v)", gotVersion, err)
 			}
 		})
 	}

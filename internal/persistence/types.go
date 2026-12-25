@@ -41,6 +41,8 @@ const (
 	StatusFailed SessionStatus = "failed"
 	// StatusInterrupted indicates the session was gracefully trapped during interruption (SIGINT, SIGTERM, or cancellation).
 	StatusInterrupted SessionStatus = "interrupted"
+	// StatusArchived indicates the conversation/session has been archived by the user.
+	StatusArchived SessionStatus = "archived"
 )
 
 // InteractionKind distinguishes legacy one-shot task executions from M9 conversations.
@@ -103,6 +105,7 @@ type SessionRecord struct {
 	UpdatedAt       time.Time       `json:"updated_at"`
 	Status          SessionStatus   `json:"status"`
 	Task            string          `json:"task"`
+	Title           string          `json:"title,omitempty"`
 	Model           string          `json:"model"`
 	WorkingDir      string          `json:"working_dir"`
 	MaxSteps        int             `json:"max_steps"`
@@ -280,6 +283,10 @@ type Store interface {
 	GetChildSessions(ctx context.Context, parentID string) ([]*SessionRecord, error)
 	IncrementSessionTokens(ctx context.Context, sessionID string, usage TokenUsage) error
 	UpdateSessionStatus(ctx context.Context, id string, status SessionStatus, steps int, usage TokenUsage, errMsg string) error
+	UpdateConversationTitle(ctx context.Context, id, title string) error
+	UpdateConversationModel(ctx context.Context, id, model string) error
+	ArchiveConversation(ctx context.Context, id string) error
+	DeleteConversation(ctx context.Context, id string) error
 	PruneSessions(ctx context.Context, olderThan time.Duration, keepMax int) (int64, error)
 
 	// Turns

@@ -20,14 +20,27 @@ import (
 const statsSessionLimit = 10000
 
 type statsAggregate struct {
-	sessions        int
-	turns           int64
-	inputTokens     int64
-	outputTokens    int64
-	reasoningTokens int64
-	totalTokens     int64
-	estimatedCost   float64
-	hasUnknownModel bool
+	sessions         int
+	turns            int64
+	inputTokens      int64
+	outputTokens     int64
+	reasoningTokens  int64
+	cacheReadTokens  int64
+	cacheWriteTokens int64
+	totalTokens      int64
+	estimatedCost    float64
+	hasUnknownModel  bool
+}
+
+func (a statsAggregate) cacheHitRate() float64 {
+	if a.cacheReadTokens <= 0 {
+		return 0
+	}
+	denom := a.cacheReadTokens + a.inputTokens
+	if denom <= 0 {
+		return 0
+	}
+	return float64(a.cacheReadTokens) / float64(denom)
 }
 
 type modelStats struct {
@@ -79,9 +92,11 @@ func NewStatsCmd(f *cmdutil.Factory) *cobra.Command {
 				}
 
 				bd, known := cost.EstimateCost(modelKey, cost.TokenUsage{
-					InputTokens:     s.TokenUsage.PromptTokens,
-					OutputTokens:    s.TokenUsage.CompletionTokens,
-					ReasoningTokens: s.TokenUsage.ReasoningTokens,
+					InputTokens:      s.TokenUsage.PromptTokens,
+					OutputTokens:     s.TokenUsage.CompletionTokens,
+					CacheReadTokens:  s.TokenUsage.CacheReadTokens,
+					CacheWriteTokens: s.TokenUsage.CacheWriteTokens,
+					ReasoningTokens:  s.TokenUsage.ReasoningTokens,
 				})
 
 				total.sessions++
@@ -89,6 +104,8 @@ func NewStatsCmd(f *cmdutil.Factory) *cobra.Command {
 				total.inputTokens += s.TokenUsage.PromptTokens
 				total.outputTokens += s.TokenUsage.CompletionTokens
 				total.reasoningTokens += s.TokenUsage.ReasoningTokens
+				total.cacheReadTokens += s.TokenUsage.CacheReadTokens
+				total.cacheWriteTokens += s.TokenUsage.CacheWriteTokens
 				total.totalTokens += sessTotal
 				total.estimatedCost += bd.TotalUSD
 				if !known && sessTotal > 0 {
@@ -105,6 +122,8 @@ func NewStatsCmd(f *cmdutil.Factory) *cobra.Command {
 				ms.inputTokens += s.TokenUsage.PromptTokens
 				ms.outputTokens += s.TokenUsage.CompletionTokens
 				ms.reasoningTokens += s.TokenUsage.ReasoningTokens
+				ms.cacheReadTokens += s.TokenUsage.CacheReadTokens
+				ms.cacheWriteTokens += s.TokenUsage.CacheWriteTokens
 				ms.totalTokens += sessTotal
 				ms.estimatedCost += bd.TotalUSD
 				if !known && sessTotal > 0 {
@@ -140,6 +159,11 @@ func NewStatsCmd(f *cmdutil.Factory) *cobra.Command {
 			if total.reasoningTokens > 0 {
 				_, _ = fmt.Fprintf(w, "  Reasoning tokens:\t%d\n", total.reasoningTokens)
 			}
+			if total.cacheReadTokens > 0 || total.cacheWriteTokens > 0 {
+				_, _ = fmt.Fprintf(w, "  Cache read tokens:\t%d\n", total.cacheReadTokens)
+				_, _ = fmt.Fprintf(w, "  Cache write tokens:\t%d\n", total.cacheWriteTokens)
+				_, _ = fmt.Fprintf(w, "  Cache hit rate:\t%.1f%%\n", total.cacheHitRate()*100)
+			}
 			_, _ = fmt.Fprintf(w, "  Total tokens:\t%d\n", total.totalTokens)
 			costLabel := fmt.Sprintf("$%.4f", total.estimatedCost)
 			if total.hasUnknownModel {
@@ -167,18 +191,25 @@ func NewStatsCmd(f *cmdutil.Factory) *cobra.Command {
 
 				_, _ = fmt.Fprintln(out)
 				mw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-				_, _ = fmt.Fprintln(mw, "MODEL\tSESSIONS\tTURNS\tINPUT\tOUTPUT\tEST. COST")
+				_, _ = fmt.Fprintln(mw, "MODEL\tSESSIONS\tTURNS\tINPUT\tOUTPUT\tCACHE READ\tCACHE WRITE\tCACHE HIT\tEST. COST")
 				for _, ms := range models {
 					mCost := fmt.Sprintf("$%.4f", ms.estimatedCost)
 					if ms.hasUnknownModel && ms.estimatedCost == 0 {
 						mCost = "n/a"
 					}
-					_, _ = fmt.Fprintf(mw, "%s\t%d\t%d\t%d\t%d\t%s\n",
+					hitStr := "-"
+					if ms.cacheReadTokens > 0 {
+						hitStr = fmt.Sprintf("%.1f%%", ms.cacheHitRate()*100)
+					}
+					_, _ = fmt.Fprintf(mw, "%s\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%s\n",
 						ms.model,
 						ms.sessions,
 						ms.turns,
 						ms.inputTokens,
 						ms.outputTokens,
+						ms.cacheReadTokens,
+						ms.cacheWriteTokens,
+						hitStr,
 						mCost,
 					)
 				}
@@ -319,6 +350,46 @@ func readSessionsReadOnly(ctx context.Context, dbPath string) []*persistence.Ses
 		return nil
 	}
 
+	hasCacheRead := sqliteTableHasColumn(ctx, db, "sessions", "cache_read_tokens")
+	hasCacheWrite := sqliteTableHasColumn(ctx, db, "sessions", "cache_write_tokens")
+
+	if hasCacheRead && hasCacheWrite {
+		rows, err := db.QueryContext(ctx, `
+			SELECT id, updated_at, model, working_dir, total_steps,
+			       prompt_tokens, completion_tokens, reasoning_tokens,
+			       cache_read_tokens, cache_write_tokens, total_tokens
+			FROM sessions
+			ORDER BY updated_at DESC
+			LIMIT ?;
+		`, statsSessionLimit)
+		if err != nil {
+			return nil
+		}
+		defer func() { _ = rows.Close() }()
+
+		var out []*persistence.SessionRecord
+		for rows.Next() {
+			var s persistence.SessionRecord
+			if err := rows.Scan(
+				&s.ID,
+				&s.UpdatedAt,
+				&s.Model,
+				&s.WorkingDir,
+				&s.TotalSteps,
+				&s.TokenUsage.PromptTokens,
+				&s.TokenUsage.CompletionTokens,
+				&s.TokenUsage.ReasoningTokens,
+				&s.TokenUsage.CacheReadTokens,
+				&s.TokenUsage.CacheWriteTokens,
+				&s.TokenUsage.TotalTokens,
+			); err != nil {
+				continue
+			}
+			out = append(out, &s)
+		}
+		return out
+	}
+
 	rows, err := db.QueryContext(ctx, `
 		SELECT id, updated_at, model, working_dir, total_steps,
 		       prompt_tokens, completion_tokens, reasoning_tokens, total_tokens
@@ -350,4 +421,29 @@ func readSessionsReadOnly(ctx context.Context, dbPath string) []*persistence.Ses
 		out = append(out, &s)
 	}
 	return out
+}
+
+func sqliteTableHasColumn(ctx context.Context, db *sql.DB, table, column string) bool {
+	rows, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s);", table))
+	if err != nil {
+		return false
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			colType    string
+			notNull    int
+			defaultVal sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &defaultVal, &pk); err != nil {
+			continue
+		}
+		if name == column {
+			return true
+		}
+	}
+	return false
 }

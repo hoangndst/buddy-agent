@@ -497,6 +497,8 @@ func (t *InvokeSubagentTool) Execute(ctx context.Context, argsJSON json.RawMessa
 		t.childUsage.PromptTokens += execResult.TokenUsage.PromptTokens
 		t.childUsage.CompletionTokens += execResult.TokenUsage.CompletionTokens
 		t.childUsage.ReasoningTokens += execResult.TokenUsage.ReasoningTokens
+		t.childUsage.CacheReadTokens += execResult.TokenUsage.CacheReadTokens
+		t.childUsage.CacheWriteTokens += execResult.TokenUsage.CacheWriteTokens
 		t.childUsage.TotalTokens += execResult.TokenUsage.TotalTokens
 		t.mu.Unlock()
 

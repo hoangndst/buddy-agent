@@ -44,6 +44,75 @@ func seedSession(t *testing.T, store persistence.Store, id, workDir, model strin
 	}
 }
 
+func TestStatsCmdDisplaysCacheTokensAndHitRate(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, ".buddy", "history.db")
+	store, err := persistence.NewSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	sess := &persistence.SessionRecord{
+		ID:              "s-cache",
+		CreatedAt:       now,
+		UpdatedAt:       now,
+		Status:          persistence.StatusCompleted,
+		Task:            "cache test",
+		Model:           "claude-sonnet-4",
+		WorkingDir:      tmp,
+		MaxSteps:        10,
+		TotalSteps:      4,
+		InteractionKind: persistence.InteractionConversation,
+		TokenUsage: persistence.TokenUsage{
+			PromptTokens:     100000,
+			CompletionTokens: 10000,
+			CacheReadTokens:  400000,
+			CacheWriteTokens: 50000,
+			TotalTokens:      110000,
+		},
+	}
+	if err := store.CreateSession(ctx, sess); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	_ = store.Close()
+
+	// Exercise the read-only DB path (f.Store == nil).
+	var out bytes.Buffer
+	f := &cmdutil.Factory{
+		IOStreams: &cmdutil.IOStreams{Out: &out, ErrOut: &out},
+		ConfigLoader: func() (*config.Config, error) {
+			return &config.Config{WorkspaceDir: tmp, DBPath: dbPath}, nil
+		},
+	}
+
+	cmd := NewStatsCmd(f)
+	cmd.SetArgs([]string{"--models"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	got := out.String()
+	// 400k / (400k + 100k) = 80.0%
+	// Cost: 0.1*3 + 0.01*15 + 0.4*0.3 + 0.05*3.75 = 0.30 + 0.15 + 0.12 + 0.1875 = $0.7575
+	for _, want := range []string{
+		"Cache read tokens:",
+		"400000",
+		"Cache write tokens:",
+		"50000",
+		"Cache hit rate:",
+		"80.0%",
+		"CACHE READ",
+		"CACHE WRITE",
+		"CACHE HIT",
+		"$0.7575",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("stats output missing %q:\n%s", want, got)
+		}
+	}
+}
+
 func TestStatsCmdEmptyWorkspace(t *testing.T) {
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, ".buddy", "history.db")
