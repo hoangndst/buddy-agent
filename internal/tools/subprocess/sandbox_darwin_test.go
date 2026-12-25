@@ -135,6 +135,12 @@ func TestBuildDarwinSeatbeltProfile_WorkspaceWriteNetworkEnabled(t *testing.T) {
 	if count := strings.Count(profile, `(subpath "/Users/dev/project")`); count != 2 {
 		t.Errorf("expected workspace subpath twice in workspace-write profile, got %d\nprofile:\n%s", count, profile)
 	}
+	// Temp directories appear in both file-read* and file-write* so bash heredocs/readbacks work.
+	for _, tmpDir := range []string{`(subpath "/private/tmp")`, `(subpath "/private/var/folders")`} {
+		if count := strings.Count(profile, tmpDir); count != 2 {
+			t.Errorf("expected %s twice (read+write) in workspace-write profile, got %d\nprofile:\n%s", tmpDir, count, profile)
+		}
+	}
 }
 
 func TestBuildDarwinSeatbeltProfile_FullAccessNetworkDisabled(t *testing.T) {

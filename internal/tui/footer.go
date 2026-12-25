@@ -32,6 +32,9 @@ type Footer struct {
 	ContextTokensUsed          int
 	ContextTokensLimit         int
 	PlanMode                   bool
+	ReasoningEffort            string
+	CostUSD                    float64
+	TokensPerSec               float64
 	Todos                      []TodoItem
 }
 
@@ -147,6 +150,23 @@ func statusLine(f Footer) string {
 	if f.PlanMode {
 		extras = append(extras, lipgloss.NewStyle().Bold(true).Foreground(pairColor(t.DiffHunk)).Render("plan"))
 		extraWidth += 3 + ansi.StringWidth("plan")
+	}
+	if effort := strings.TrimSpace(f.ReasoningEffort); effort != "" {
+		extras = append(extras, mutedStyle.Render(effort))
+		extraWidth += 3 + ansi.StringWidth(effort)
+	}
+	if f.TokensPerSec > 0 {
+		tpsLabel := fmt.Sprintf("%.0f t/s", f.TokensPerSec)
+		extras = append(extras, mutedStyle.Render(tpsLabel))
+		extraWidth += 3 + ansi.StringWidth(tpsLabel)
+	}
+	if f.CostUSD > 0 {
+		costLabel := fmt.Sprintf("$%.4f", f.CostUSD)
+		if f.CostUSD >= 0.01 {
+			costLabel = fmt.Sprintf("$%.2f", f.CostUSD)
+		}
+		extras = append(extras, mutedStyle.Render(costLabel))
+		extraWidth += 3 + ansi.StringWidth(costLabel)
 	}
 	if f.ContextTokensLimit > 0 {
 		pct := min(100, max(0, f.ContextTokensUsed*100/f.ContextTokensLimit))

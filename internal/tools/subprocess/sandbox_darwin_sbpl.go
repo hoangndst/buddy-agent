@@ -67,6 +67,10 @@ func BuildDarwinSeatbeltProfile(workspace string, p policy.Policy) (string, erro
 	case "read-only":
 		// No workspace or temp directory writes permitted.
 	case "workspace-write":
+		b.WriteString("(allow file-read*\n")
+		b.WriteString("  (subpath \"/private/tmp\")\n")
+		b.WriteString("  (subpath \"/private/var/folders\")\n")
+		b.WriteString(")\n")
 		b.WriteString("(allow file-write*\n")
 		fmt.Fprintf(&b, "  (subpath %s)\n", ws)
 		b.WriteString("  (subpath \"/private/tmp\")\n")

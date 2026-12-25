@@ -88,6 +88,16 @@ type conversationTUI struct {
 	rewindMode              string
 	lastEscAt               time.Time
 	customCommands          map[string]ext.CustomCommand
+	reasoningEffort         string
+	estimatedCostUSD        float64
+	tokensPerSec            float64
+	streamStartAt           time.Time
+	streamChars             int
+	lastClickAt             time.Time
+	lastClickRow            int
+	lastClickCol            int
+	clickCount              int
+	pendingMultiClickCopy   bool
 }
 
 type shellCommandResultMsg struct {
@@ -191,12 +201,13 @@ type conversationCompactMsg struct {
 
 type conversationContextMsg struct {
 	result *protocol.ConversationContextResult
+	mode   string // "", "usage", "cost", or "silent"
 	err    error
 }
 
 type conversationConfigUpdatedMsg struct {
 	result *protocol.ConversationSetConfigResult
-	kind   string // "plan" or "model"
+	kind   string // "plan", "model", or "effort"
 	err    error
 }
 
@@ -375,9 +386,13 @@ func runConversationTUIWithAPI(ctx context.Context, f *cmdutil.Factory, api conv
 		{Name: "/diff", Description: "Review working-tree changes"},
 		{Name: "/theme", Description: "Switch color theme", ArgsHint: "[name]"},
 		{Name: "/context", Description: "Show context and session breakdown"},
+		{Name: "/usage", Description: "Show token usage, cache hit rate, and estimated cost"},
+		{Name: "/cost", Description: "Show estimated session cost and token telemetry"},
 		{Name: "/compact", Description: "Request context compaction"},
 		{Name: "/model", Description: "Show or switch active model", ArgsHint: "[name]"},
+		{Name: "/effort", Description: "Show or set reasoning effort", ArgsHint: "[none|low|medium|high]"},
 		{Name: "/plan", Description: "Toggle read-only plan mode"},
+		{Name: "/export", Description: "Export transcript to Markdown file", ArgsHint: "[file.md]"},
 		{Name: "/rewind", Description: "Rewind files/context to a checkpoint", ArgsHint: "[code|chat|both]"},
 		{Name: "/fork", Description: "Fork the current conversation into a new branch"},
 		{Name: "/sessions", Description: "Open workspace and session switcher"},
@@ -764,16 +779,66 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case tea.MouseClickMsg:
-		if msg.Button == tea.MouseLeft && m.ui.BeginTranscriptSelection(msg.Y, msg.X) {
-			return m, nil
+		if msg.Button == tea.MouseLeft {
+			now := time.Now()
+			dy := msg.Y - m.lastClickRow
+			dx := msg.X - m.lastClickCol
+			if dy < 0 {
+				dy = -dy
+			}
+			if dx < 0 {
+				dx = -dx
+			}
+			if now.Sub(m.lastClickAt) <= 450*time.Millisecond && dy == 0 && dx <= 1 {
+				m.clickCount++
+				if m.clickCount > 3 {
+					m.clickCount = 1
+				}
+			} else {
+				m.clickCount = 1
+			}
+			m.lastClickAt = now
+			m.lastClickRow = msg.Y
+			m.lastClickCol = msg.X
+			m.pendingMultiClickCopy = false
+
+			if m.clickCount == 2 {
+				if _, ok := m.ui.SelectWordAt(msg.Y, msg.X); ok {
+					m.pendingMultiClickCopy = true
+					return m, nil
+				}
+			} else if m.clickCount == 3 {
+				if _, ok := m.ui.SelectLineAt(msg.Y); ok {
+					m.pendingMultiClickCopy = true
+					return m, nil
+				}
+			}
+			if m.ui.BeginTranscriptSelection(msg.Y, msg.X) {
+				return m, nil
+			}
 		}
 		_, cmd := m.ui.Update(msg)
 		return m, cmd
 
 	case tea.MouseMotionMsg:
+		if m.pendingMultiClickCopy {
+			return m, nil
+		}
 		m.ui.MoveTranscriptSelection(msg.Y, msg.X)
 		return m, nil
 	case tea.MouseReleaseMsg:
+		if m.pendingMultiClickCopy {
+			m.pendingMultiClickCopy = false
+			selected := m.ui.SelectedText()
+			m.ui.ClearTranscriptSelection()
+			if selected != "" {
+				m.lastTranscriptSelection = selected
+				m.noticeText = "Copied selection."
+				m.copyNoticeUntil = time.Now().Add(2 * time.Second)
+				return m, tea.SetClipboard(selected)
+			}
+			return m, nil
+		}
 		if !m.ui.TranscriptSelectionInProgress() {
 			return m, nil
 		}
@@ -835,7 +900,9 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case conversationContextMsg:
 		if msg.err != nil {
-			m.errorText = "Context breakdown failed: " + msg.err.Error()
+			if msg.mode != "silent" {
+				m.errorText = "Context breakdown failed: " + msg.err.Error()
+			}
 			return m, nil
 		}
 		if msg.result != nil {
@@ -845,8 +912,20 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.startParams.Model = r.Model
 				m.ui.Metadata.Model = r.Model
 			}
+			m.reasoningEffort = r.ReasoningEffort
+			m.estimatedCostUSD = r.EstimatedCostUSD
+			if msg.mode == "silent" {
+				return m, nil
+			}
+			if msg.mode == "usage" || msg.mode == "cost" {
+				m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Usage", Body: formatUsageSummary(r), CreatedAt: time.Now()})
+				return m, nil
+			}
 			var b strings.Builder
 			fmt.Fprintf(&b, "Model: %s\n", fallbackString(r.Model, "default"))
+			if r.ReasoningEffort != "" {
+				fmt.Fprintf(&b, "Reasoning effort: %s\n", r.ReasoningEffort)
+			}
 			fmt.Fprintf(&b, "Theme: %s\n", tui.ActiveTheme())
 			fmt.Fprintf(&b, "Plan mode: %t\n", r.PlanMode)
 			if r.MaxContextTokens > 0 {
@@ -855,6 +934,9 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				fmt.Fprintf(&b, "Context usage: %d tokens\n", r.TotalTokens)
 			}
 			fmt.Fprintf(&b, "Breakdown: system %d · episodic %d · working tail %d tokens", r.SystemTokens, r.EpisodicTokens, r.WorkingTailTokens)
+			if r.InputTokens > 0 || r.OutputTokens > 0 || r.CacheReadTokens > 0 || r.EstimatedCostUSD > 0 {
+				fmt.Fprintf(&b, "\n%s", formatUsageSummary(r))
+			}
 			m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Context", Body: b.String(), CreatedAt: time.Now()})
 		}
 		return m, nil
@@ -869,6 +951,7 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.startParams.Model = msg.result.Model
 				m.ui.Metadata.Model = msg.result.Model
 			}
+			m.reasoningEffort = msg.result.ReasoningEffort
 			switch msg.kind {
 			case "plan":
 				if msg.result.PlanMode {
@@ -881,6 +964,13 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "model":
 				m.noticeText = fmt.Sprintf("Model switched to %s.", msg.result.Model)
 				m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Body: fmt.Sprintf("Active model switched to %s.", msg.result.Model), CreatedAt: time.Now()})
+			case "effort":
+				label := msg.result.ReasoningEffort
+				if label == "" {
+					label = "default"
+				}
+				m.noticeText = fmt.Sprintf("Reasoning effort set to %s.", label)
+				m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Effort", Body: fmt.Sprintf("Reasoning effort set to %s.", label), CreatedAt: time.Now()})
 			}
 		}
 		return m, nil
@@ -1172,8 +1262,20 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !ok {
 			return m, m.watchEvent()
 		}
+		if event.Kind == tui.EventAssistantDelta {
+			if m.streamStartAt.IsZero() {
+				m.streamStartAt = time.Now()
+				m.streamChars = 0
+			}
+			m.streamChars += len(event.Text)
+			if elapsed := time.Since(m.streamStartAt).Seconds(); elapsed >= 0.2 && m.streamChars > 0 {
+				m.tokensPerSec = (float64(m.streamChars) / 4.0) / elapsed
+			}
+		}
 		if event.Kind == tui.EventTurnFinished || event.Kind == tui.EventFailure {
 			m.state = "idle"
+			m.streamStartAt = time.Time{}
+			m.streamChars = 0
 		}
 		if event.Kind == tui.EventFailure {
 			m.errorText = event.Text
@@ -1181,7 +1283,17 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		_, renderCmd := m.ui.Update(event)
 		m.syncUIRenderState()
 		if event.Kind == tui.EventTurnFinished || event.Kind == tui.EventFailure {
-			return m, tea.Batch(renderCmd, m.syncConversation())
+			cmds := []tea.Cmd{renderCmd, m.syncConversation()}
+			if m.conversation != "" {
+				if reader, ok := m.client.(conversationContextReader); ok {
+					convID := m.conversation
+					cmds = append(cmds, func() tea.Msg {
+						res, err := reader.ConversationContext(protocol.ConversationContextParams{ConversationID: convID})
+						return conversationContextMsg{result: res, mode: "silent", err: err}
+					})
+				}
+			}
+			return m, tea.Batch(cmds...)
 		}
 		if event.Kind == tui.EventAssistantDelta {
 			return m, tea.Batch(renderCmd, m.watchEvent())
@@ -1539,6 +1651,75 @@ func (m *conversationTUI) handlePromptInput(input string) tea.Cmd {
 		m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Body: fmt.Sprintf("Switched model to %s (takes effect on new conversations).", target), CreatedAt: time.Now()})
 		return nil
 	}
+	if text == "/effort" || strings.HasPrefix(text, "/effort ") {
+		target := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(text, "/effort")))
+		if target == "" {
+			cur := m.reasoningEffort
+			if cur == "" {
+				cur = "default"
+			}
+			m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Effort", Body: fmt.Sprintf("Active reasoning effort: %s\nUse /effort <none|low|medium|high> to change.", cur), CreatedAt: time.Now()})
+			return nil
+		}
+		switch target {
+		case "none", "low", "medium", "high":
+		default:
+			m.errorText = fmt.Sprintf("Invalid effort %q. Use none, low, medium, or high.", target)
+			return nil
+		}
+		if m.conversation != "" {
+			if setter, ok := m.client.(conversationConfigSetter); ok {
+				convID := m.conversation
+				effortVal := target
+				return func() tea.Msg {
+					res, err := setter.SetConversationConfig(protocol.ConversationSetConfigParams{
+						ConversationID:  convID,
+						ReasoningEffort: &effortVal,
+					})
+					return conversationConfigUpdatedMsg{result: res, kind: "effort", err: err}
+				}
+			}
+		}
+		m.reasoningEffort = target
+		effCopy := target
+		m.startParams.ReasoningEffort = &effCopy
+		m.noticeText = fmt.Sprintf("Reasoning effort set to %s.", target)
+		m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Effort", Body: fmt.Sprintf("Reasoning effort set to %s (applies to new conversations).", target), CreatedAt: time.Now()})
+		return nil
+	}
+	if text == "/usage" || text == "/cost" {
+		mode := strings.TrimPrefix(text, "/")
+		if m.conversation != "" {
+			if reader, ok := m.client.(conversationContextReader); ok {
+				convID := m.conversation
+				return func() tea.Msg {
+					res, err := reader.ConversationContext(protocol.ConversationContextParams{ConversationID: convID})
+					return conversationContextMsg{result: res, mode: mode, err: err}
+				}
+			}
+		}
+		summary := formatUsageSummary(&protocol.ConversationContextResult{
+			Model:            m.startParams.Model,
+			EstimatedCostUSD: m.estimatedCostUSD,
+			ReasoningEffort:  m.reasoningEffort,
+		})
+		m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Usage", Body: summary, CreatedAt: time.Now()})
+		return nil
+	}
+	if text == "/export" || strings.HasPrefix(text, "/export ") {
+		target := strings.TrimSpace(strings.TrimPrefix(text, "/export"))
+		if target == "" {
+			target = fmt.Sprintf("buddy-transcript-%s.md", time.Now().Format("20060102-150405"))
+		}
+		outPath, err := exportTranscriptMarkdown(m.workspace, target, m.ui.Transcript.Blocks)
+		if err != nil {
+			m.errorText = "Export failed: " + err.Error()
+			return nil
+		}
+		m.noticeText = fmt.Sprintf("Exported transcript to %s", outPath)
+		m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Export", Body: fmt.Sprintf("Transcript exported to %s", outPath), CreatedAt: time.Now()})
+		return nil
+	}
 	if text == "/context" {
 		if m.conversation != "" {
 			if reader, ok := m.client.(conversationContextReader); ok {
@@ -1810,6 +1991,7 @@ func (m *conversationTUI) renderBottom(emergency, standard bool) []string {
 		HasError: m.errorText != "", Completion: m.completionLines(), Composer: composer,
 		State: m.state, StatusText: terminalText(m.errorText), Model: terminalText(m.startParams.Model), Workspace: terminalText(m.workspace),
 		ContextTokensUsed: m.estimatedContextTokens(), ContextTokensLimit: m.startParams.MaxContextTokens, PlanMode: m.planMode,
+		ReasoningEffort: m.reasoningEffort, CostUSD: m.estimatedCostUSD, TokensPerSec: m.tokensPerSec,
 		Todos: m.ui.Todos,
 	})
 }
@@ -2121,7 +2303,17 @@ func (m *conversationTUI) submit(prompt string, mode persistence.SubmissionMode)
 		m.pendingStart = append(m.pendingStart, pendingStartSubmission{prompt: prompt, mode: mode})
 		return m.submitNextPendingStart()
 	}
-	params := protocol.ConversationSubmitParams{ConversationID: m.conversation, SubmissionID: newConversationID("submission"), Prompt: prompt, Mode: string(mode)}
+	images, attachedNames := extractImageAttachments(m.workspace, prompt)
+	if len(attachedNames) > 0 {
+		m.noticeText = "Attached image: " + strings.Join(attachedNames, ", ")
+	}
+	params := protocol.ConversationSubmitParams{
+		ConversationID: m.conversation,
+		SubmissionID:   newConversationID("submission"),
+		Prompt:         prompt,
+		Mode:           string(mode),
+		Images:         images,
+	}
 	m.state = "running"
 	m.errorText = ""
 	return func() tea.Msg {

@@ -169,12 +169,20 @@ type ConversationResumeResult struct {
 	State           string `json:"state"` // idle, running, awaiting_approval, or terminal
 }
 
+// ImageAttachment carries a base64-encoded image for multimodal prompts.
+type ImageAttachment struct {
+	MIMEType   string `json:"mime_type"`
+	Base64Data string `json:"base64_data"`
+	Filename   string `json:"filename,omitempty"`
+}
+
 // ConversationSubmitParams durably accepts a later prompt before acknowledging it.
 type ConversationSubmitParams struct {
-	ConversationID string `json:"conversation_id"`
-	SubmissionID   string `json:"submission_id"`
-	Prompt         string `json:"prompt"`
-	Mode           string `json:"mode"` // queue or steer
+	ConversationID string            `json:"conversation_id"`
+	SubmissionID   string            `json:"submission_id"`
+	Prompt         string            `json:"prompt"`
+	Mode           string            `json:"mode"` // queue or steer
+	Images         []ImageAttachment `json:"images,omitempty"`
 }
 
 // ConversationSubmitResult confirms durable acceptance of a conversation prompt.
@@ -528,20 +536,30 @@ type ConversationContextResult struct {
 	HasActiveSession  bool    `json:"has_active_session,omitempty"`
 	PlanMode          bool    `json:"plan_mode"`
 	Model             string  `json:"model"`
+	InputTokens       int64   `json:"input_tokens,omitempty"`
+	OutputTokens      int64   `json:"output_tokens,omitempty"`
+	CacheReadTokens   int64   `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens  int64   `json:"cache_write_tokens,omitempty"`
+	ReasoningTokens   int64   `json:"reasoning_tokens,omitempty"`
+	EstimatedCostUSD  float64 `json:"estimated_cost_usd,omitempty"`
+	CacheHitRate      float64 `json:"cache_hit_rate,omitempty"`
+	ReasoningEffort   string  `json:"reasoning_effort,omitempty"`
 }
 
-// ConversationSetConfigParams hot-swaps plan mode and/or model name mid-conversation.
+// ConversationSetConfigParams hot-swaps plan mode, model name, and/or reasoning effort mid-conversation.
 type ConversationSetConfigParams struct {
-	ConversationID string  `json:"conversation_id"`
-	PlanMode       *bool   `json:"plan_mode,omitempty"`
-	Model          *string `json:"model,omitempty"`
+	ConversationID  string  `json:"conversation_id"`
+	PlanMode        *bool   `json:"plan_mode,omitempty"`
+	Model           *string `json:"model,omitempty"`
+	ReasoningEffort *string `json:"reasoning_effort,omitempty"`
 }
 
 // ConversationSetConfigResult returns the active configuration after applying changes.
 type ConversationSetConfigResult struct {
-	ConversationID string `json:"conversation_id"`
-	PlanMode       bool   `json:"plan_mode"`
-	Model          string `json:"model"`
+	ConversationID  string `json:"conversation_id"`
+	PlanMode        bool   `json:"plan_mode"`
+	Model           string `json:"model"`
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
 
 // ConversationInjectNoteParams injects a bounded context note (e.g. !cmd output) into the active conversation.

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/hoangndst/buddy-agent/internal/agent"
+	"github.com/hoangndst/buddy-agent/internal/agent/provider"
 	daemoncmd "github.com/hoangndst/buddy-agent/internal/cmd/daemon"
 	"github.com/hoangndst/buddy-agent/internal/cmdutil"
 	"github.com/hoangndst/buddy-agent/internal/daemon"
@@ -112,6 +113,19 @@ func (a *localConversationAPI) SubmitConversation(params protocol.ConversationSu
 	}
 	if !worker.IsController(a.conn) {
 		return nil, errors.New("conversation is controlled by another client")
+	}
+	if len(params.Images) > 0 {
+		parts := make([]provider.ImagePart, 0, len(params.Images))
+		for _, img := range params.Images {
+			parts = append(parts, provider.ImagePart{
+				MIMEType:   img.MIMEType,
+				Base64Data: img.Base64Data,
+				Filename:   img.Filename,
+			})
+		}
+		if err := worker.AttachImages(parts); err != nil {
+			return nil, err
+		}
 	}
 	record, existing, err := worker.Submit(a.ctx, &persistence.SubmissionRecord{
 		ConversationID: params.ConversationID, SubmissionID: params.SubmissionID,

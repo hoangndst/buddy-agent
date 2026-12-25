@@ -64,6 +64,7 @@ func NewRootCmd(source *cmdutil.Factory) *cobra.Command {
 	var yolo bool
 	var outputFormat string
 	var printPrompt string
+	var imagePaths []string
 
 	rootCmd := &cobra.Command{
 		Use:   "buddy [task]",
@@ -83,16 +84,24 @@ three-partition context memory compaction, and Model Context Protocol (MCP) inte
 				return fmt.Errorf("--continue cannot be combined with a task argument")
 			}
 			if printPrompt != "" {
+				images, err := loadImageAttachments(f, imagePaths)
+				if err != nil {
+					return err
+				}
 				if outputFormat == outputFormatJSON || outputFormat == outputFormatStreamJSON {
 					return runHeadlessTask(c.Context(), f, printPrompt, outputFormat)
 				}
-				return runTask(c.Context(), f, []string{printPrompt}, standalone, socketPath)
+				return runTaskWithImages(c.Context(), f, []string{printPrompt}, standalone, socketPath, images)
 			}
 			if len(args) > 0 {
+				images, err := loadImageAttachments(f, imagePaths)
+				if err != nil {
+					return err
+				}
 				if outputFormat == outputFormatJSON || outputFormat == outputFormatStreamJSON {
 					return runHeadlessTask(c.Context(), f, strings.Join(args, " "), outputFormat)
 				}
-				return runTask(c.Context(), f, args, standalone, socketPath)
+				return runTaskWithImages(c.Context(), f, args, standalone, socketPath, images)
 			}
 			if outputFormat == outputFormatJSON || outputFormat == outputFormatStreamJSON {
 				return fmt.Errorf("--output-format %s requires a task prompt or -p/--print", outputFormat)
@@ -113,6 +122,7 @@ three-partition context memory compaction, and Model Context Protocol (MCP) inte
 	rootCmd.PersistentFlags().BoolVar(&yolo, "yolo", false, "Run with full host access and no tool approval prompts")
 	rootCmd.PersistentFlags().StringVar(&outputFormat, "output-format", outputFormatText, "Output format for headless task execution (text, json, stream-json)")
 	rootCmd.Flags().StringVarP(&printPrompt, "print", "p", "", "Run a single prompt non-interactively and print the result")
+	rootCmd.Flags().StringSliceVarP(&imagePaths, "image", "i", nil, "Attach image file(s) relative to workspace (png, jpg, webp, gif)")
 
 	rootCmd.PersistentFlags().StringVar(&f.Policy.Sandbox, "sandbox", f.Policy.Sandbox, "Tool filesystem policy (read-only, workspace-write, full-access)")
 	rootCmd.PersistentFlags().StringVar(&f.Policy.Approval, "approval", f.Policy.Approval, "Tool approval (always, on-request, never)")
@@ -151,6 +161,7 @@ three-partition context memory compaction, and Model Context Protocol (MCP) inte
 	rootCmd.AddCommand(NewCmdResume(f))
 	rootCmd.AddCommand(daemoncmd.NewCmdDaemon(f))
 	rootCmd.AddCommand(NewCmdAttach(f))
+	rootCmd.AddCommand(NewStatsCmd(f))
 
 	return rootCmd
 }
@@ -395,13 +406,47 @@ func setupEngineWithEventHandler(ctx context.Context, f *cmdutil.Factory, custom
 	return engine, combinedCleanup, nil
 }
 
+func loadImageAttachments(f *cmdutil.Factory, paths []string) ([]provider.ImagePart, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	workspace := "."
+	if f.ConfigLoader != nil {
+		if cfg, err := f.ConfigLoader(); err == nil && cfg != nil && cfg.WorkspaceDir != "" {
+			workspace = cfg.WorkspaceDir
+		}
+	}
+	if workspace == "." && f.WorkDir != nil {
+		if wd, err := f.WorkDir(); err == nil && wd != "" {
+			workspace = wd
+		}
+	}
+	parts := make([]provider.ImagePart, 0, len(paths))
+	for _, p := range paths {
+		img, err := provider.LoadImageAttachment(workspace, p)
+		if err != nil {
+			return nil, fmt.Errorf("attach image %q: %w", p, err)
+		}
+		parts = append(parts, img)
+	}
+	return parts, nil
+}
+
 func runTask(ctx context.Context, f *cmdutil.Factory, args []string, standalone bool, socketPath string) error {
-	return runTaskWithConnector(ctx, f, args, standalone, socketPath, client.ConnectOrSpawn)
+	return runTaskWithImages(ctx, f, args, standalone, socketPath, nil)
+}
+
+func runTaskWithImages(ctx context.Context, f *cmdutil.Factory, args []string, standalone bool, socketPath string, images []provider.ImagePart) error {
+	return runTaskWithConnectorAndImages(ctx, f, args, standalone, socketPath, client.ConnectOrSpawn, images)
 }
 
 func runTaskWithConnector(ctx context.Context, f *cmdutil.Factory, args []string, standalone bool, socketPath string, connect func(string) (*client.Client, error)) error {
+	return runTaskWithConnectorAndImages(ctx, f, args, standalone, socketPath, connect, nil)
+}
+
+func runTaskWithConnectorAndImages(ctx context.Context, f *cmdutil.Factory, args []string, standalone bool, socketPath string, connect func(string) (*client.Client, error), images []provider.ImagePart) error {
 	task := strings.Join(args, " ")
-	if !standalone {
+	if !standalone && len(images) == 0 {
 		// Attempt to execute via background daemon
 		cl, err := connect(socketPath)
 		if err == nil {
@@ -500,6 +545,10 @@ func runTaskWithConnector(ctx context.Context, f *cmdutil.Factory, args []string
 		return err
 	}
 	defer cleanup()
+
+	if len(images) > 0 {
+		engine.AttachImages(images)
+	}
 
 	_, _ = fmt.Fprintf(f.IOStreams.Out, "Executing task: %s\n", task)
 	_, err = engine.Run(ctx, task)

@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/hoangndst/buddy-agent/internal/agent"
+	"github.com/hoangndst/buddy-agent/internal/agent/provider"
 	"github.com/hoangndst/buddy-agent/internal/checkpoint"
+	"github.com/hoangndst/buddy-agent/internal/cost"
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
 	"github.com/hoangndst/buddy-agent/internal/history"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
@@ -1773,6 +1775,25 @@ func (w *ConversationWorker) Compact(ctx context.Context) (*protocol.Conversatio
 	}, nil
 }
 
+// AttachImages queues multimodal image attachments on the conversation engine for the next prompt.
+func (w *ConversationWorker) AttachImages(images []provider.ImagePart) error {
+	if len(images) == 0 {
+		return nil
+	}
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return errors.New("conversation worker is closed")
+	}
+	engine := w.engine
+	w.mu.Unlock()
+	if engine == nil {
+		return errors.New("conversation engine is unavailable")
+	}
+	engine.AttachImages(images)
+	return nil
+}
+
 // ContextBreakdown returns live token usage metrics and active config from the conversation engine.
 func (w *ConversationWorker) ContextBreakdown() (*protocol.ConversationContextResult, error) {
 	w.mu.Lock()
@@ -1786,6 +1807,15 @@ func (w *ConversationWorker) ContextBreakdown() (*protocol.ConversationContextRe
 		return nil, errors.New("conversation engine is unavailable")
 	}
 	bd := engine.ContextBreakdown()
+	usage := engine.SessionUsage()
+	model := engine.ModelName()
+	costBD, _ := cost.EstimateCost(model, cost.TokenUsage{
+		InputTokens:      int64(usage.PromptTokens),
+		OutputTokens:     int64(usage.CompletionTokens),
+		CacheReadTokens:  int64(usage.CacheReadTokens),
+		CacheWriteTokens: int64(usage.CacheWriteTokens),
+		ReasoningTokens:  int64(usage.ReasoningTokens),
+	})
 	return &protocol.ConversationContextResult{
 		ConversationID:    w.conversationID,
 		SystemTokens:      bd.SystemTokens,
@@ -1799,11 +1829,19 @@ func (w *ConversationWorker) ContextBreakdown() (*protocol.ConversationContextRe
 		CompactedStep:     bd.CompactedStep,
 		HasActiveSession:  bd.HasActiveSession,
 		PlanMode:          engine.PlanMode(),
-		Model:             engine.ModelName(),
+		Model:             model,
+		InputTokens:       int64(usage.PromptTokens),
+		OutputTokens:      int64(usage.CompletionTokens),
+		CacheReadTokens:   int64(usage.CacheReadTokens),
+		CacheWriteTokens:  int64(usage.CacheWriteTokens),
+		ReasoningTokens:   int64(usage.ReasoningTokens),
+		EstimatedCostUSD:  costBD.TotalUSD,
+		CacheHitRate:      costBD.CacheHitRate,
+		ReasoningEffort:   engine.ReasoningEffort(),
 	}, nil
 }
 
-// SetConfig hot-swaps plan mode and/or model name on the active conversation engine.
+// SetConfig hot-swaps plan mode, model name, and/or reasoning effort on the active conversation engine.
 func (w *ConversationWorker) SetConfig(params protocol.ConversationSetConfigParams) (*protocol.ConversationSetConfigResult, error) {
 	w.mu.Lock()
 	if w.closed {
@@ -1823,10 +1861,16 @@ func (w *ConversationWorker) SetConfig(params protocol.ConversationSetConfigPara
 			engine.SetModelProvider(nil, model)
 		}
 	}
+	if params.ReasoningEffort != nil {
+		if err := engine.SetReasoningEffort(*params.ReasoningEffort); err != nil {
+			return nil, err
+		}
+	}
 	return &protocol.ConversationSetConfigResult{
-		ConversationID: w.conversationID,
-		PlanMode:       engine.PlanMode(),
-		Model:          engine.ModelName(),
+		ConversationID:  w.conversationID,
+		PlanMode:        engine.PlanMode(),
+		Model:           engine.ModelName(),
+		ReasoningEffort: engine.ReasoningEffort(),
 	}, nil
 }
 

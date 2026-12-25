@@ -272,7 +272,12 @@ func (m *Model) View() tea.View {
 			body = m.PickerView(m.Height - len(content.Header) - len(footer))
 		} else if m.HasInspection() && !m.HasPendingApproval() {
 			footer = nil
-			body = m.InspectionView(max(0, m.Height-len(content.Header)))
+			available := max(0, m.Height-len(content.Header))
+			if m.TranscriptSelectionInProgress() {
+				body = m.renderTranscriptSelection(m.selection.pinnedLines[:min(available, len(m.selection.pinnedLines))])
+			} else {
+				body = m.renderTranscriptSelection(m.InspectionView(available))
+			}
 		} else if content.Body == nil {
 			available := max(0, m.Height-len(content.Header)-len(footer))
 			if len(m.Transcript.Blocks) == 0 && m.streamingText == "" {

@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/hoangndst/buddy-agent/internal/agent/provider"
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
 	"github.com/hoangndst/buddy-agent/internal/daemon/security"
 	"github.com/hoangndst/buddy-agent/internal/lsp"
@@ -366,6 +367,20 @@ func (s *Server) dispatchMessage(client *clientConnection, msg *protocol.JSONRPC
 		if !worker.IsController(client) {
 			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodePermissionDenied, "only the conversation controller may submit prompts", nil))
 			return
+		}
+		if len(params.Images) > 0 {
+			parts := make([]provider.ImagePart, 0, len(params.Images))
+			for _, img := range params.Images {
+				parts = append(parts, provider.ImagePart{
+					MIMEType:   img.MIMEType,
+					Base64Data: img.Base64Data,
+					Filename:   img.Filename,
+				})
+			}
+			if err := worker.AttachImages(parts); err != nil {
+				_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInternalError, "failed to attach images", err.Error()))
+				return
+			}
 		}
 		record, existing, err := worker.Submit(s.ctx, &persistence.SubmissionRecord{
 			ConversationID: params.ConversationID, SubmissionID: params.SubmissionID,
