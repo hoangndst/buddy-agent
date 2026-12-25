@@ -61,15 +61,33 @@ func Load() (*Config, error) {
 	}
 
 	model := getEnv("BUDDY_MODEL", "qwen2.5-coder:7b")
-	baseURL := getEnv("BUDDY_BASE_URL", getEnv("OPENAI_BASE_URL", "http://localhost:11434/v1"))
-	apiKey := getEnv("BUDDY_API_KEY", getEnv("OPENAI_API_KEY", ""))
 
 	apiType := strings.ToLower(strings.TrimSpace(getEnv("BUDDY_API_TYPE", "auto")))
 	switch apiType {
-	case "auto", "chat", "responses":
+	case "auto", "chat", "responses", "openai", "anthropic", "gemini":
 	default:
 		apiType = "auto"
 	}
+
+	defaultBaseURL := "http://localhost:11434/v1"
+	switch apiType {
+	case "anthropic":
+		defaultBaseURL = "https://api.anthropic.com"
+	case "gemini":
+		defaultBaseURL = "https://generativelanguage.googleapis.com"
+	}
+	baseURL := getEnv("BUDDY_BASE_URL", getEnv("OPENAI_BASE_URL", defaultBaseURL))
+
+	defaultAPIKey := ""
+	switch apiType {
+	case "anthropic":
+		defaultAPIKey = getEnv("ANTHROPIC_API_KEY", "")
+	case "gemini":
+		defaultAPIKey = getEnv("GEMINI_API_KEY", getEnv("GOOGLE_API_KEY", ""))
+	default:
+		defaultAPIKey = getEnv("OPENAI_API_KEY", "")
+	}
+	apiKey := getEnv("BUDDY_API_KEY", defaultAPIKey)
 
 	reasoningEffort := strings.ToLower(strings.TrimSpace(getEnv("BUDDY_REASONING_EFFORT", "")))
 	switch reasoningEffort {

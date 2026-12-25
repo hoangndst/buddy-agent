@@ -9,6 +9,7 @@ import (
 	"math"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hoangndst/buddy-agent/internal/agent/provider"
@@ -134,6 +135,24 @@ func WithInheritedInvariants(invariants []string) EngineOption {
 	}
 }
 
+const defaultMaxConcurrentTools = 8
+
+// WithRetryPolicy configures transient LLM error retry behavior on the engine.
+func WithRetryPolicy(p provider.RetryPolicy) EngineOption {
+	return func(e *Engine) {
+		e.retryPolicy = p
+	}
+}
+
+// WithMaxConcurrentTools sets the maximum number of concurrent read-only/subagent tool executions per turn.
+func WithMaxConcurrentTools(n int) EngineOption {
+	return func(e *Engine) {
+		if n > 0 {
+			e.maxConcurrentTools = n
+		}
+	}
+}
+
 // WithSessionIDOverride configures an explicit session ID on the engine,
 // ensuring parity between daemon session identifiers and persistence stores.
 func WithSessionIDOverride(sessionID string) EngineOption {
@@ -192,6 +211,8 @@ type Engine struct {
 	maxSteps                 int
 	maxContextTokens         int
 	workingTailSize          int
+	maxConcurrentTools       int
+	retryPolicy              provider.RetryPolicy
 	isLocal                  bool
 	registry                 *tools.Registry
 	memoryMgr                *memory.Manager
@@ -319,15 +340,17 @@ func NewEngine(
 		handler = func(Event) {}
 	}
 	e := &Engine{
-		provider:         prov,
-		model:            model,
-		maxSteps:         maxSteps,
-		maxContextTokens: 64000,
-		workingTailSize:  5,
-		isLocal:          false,
-		registry:         reg,
-		memoryMgr:        mem,
-		eventHandler:     handler,
+		provider:           prov,
+		model:              model,
+		maxSteps:           maxSteps,
+		maxContextTokens:   64000,
+		workingTailSize:    5,
+		maxConcurrentTools: defaultMaxConcurrentTools,
+		retryPolicy:        provider.DefaultRetryPolicy(),
+		isLocal:            false,
+		registry:           reg,
+		memoryMgr:          mem,
+		eventHandler:       handler,
 	}
 	for _, opt := range opts {
 		opt(e)
@@ -761,18 +784,7 @@ func (e *Engine) executeLoop(
 			}
 
 			startCall := time.Now()
-			var resp *provider.GenerateResponse
-			var err error
-			if streamingProvider, ok := e.provider.(provider.StreamModelProvider); ok {
-				resp, err = streamingProvider.GenerateStream(ctx, genReq, func(delta string) error {
-					if delta != "" {
-						e.eventHandler(Event{Type: EventTextDelta, Step: step, Timestamp: time.Now(), Content: delta, Protocol: e.provider.Protocol()})
-					}
-					return ctx.Err()
-				})
-			} else {
-				resp, err = e.provider.Generate(ctx, genReq)
-			}
+			resp, err := e.callProviderWithRetry(ctx, step, genReq)
 			callDuration := time.Since(startCall)
 
 			if err == nil {
@@ -941,13 +953,145 @@ func (e *Engine) executeLoop(
 			})
 		}
 
-		// Dispatch tool calls and accumulate atomically
+		// Dispatch tool calls and accumulate atomically.
+		// Consecutive concurrent-safe (read-only / subagent) calls run in parallel
+		// with bounded concurrency while preserving deterministic history order and byte caps.
 		toolResults := make([]history.ToolResult, 0, len(genResp.ToolCalls))
 		cumulativeBytes := 0
 		maxTurnBytes := session.MaxTurnOutputBytes()
 		var toolAuthorizationErr error
 
-		for i := range genResp.ToolCalls {
+		activityTurnID := conversationTurnID
+		if activityTurnID == "" {
+			activityTurnID = sessionID
+		}
+
+		applyTurnByteCap := func(result string) string {
+			cumulativeBytes += len(result)
+			if cumulativeBytes > maxTurnBytes {
+				exitSuffix := ""
+				for _, line := range strings.Split(result, "\n") {
+					lower := strings.ToLower(line)
+					if strings.Contains(lower, "exit code") || strings.Contains(lower, "exit status") {
+						exitSuffix = " | " + strings.TrimSpace(line)
+						break
+					}
+				}
+				return "[Output truncated: cumulative turn output limit reached]" + exitSuffix
+			}
+			return result
+		}
+
+		for i := 0; i < len(genResp.ToolCalls); {
+			// Partition maximal contiguous run of concurrent-safe tool calls.
+			if e.canRunConcurrently(genResp.ToolCalls[i]) {
+				j := i + 1
+				for j < len(genResp.ToolCalls) && e.canRunConcurrently(genResp.ToolCalls[j]) {
+					j++
+				}
+				if j-i > 1 {
+					if err := ctx.Err(); err != nil {
+						toolAuthorizationErr = err
+						genResp.ToolCalls = genResp.ToolCalls[:i]
+						break
+					}
+
+					batchLen := j - i
+					type parallelToolOutcome struct {
+						result   string
+						duration time.Duration
+					}
+					outcomes := make([]parallelToolOutcome, batchLen)
+					activityIDs := make([]ActivityID, batchLen)
+
+					for offset := 0; offset < batchLen; offset++ {
+						tc := &genResp.ToolCalls[i+offset]
+						activityID := ActivityID{TurnID: activityTurnID, Step: step, ToolCallID: tc.ID}
+						activityIDs[offset] = activityID
+						e.eventHandler(Event{
+							Type:       EventToolCall,
+							Step:       step,
+							Timestamp:  time.Now(),
+							ToolCallID: tc.ID,
+							ToolName:   tc.Name,
+							ToolArgs:   tc.Arguments,
+							Protocol:   genResp.Protocol,
+							ActivityID: activityID,
+						})
+					}
+
+					maxConc := e.maxConcurrentTools
+					if maxConc <= 0 {
+						maxConc = defaultMaxConcurrentTools
+					}
+					sem := make(chan struct{}, maxConc)
+					var wg sync.WaitGroup
+
+					for offset := 0; offset < batchLen; offset++ {
+						offset := offset
+						tc := genResp.ToolCalls[i+offset]
+						actID := activityIDs[offset]
+						wg.Add(1)
+						go func() {
+							defer wg.Done()
+							sem <- struct{}{}
+							defer func() { <-sem }()
+
+							startTool := time.Now()
+							var res string
+							func() {
+								defer func() {
+									if r := recover(); r != nil {
+										res = fmt.Sprintf("Tool panic: %v", r)
+									}
+								}()
+								toolCtx := ctx
+								if tc.Name == "invoke_subagent" {
+									toolCtx = withParentActivity(ctx, actID)
+								}
+								res = e.registry.Dispatch(toolCtx, tc.Name, json.RawMessage(tc.Arguments))
+							}()
+							outcomes[offset] = parallelToolOutcome{
+								result:   res,
+								duration: time.Since(startTool),
+							}
+						}()
+					}
+					wg.Wait()
+
+					for offset := 0; offset < batchLen; offset++ {
+						tc := &genResp.ToolCalls[i+offset]
+						outcome := outcomes[offset]
+						exitCode := parseToolExitCode(outcome.result)
+						if exitCode != 0 {
+							session.RecordError(fmt.Sprintf("%s: %s", tc.Name, outcome.result))
+						}
+						capped := applyTurnByteCap(outcome.result)
+						e.eventHandler(Event{
+							Type:         EventToolResult,
+							Step:         step,
+							Timestamp:    time.Now(),
+							Duration:     outcome.duration,
+							ToolCallID:   tc.ID,
+							ToolName:     tc.Name,
+							ToolResult:   capped,
+							ToolExitCode: exitCode,
+							Protocol:     genResp.Protocol,
+							ActivityID:   activityIDs[offset],
+						})
+						toolResults = append(toolResults, history.ToolResult{
+							ToolCallID: tc.ID,
+							Name:       tc.Name,
+							Content:    capped,
+						})
+					}
+
+					i = j
+					continue
+				}
+			}
+
+			// Sequential path for mutating, approval-gated, unknown, or single tool calls.
 			tc := &genResp.ToolCalls[i]
 			args := json.RawMessage(tc.Arguments)
 			var denied *ToolDeniedError
@@ -980,10 +1124,6 @@ func (e *Engine) executeLoop(
 				toolAuthorizationErr = err
 				genResp.ToolCalls = genResp.ToolCalls[:i]
 				break
-			}
-			activityTurnID := conversationTurnID
-			if activityTurnID == "" {
-				activityTurnID = sessionID
 			}
 			activityID := ActivityID{TurnID: activityTurnID, Step: step, ToolCallID: tc.ID}
 			e.eventHandler(Event{
@@ -1040,18 +1180,7 @@ func (e *Engine) executeLoop(
 			}
 
 			// Headroom protection: cap cumulative tool outputs within turn
-			cumulativeBytes += len(result)
-			if cumulativeBytes > maxTurnBytes {
-				exitSuffix := ""
-				for _, line := range strings.Split(result, "\n") {
-					lower := strings.ToLower(line)
-					if strings.Contains(lower, "exit code") || strings.Contains(lower, "exit status") {
-						exitSuffix = " | " + strings.TrimSpace(line)
-						break
-					}
-				}
-				result = "[Output truncated: cumulative turn output limit reached]" + exitSuffix
-			}
+			result = applyTurnByteCap(result)
 
 			e.eventHandler(Event{
 				Type:         EventToolResult,
@@ -1071,6 +1200,7 @@ func (e *Engine) executeLoop(
 				Name:       tc.Name,
 				Content:    result,
 			})
+			i++
 		}
 		if toolAuthorizationErr != nil && len(toolResults) == 0 {
 			return "", toolAuthorizationErr
@@ -1136,7 +1266,7 @@ func (e *Engine) executeLoop(
 			return "", toolAuthorizationErr
 		}
 
-		if totalMaxSteps == 0 && guard.observe(genResp.ToolCalls, toolResults) {
+		if guard.observe(genResp.ToolCalls, toolResults) {
 			err := errors.New("stopped because the same tool calls returned identical results repeatedly without progress")
 			e.eventHandler(Event{Type: EventError, Step: step, Error: err})
 			if e.store != nil && sessionID != "" {
@@ -1203,7 +1333,7 @@ func (e *Engine) executeLoop(
 			IsLocal:         e.isLocal,
 			LocalNumCtx:     session.MaxContextTokens(),
 		}
-		synthResp, err := e.provider.Generate(ctx, genReq)
+		synthResp, err := e.callProviderNonStreamingWithRetry(ctx, genReq)
 		if err == nil && synthResp.Content != "" {
 			cumulativeUsage.PromptTokens += synthResp.Usage.PromptTokens
 			cumulativeUsage.CompletionTokens += synthResp.Usage.CompletionTokens
@@ -1258,6 +1388,113 @@ func (e *Engine) executeLoop(
 	}
 	e.eventHandler(Event{Type: EventError, Error: maxStepErr})
 	return "", maxStepErr
+}
+
+func (e *Engine) callProviderWithRetry(ctx context.Context, step int, req provider.GenerateRequest) (*provider.GenerateResponse, error) {
+	if _, alreadyWrapped := e.provider.(*provider.RetryProvider); alreadyWrapped {
+		if streamingProvider, ok := e.provider.(provider.StreamModelProvider); ok {
+			return streamingProvider.GenerateStream(ctx, req, func(delta string) error {
+				if delta != "" {
+					e.eventHandler(Event{Type: EventTextDelta, Step: step, Timestamp: time.Now(), Content: delta, Protocol: e.provider.Protocol()})
+				}
+				return ctx.Err()
+			})
+		}
+		return e.provider.Generate(ctx, req)
+	}
+
+	var resp *provider.GenerateResponse
+	visible := false
+	err := e.retryPolicy.Do(ctx, func() bool { return !visible }, func() error {
+		var r *provider.GenerateResponse
+		var callErr error
+		if streamingProvider, ok := e.provider.(provider.StreamModelProvider); ok {
+			r, callErr = streamingProvider.GenerateStream(ctx, req, func(delta string) error {
+				if delta != "" {
+					visible = true
+					e.eventHandler(Event{Type: EventTextDelta, Step: step, Timestamp: time.Now(), Content: delta, Protocol: e.provider.Protocol()})
+				}
+				return ctx.Err()
+			})
+		} else {
+			r, callErr = e.provider.Generate(ctx, req)
+		}
+		if callErr != nil {
+			return callErr
+		}
+		resp = r
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+func (e *Engine) callProviderNonStreamingWithRetry(ctx context.Context, req provider.GenerateRequest) (*provider.GenerateResponse, error) {
+	if _, alreadyWrapped := e.provider.(*provider.RetryProvider); alreadyWrapped {
+		return e.provider.Generate(ctx, req)
+	}
+	var resp *provider.GenerateResponse
+	err := e.retryPolicy.Do(ctx, nil, func() error {
+		r, callErr := e.provider.Generate(ctx, req)
+		if callErr != nil {
+			return callErr
+		}
+		resp = r
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+// canRunConcurrently reports whether a tool call can safely run in parallel with
+// adjacent concurrent-safe calls without bypassing interactive approvals or mutating ordering.
+func (e *Engine) canRunConcurrently(tc provider.ToolCall) bool {
+	if e.registry == nil {
+		return false
+	}
+	tool, ok := e.registry.Get(tc.Name)
+	if !ok || !isConcurrentSafeTool(tool) {
+		return false
+	}
+	if e.toolInterceptor == nil {
+		return true
+	}
+	if e.policy == (policy.Policy{}) {
+		// Custom caller-installed interceptor: preserve sequential authorization semantics.
+		return false
+	}
+	if err := e.policy.Validate(); err != nil {
+		return false
+	}
+	if e.policy.FullAccess() {
+		return true
+	}
+	// Under standard policy, built-in read-only tools auto-approve unless Approval == "always".
+	switch tool.(type) {
+	case *tools.ReadFileTool, *tools.ListDirectoryTool, *tools.SearchFilesTool:
+		return e.policy.Approval != "always"
+	default:
+		return false
+	}
+}
+
+func isConcurrentSafeTool(tool tools.Tool) bool {
+	if ro, ok := tool.(interface{ ReadOnly() bool }); ok {
+		return ro.ReadOnly()
+	}
+	switch tool.(type) {
+	case *tools.ReadFileTool, *tools.ListDirectoryTool, *tools.SearchFilesTool, *InvokeSubagentTool:
+		return true
+	}
+	switch tool.Name() {
+	case "read_file", "list_directory", "search_files", "invoke_subagent":
+		return true
+	}
+	return isReadOnlyMCPTool(tool)
 }
 
 func generateSessionID() string {

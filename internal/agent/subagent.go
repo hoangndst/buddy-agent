@@ -23,14 +23,18 @@ const DefaultChildTimeout = 120 * time.Second
 
 // InvokeSubagentArgs defines the parameters expected by InvokeSubagentTool.
 type InvokeSubagentArgs struct {
-	Task     string `json:"task"`
-	Role     string `json:"role,omitempty"`
-	MaxSteps int    `json:"max_steps,omitempty"`
+	Task            string `json:"task"`
+	Role            string `json:"role,omitempty"`
+	MaxSteps        int    `json:"max_steps,omitempty"`
+	Model           string `json:"model,omitempty"`
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
 
 // InvokeSubagentTool enables an agent to delegate an isolated sub-task to a child agent.
 type InvokeSubagentTool struct {
 	mu               sync.Mutex
+	eventMu          sync.Mutex
+	storeMu          sync.Mutex
 	depth            int
 	callCount        int
 	maxCalls         int
@@ -122,6 +126,15 @@ func (t *InvokeSubagentTool) Parameters() any {
 				"description": "Maximum number of steps for the subagent (default: 10, max: 15).",
 				"default":     10,
 			},
+			"model": map[string]any{
+				"type":        "string",
+				"description": "Optional model override for this subagent (e.g. a faster model for lightweight research or a stronger model for complex review).",
+			},
+			"reasoning_effort": map[string]any{
+				"type":        "string",
+				"enum":        []string{"none", "low", "medium", "high"},
+				"description": "Optional reasoning effort override for this subagent.",
+			},
 		},
 		"required": []string{"task"},
 	}
@@ -171,26 +184,9 @@ func (t *InvokeSubagentTool) ChildUsage() persistence.TokenUsage {
 }
 
 // Execute runs the delegated subagent task synchronously with panic isolation and budget bounds.
+// It is safe for concurrent fan-out when multiple invoke_subagent calls appear in one assistant turn.
 func (t *InvokeSubagentTool) Execute(ctx context.Context, argsJSON json.RawMessage) (string, error) {
-	t.mu.Lock()
-	// 1. Enforce strict depth ceiling: subagents cannot delegate
-	if t.depth > 0 {
-		t.mu.Unlock()
-		return "", errors.New("subagents are not permitted to spawn further subagents (depth=1 ceiling enforced)")
-	}
-
-	// 2. Horizontal throttling: cap invocations per session
-	if t.callCount >= t.maxCalls {
-		t.mu.Unlock()
-		return fmt.Sprintf("Status: failed\nError: maximum subagent delegation quota reached (%d/%d). You must synthesize existing findings and complete the task directly.", t.maxCalls, t.maxCalls), nil
-	}
-	t.callCount++
-	parentSessionID := t.parentSessionID
-	parentTracker := t.parentTracker
-	toolInterceptor := t.toolInterceptor
-	t.mu.Unlock()
-
-	// 3. Parse and validate arguments
+	// 1. Parse and validate arguments before consuming quota
 	var args InvokeSubagentArgs
 	if err := json.Unmarshal(argsJSON, &args); err != nil {
 		return "", fmt.Errorf("invalid arguments for invoke_subagent: %w", err)
@@ -213,6 +209,42 @@ func (t *InvokeSubagentTool) Execute(ctx context.Context, argsJSON json.RawMessa
 		maxSteps = 15
 	}
 
+	effortOverride := strings.ToLower(strings.TrimSpace(args.ReasoningEffort))
+	if effortOverride != "" {
+		switch effortOverride {
+		case "none", "low", "medium", "high":
+		default:
+			return "", fmt.Errorf("invalid reasoning_effort %q: must be one of none, low, medium, high", args.ReasoningEffort)
+		}
+	}
+
+	t.mu.Lock()
+	// 2. Enforce strict depth ceiling: subagents cannot delegate
+	if t.depth > 0 {
+		t.mu.Unlock()
+		return "", errors.New("subagents are not permitted to spawn further subagents (depth=1 ceiling enforced)")
+	}
+
+	// 3. Horizontal throttling: cap invocations per session
+	if t.callCount >= t.maxCalls {
+		t.mu.Unlock()
+		return fmt.Sprintf("Status: failed\nError: maximum subagent delegation quota reached (%d/%d). You must synthesize existing findings and complete the task directly.", t.maxCalls, t.maxCalls), nil
+	}
+	t.callCount++
+	parentSessionID := t.parentSessionID
+	parentTracker := t.parentTracker
+	toolInterceptor := t.toolInterceptor
+	childModel := t.model
+	childEffort := t.reasoningEffort
+	t.mu.Unlock()
+
+	if override := strings.TrimSpace(args.Model); override != "" {
+		childModel = override
+	}
+	if effortOverride != "" {
+		childEffort = effortOverride
+	}
+
 	// 4. Build role-gated child tool registry via CloneWithFilter
 	childRegistry := t.buildChildRegistry(role)
 
@@ -226,15 +258,16 @@ func (t *InvokeSubagentTool) Execute(ctx context.Context, argsJSON json.RawMessa
 	// 6. Build isolated non-interactive system prompt with inherited constraints
 	subagentPrompt := t.buildSubagentSystemPrompt(role, task, inheritedInvariants)
 
-	// 7. Scoped event handler for indented terminal output
+	// 7. Scoped event handler serialized across concurrent subagents
 	parentActivity := parentActivityFromContext(ctx)
 	wrappedHandler := func(ev Event) {
 		if t.eventHandler == nil {
 			return
 		}
+		var out Event
 		switch ev.Type {
 		case EventToolCall:
-			t.eventHandler(Event{
+			out = Event{
 				Type:             ev.Type,
 				Step:             ev.Step,
 				Timestamp:        ev.Timestamp,
@@ -247,9 +280,9 @@ func (t *InvokeSubagentTool) Execute(ctx context.Context, argsJSON json.RawMessa
 				ActivityID:       ev.ActivityID,
 				ParentActivityID: parentActivity,
 				Depth:            1,
-			})
+			}
 		case EventToolResult:
-			t.eventHandler(Event{
+			out = Event{
 				Type:             ev.Type,
 				Step:             ev.Step,
 				Timestamp:        ev.Timestamp,
@@ -264,25 +297,36 @@ func (t *InvokeSubagentTool) Execute(ctx context.Context, argsJSON json.RawMessa
 				ActivityID:       ev.ActivityID,
 				ParentActivityID: parentActivity,
 				Depth:            1,
-			})
+			}
 		case EventError:
-			t.eventHandler(Event{
+			out = Event{
 				Type:      ev.Type,
 				Step:      ev.Step,
 				Timestamp: ev.Timestamp,
 				Error:     fmt.Errorf("[subagent:%s] %w", role, ev.Error),
-			})
+			}
+		default:
+			return
 		}
+		t.eventMu.Lock()
+		defer t.eventMu.Unlock()
+		t.eventHandler(out)
 	}
 
 	// 8. Derive child context with timeout deadline
 	childCtx, cancel := context.WithTimeout(ctx, DefaultChildTimeout)
 	defer cancel()
 
+	// Wrap store writes with a shared mutex so concurrent subagents serialize DB mutations safely.
+	var childStore persistence.Store
+	if t.store != nil {
+		childStore = &synchronizedStore{Store: t.store, mu: &t.storeMu}
+	}
+
 	// 9. Instantiate child engine with depth=1 and local context propagation
 	childEngine := NewEngine(
 		t.provider,
-		t.model,
+		childModel,
 		maxSteps,
 		childRegistry,
 		nil, // No MemoryManager for subagents
@@ -292,10 +336,10 @@ func (t *InvokeSubagentTool) Execute(ctx context.Context, argsJSON json.RawMessa
 		WithRole(role),
 		WithSystemPromptOverride(subagentPrompt),
 		WithInheritedInvariants(inheritedInvariants),
-		WithStore(t.store),
+		WithStore(childStore),
 		WithWorkspaceDir(t.workspaceDir),
 		WithCompletionClient(t.compClient),
-		WithReasoningEffort(t.reasoningEffort),
+		WithReasoningEffort(childEffort),
 		WithIsLocal(t.isLocal),
 		WithMaxContextTokens(t.maxContextTokens),
 		WithToolInterceptor(toolInterceptor),
@@ -326,8 +370,8 @@ func (t *InvokeSubagentTool) Execute(ctx context.Context, argsJSON json.RawMessa
 		t.mu.Unlock()
 
 		// A. Token usage billing rollup to parent session record
-		if t.store != nil && parentSessionID != "" {
-			_ = t.store.IncrementSessionTokens(context.Background(), parentSessionID, execResult.TokenUsage)
+		if childStore != nil && parentSessionID != "" {
+			_ = childStore.IncrementSessionTokens(context.Background(), parentSessionID, execResult.TokenUsage)
 		}
 
 		// B. State tracker modified files rollup for successful worker subagents
@@ -461,6 +505,42 @@ func isReadOnlyMCPTool(tool tools.Tool) bool {
 	}
 
 	return false
+}
+
+// synchronizedStore serializes mutating persistence.Store writes across concurrent subagents.
+type synchronizedStore struct {
+	persistence.Store
+	mu *sync.Mutex
+}
+
+func (s *synchronizedStore) CreateSession(ctx context.Context, session *persistence.SessionRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.Store.CreateSession(ctx, session)
+}
+
+func (s *synchronizedStore) CommitTurn(ctx context.Context, turn *persistence.TurnRecord, totalSteps int, sessionUsage persistence.TokenUsage) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.Store.CommitTurn(ctx, turn, totalSteps, sessionUsage)
+}
+
+func (s *synchronizedStore) UpdateSessionStatus(ctx context.Context, id string, status persistence.SessionStatus, steps int, usage persistence.TokenUsage, errMsg string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.Store.UpdateSessionStatus(ctx, id, status, steps, usage, errMsg)
+}
+
+func (s *synchronizedStore) SaveSnapshot(ctx context.Context, snap *persistence.SnapshotRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.Store.SaveSnapshot(ctx, snap)
+}
+
+func (s *synchronizedStore) IncrementSessionTokens(ctx context.Context, sessionID string, usage persistence.TokenUsage) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.Store.IncrementSessionTokens(ctx, sessionID, usage)
 }
 
 // buildSubagentSystemPrompt constructs a concise non-interactive prompt for subagents.
