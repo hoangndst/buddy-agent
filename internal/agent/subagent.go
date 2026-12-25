@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -15,7 +16,9 @@ import (
 	"github.com/hoangndst/buddy-agent/internal/history"
 	"github.com/hoangndst/buddy-agent/internal/hooks"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
+	"github.com/hoangndst/buddy-agent/internal/policy"
 	"github.com/hoangndst/buddy-agent/internal/tools"
+	"github.com/hoangndst/buddy-agent/internal/worktree"
 )
 
 // DefaultMaxSubagentCalls defines the maximum number of subagent invocations per root session.
@@ -31,32 +34,36 @@ type InvokeSubagentArgs struct {
 	MaxSteps        int    `json:"max_steps,omitempty"`
 	Model           string `json:"model,omitempty"`
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	Isolation       string `json:"isolation,omitempty"`
 }
 
 // InvokeSubagentTool enables an agent to delegate an isolated sub-task to a child agent.
 type InvokeSubagentTool struct {
-	mu               sync.Mutex
-	eventMu          sync.Mutex
-	storeMu          sync.Mutex
-	depth            int
-	callCount        int
-	maxCalls         int
-	childUsage       persistence.TokenUsage
-	parentSessionID  string
-	parentTracker    *history.StateTracker
-	parentRegistry   *tools.Registry
-	provider         provider.ModelProvider
-	model            string
-	workspaceDir     string
-	reasoningEffort  string
-	compClient       history.CompletionClient
-	store            persistence.Store
-	eventHandler     EventHandler
-	isLocal          bool
-	maxContextTokens int
-	toolInterceptor  ToolInterceptor
-	hookRunner       *hooks.Runner
-	customAgents     map[string]ext.CustomAgent
+	mu                  sync.Mutex
+	eventMu             sync.Mutex
+	storeMu             sync.Mutex
+	depth               int
+	callCount           int
+	maxCalls            int
+	childUsage          persistence.TokenUsage
+	parentSessionID     string
+	parentTracker       *history.StateTracker
+	parentRegistry      *tools.Registry
+	provider            provider.ModelProvider
+	model               string
+	workspaceDir        string
+	reasoningEffort     string
+	compClient          history.CompletionClient
+	store               persistence.Store
+	eventHandler        EventHandler
+	isLocal             bool
+	maxContextTokens    int
+	toolInterceptor     ToolInterceptor
+	hookRunner          *hooks.Runner
+	execPolicy          policy.Policy
+	permissionRules     *policy.PermissionRules
+	postEditDiagnostics PostEditDiagnosticsFunc
+	customAgents        map[string]ext.CustomAgent
 }
 
 // SubagentToolConfig specifies dependencies required to instantiate InvokeSubagentTool.
@@ -182,6 +189,11 @@ func (t *InvokeSubagentTool) Parameters() any {
 				"enum":        []string{"none", "low", "medium", "high"},
 				"description": "Optional reasoning effort override for this subagent.",
 			},
+			"isolation": map[string]any{
+				"type":        "string",
+				"enum":        []string{"", "worktree"},
+				"description": "Optional execution isolation mode. Set to 'worktree' to run the subagent inside a dedicated git worktree branch.",
+			},
 		},
 		"required": []string{"task"},
 	}
@@ -278,6 +290,13 @@ func (t *InvokeSubagentTool) Execute(ctx context.Context, argsJSON json.RawMessa
 		}
 	}
 
+	isolation := strings.ToLower(strings.TrimSpace(args.Isolation))
+	switch isolation {
+	case "", "worktree":
+	default:
+		return "", fmt.Errorf("invalid isolation %q: must be \"\" or \"worktree\"", args.Isolation)
+	}
+
 	t.mu.Lock()
 	// 2. Enforce strict depth ceiling: subagents cannot delegate
 	if t.depth > 0 {
@@ -291,12 +310,23 @@ func (t *InvokeSubagentTool) Execute(ctx context.Context, argsJSON json.RawMessa
 		return fmt.Sprintf("Status: failed\nError: maximum subagent delegation quota reached (%d/%d). You must synthesize existing findings and complete the task directly.", t.maxCalls, t.maxCalls), nil
 	}
 	t.callCount++
+	callSeq := t.callCount
 	parentSessionID := t.parentSessionID
 	parentTracker := t.parentTracker
 	toolInterceptor := t.toolInterceptor
 	hookRunner := t.hookRunner
+	execPolicy := t.execPolicy
+	var permissionRules *policy.PermissionRules
+	if t.permissionRules != nil {
+		cp := *t.permissionRules
+		permissionRules = &cp
+	}
+	postEditDiagnostics := t.postEditDiagnostics
+	parentModel := t.model
 	childModel := t.model
 	childEffort := t.reasoningEffort
+	parentProvider := t.provider
+	childWorkspaceDir := t.workspaceDir
 	t.mu.Unlock()
 
 	if custom != nil {
@@ -316,6 +346,22 @@ func (t *InvokeSubagentTool) Execute(ctx context.Context, argsJSON json.RawMessa
 	if effortOverride != "" {
 		childEffort = effortOverride
 	}
+
+	// Optional git worktree isolation
+	var wt *worktree.Worktree
+	if isolation == "worktree" {
+		wtName := fmt.Sprintf("sub-%s-%d", time.Now().Format("20060102-150405"), callSeq)
+		created, err := worktree.Create(ctx, childWorkspaceDir, wtName)
+		if err != nil {
+			return fmt.Sprintf("Status: failed\nError: failed to create isolated worktree: %v", err), nil
+		}
+		wt = created
+		childWorkspaceDir = wt.Path
+	}
+
+	// Cross-provider model override resolution (falls back to parent provider when API key is missing).
+	childProvider, resolvedModel := resolveSubagentProvider(parentProvider, parentModel, childModel)
+	childModel = resolvedModel
 
 	// 4. Build role-gated child tool registry via CloneWithFilter
 	childRegistry := t.buildChildRegistryForAgent(role, custom)
@@ -396,27 +442,39 @@ func (t *InvokeSubagentTool) Execute(ctx context.Context, argsJSON json.RawMessa
 	}
 
 	// 9. Instantiate child engine with depth=1 and local context propagation
-	childEngine := NewEngine(
-		t.provider,
-		childModel,
-		maxSteps,
-		childRegistry,
-		nil, // No MemoryManager for subagents
-		wrappedHandler,
+	childOpts := []EngineOption{
 		WithDepth(1),
 		WithParentSessionID(parentSessionID),
 		WithRole(role),
 		WithSystemPromptOverride(subagentPrompt),
 		WithInheritedInvariants(inheritedInvariants),
 		WithStore(childStore),
-		WithWorkspaceDir(t.workspaceDir),
+		WithWorkspaceDir(childWorkspaceDir),
 		WithCompletionClient(t.compClient),
 		WithReasoningEffort(childEffort),
 		WithIsLocal(t.isLocal),
 		WithMaxContextTokens(t.maxContextTokens),
 		WithToolInterceptor(toolInterceptor),
 		WithHookRunner(hookRunner),
+	}
+	if execPolicy != (policy.Policy{}) {
+		childOpts = append(childOpts, WithExecutionPolicy(execPolicy))
+	}
+	if permissionRules != nil {
+		childOpts = append(childOpts, WithPermissionRules(permissionRules))
+	}
+	childEngine := NewEngine(
+		childProvider,
+		childModel,
+		maxSteps,
+		childRegistry,
+		nil, // No MemoryManager for subagents
+		wrappedHandler,
+		childOpts...,
 	)
+	if postEditDiagnostics != nil {
+		childEngine.SetPostEditDiagnostics(postEditDiagnostics)
+	}
 
 	// 10. Execute child engine inside panic isolation cushion
 	var (
@@ -447,8 +505,9 @@ func (t *InvokeSubagentTool) Execute(ctx context.Context, argsJSON json.RawMessa
 			_ = childStore.IncrementSessionTokens(context.Background(), parentSessionID, execResult.TokenUsage)
 		}
 
-		// B. State tracker modified files rollup for successful worker subagents
-		if role == "worker" && childErr == nil && parentTracker != nil {
+		// B. State tracker modified files rollup for all successful non-readonly subagents
+		isReadOnly := role == "researcher" || (custom != nil && custom.ReadOnly)
+		if !isReadOnly && childErr == nil && parentTracker != nil {
 			for path, rec := range execResult.ModifiedFiles {
 				parentTracker.RecordFileAccess(path, rec.Action)
 			}
@@ -463,7 +522,7 @@ func (t *InvokeSubagentTool) Execute(ctx context.Context, argsJSON json.RawMessa
 		hookPayload := hooks.Payload{
 			Event:      hooks.EventSubagentStop,
 			SessionID:  parentSessionID,
-			Cwd:        t.workspaceDir,
+			Cwd:        childWorkspaceDir,
 			SubagentID: subagentID,
 			Prompt:     task,
 			ToolOutput: summary,
@@ -474,6 +533,11 @@ func (t *InvokeSubagentTool) Execute(ctx context.Context, argsJSON json.RawMessa
 		_ = hookRunner.Run(ctx, hooks.EventSubagentStop, hookPayload)
 	}
 
+	wtMeta := ""
+	if wt != nil {
+		wtMeta = fmt.Sprintf("\nWorktree: %s\nBranch: %s", wt.Path, wt.Branch)
+	}
+
 	// 12. Handle child cancellation and timeout differentiation
 	if ctx.Err() != nil {
 		// Parent context was canceled (e.g. user SIGINT)
@@ -481,20 +545,20 @@ func (t *InvokeSubagentTool) Execute(ctx context.Context, argsJSON json.RawMessa
 	}
 
 	if errors.Is(childCtx.Err(), context.DeadlineExceeded) {
-		return fmt.Sprintf("Status: budget_exhausted\nError: subagent exceeded execution timeout (%v)\nPartial output: %s", DefaultChildTimeout, summary), nil
+		return fmt.Sprintf("Status: budget_exhausted%s\nError: subagent exceeded execution timeout (%v)\nPartial output: %s", wtMeta, DefaultChildTimeout, summary), nil
 	}
 
 	if childErr != nil {
 		if strings.Contains(summary, "[Subagent: budget_exhausted]") {
-			return fmt.Sprintf("Status: budget_exhausted\n%s", summary), nil
+			return fmt.Sprintf("Status: budget_exhausted%s\n%s", wtMeta, summary), nil
 		}
-		return fmt.Sprintf("Status: failed\nError: %v\nOutput: %s", childErr, summary), nil
+		return fmt.Sprintf("Status: failed%s\nError: %v\nOutput: %s", wtMeta, childErr, summary), nil
 	}
 	if strings.Contains(summary, "[Subagent: budget_exhausted]") {
-		return fmt.Sprintf("Status: budget_exhausted\n%s", summary), nil
+		return fmt.Sprintf("Status: budget_exhausted%s\n%s", wtMeta, summary), nil
 	}
 
-	return fmt.Sprintf("Status: success\nRole: %s\nSummary:\n%s", role, summary), nil
+	return fmt.Sprintf("Status: success\nRole: %s%s\nSummary:\n%s", role, wtMeta, summary), nil
 }
 
 // SetToolInterceptor propagates parent-session approval handling into child engines.
@@ -509,6 +573,88 @@ func (t *InvokeSubagentTool) SetHookRunner(runner *hooks.Runner) {
 	t.mu.Lock()
 	t.hookRunner = runner
 	t.mu.Unlock()
+}
+
+// SetExecutionPolicy propagates the parent execution policy into child engines.
+func (t *InvokeSubagentTool) SetExecutionPolicy(p policy.Policy) {
+	t.mu.Lock()
+	t.execPolicy = p
+	t.mu.Unlock()
+}
+
+// SetPermissionRules propagates the parent permission rules into child engines.
+func (t *InvokeSubagentTool) SetPermissionRules(rules *policy.PermissionRules) {
+	t.mu.Lock()
+	if rules == nil {
+		t.permissionRules = nil
+	} else {
+		cp := *rules
+		t.permissionRules = &cp
+	}
+	t.mu.Unlock()
+}
+
+// SetPostEditDiagnostics propagates the parent post-edit diagnostics callback into child engines.
+func (t *InvokeSubagentTool) SetPostEditDiagnostics(fn PostEditDiagnosticsFunc) {
+	t.mu.Lock()
+	t.postEditDiagnostics = fn
+	t.mu.Unlock()
+}
+
+// resolveSubagentProvider builds a cross-provider ModelProvider when targetModel
+// targets another provider (via prefix or claude-*/gemini-* model name) and the
+// corresponding API key is set in the environment. Otherwise it falls back to parentProv.
+func resolveSubagentProvider(parentProv provider.ModelProvider, parentModel, targetModel string) (provider.ModelProvider, string) {
+	trimmed := strings.TrimSpace(targetModel)
+	if trimmed == "" || strings.EqualFold(trimmed, strings.TrimSpace(parentModel)) {
+		return parentProv, targetModel
+	}
+
+	lower := strings.ToLower(trimmed)
+	var apiType, apiKey, strippedModel string
+
+	switch {
+	case strings.HasPrefix(lower, "anthropic/"):
+		apiType = "anthropic"
+		apiKey = strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY"))
+		strippedModel = strings.TrimSpace(trimmed[len("anthropic/"):])
+	case strings.HasPrefix(lower, "claude-"):
+		apiType = "anthropic"
+		apiKey = strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY"))
+		strippedModel = trimmed
+	case strings.HasPrefix(lower, "gemini/"):
+		apiType = "gemini"
+		apiKey = strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))
+		if apiKey == "" {
+			apiKey = strings.TrimSpace(os.Getenv("GOOGLE_API_KEY"))
+		}
+		strippedModel = strings.TrimSpace(trimmed[len("gemini/"):])
+	case strings.HasPrefix(lower, "gemini-"):
+		apiType = "gemini"
+		apiKey = strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))
+		if apiKey == "" {
+			apiKey = strings.TrimSpace(os.Getenv("GOOGLE_API_KEY"))
+		}
+		strippedModel = trimmed
+	case strings.HasPrefix(lower, "openai/"):
+		apiType = "openai"
+		apiKey = strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
+		strippedModel = strings.TrimSpace(trimmed[len("openai/"):])
+	default:
+		return parentProv, targetModel
+	}
+
+	if apiKey == "" || strippedModel == "" {
+		return parentProv, targetModel
+	}
+	prov, err := provider.NewProvider(provider.FactoryConfig{
+		APIType: apiType,
+		APIKey:  apiKey,
+	})
+	if err != nil {
+		return parentProv, targetModel
+	}
+	return prov, strippedModel
 }
 
 // buildChildRegistry constructs a filtered tools.Registry based on the assigned role.

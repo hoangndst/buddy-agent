@@ -18,6 +18,8 @@ import (
 var defaultSoulPrompt string
 
 const (
+	// MaxMemoryBytes caps the size of MEMORY.md before automatic consolidation trims oldest entries.
+	MaxMemoryBytes = 16 * 1024
 	// MaxInstructionFileBytes caps the size of any single AGENTS.md or CLAUDE.md file.
 	MaxInstructionFileBytes = 32 * 1024
 	// MaxTotalInstructionBytes caps the combined size of all loaded instruction files.
@@ -508,7 +510,8 @@ func normalizeSkillSlug(name string) string {
 }
 
 // AppendMemory appends a durable note or finding to MEMORY.md, confined to the
-// workspace root via os.OpenRoot.
+// workspace root via os.OpenRoot. Automatically runs ConsolidateMemory when
+// MEMORY.md exceeds MaxMemoryBytes.
 func (m *Manager) AppendMemory(entry string) (err error) {
 	if err := os.MkdirAll(m.workspace, 0755); err != nil {
 		return fmt.Errorf("failed to ensure workspace directory: %w", err)
@@ -523,17 +526,143 @@ func (m *Manager) AppendMemory(entry string) (err error) {
 	if err != nil {
 		return fmt.Errorf("failed to open MEMORY.md: %w", err)
 	}
-	defer func() {
-		if closeErr := f.Close(); closeErr != nil && err == nil {
-			err = fmt.Errorf("failed to close MEMORY.md: %w", closeErr)
-		}
-	}()
 
 	trimmed := strings.TrimSpace(entry)
 	if _, err := fmt.Fprintf(f, "\n- %s\n", trimmed); err != nil {
+		_ = f.Close()
 		return fmt.Errorf("failed to write to MEMORY.md: %w", err)
 	}
+	var size int64
+	if info, statErr := f.Stat(); statErr == nil {
+		size = info.Size()
+	}
+	if closeErr := f.Close(); closeErr != nil {
+		return fmt.Errorf("failed to close MEMORY.md: %w", closeErr)
+	}
+
+	if size > MaxMemoryBytes {
+		return m.consolidateMemoryFromRoot(root)
+	}
 	return nil
+}
+
+// ConsolidateMemory deduplicates repeated bullet lines in MEMORY.md and trims
+// oldest bullet entries when the file exceeds MaxMemoryBytes, writing the
+// result atomically via os.OpenRoot.
+func (m *Manager) ConsolidateMemory() error {
+	root, err := os.OpenRoot(m.workspace)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to open workspace root: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+	return m.consolidateMemoryFromRoot(root)
+}
+
+func (m *Manager) consolidateMemoryFromRoot(root *os.Root) error {
+	raw, err := root.ReadFile("MEMORY.md")
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to read MEMORY.md: %w", err)
+	}
+
+	consolidated := consolidateMemoryContent(string(raw), MaxMemoryBytes)
+	if consolidated == string(raw) {
+		return nil
+	}
+
+	tmpName := fmt.Sprintf(".MEMORY.md.tmp.%d", os.Getpid())
+	f, err := root.OpenFile(tmpName, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	if err != nil {
+		return fmt.Errorf("failed to create temp MEMORY.md: %w", err)
+	}
+	if _, err := f.WriteString(consolidated); err != nil {
+		_ = f.Close()
+		_ = root.Remove(tmpName)
+		return fmt.Errorf("failed to write temp MEMORY.md: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = root.Remove(tmpName)
+		return fmt.Errorf("failed to close temp MEMORY.md: %w", err)
+	}
+	if err := root.Rename(tmpName, "MEMORY.md"); err != nil {
+		_ = root.Remove(tmpName)
+		return fmt.Errorf("failed to replace MEMORY.md atomically: %w", err)
+	}
+	return nil
+}
+
+func consolidateMemoryContent(raw string, maxBytes int) string {
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+
+	// 1. Deduplicate repeated bullet lines, keeping the most recent occurrence.
+	lastSeen := make(map[string]int)
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "- ") {
+			lastSeen[trimmed] = i
+		}
+	}
+
+	deduped := make([]string, 0, len(lines))
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "- ") {
+			if lastSeen[trimmed] != i {
+				continue
+			}
+		}
+		deduped = append(deduped, line)
+	}
+
+	// Collapse consecutive blank lines left after deduplication.
+	collapsed := collapseBlankLines(deduped)
+	out := strings.Join(collapsed, "\n")
+	if len(out) <= maxBytes {
+		return out
+	}
+
+	// 2. Trim oldest bullet lines until within maxBytes.
+	for len(out) > maxBytes {
+		dropIdx := -1
+		for i, line := range collapsed {
+			if strings.HasPrefix(strings.TrimSpace(line), "- ") {
+				dropIdx = i
+				break
+			}
+		}
+		if dropIdx < 0 {
+			break
+		}
+		collapsed = append(collapsed[:dropIdx], collapsed[dropIdx+1:]...)
+		collapsed = collapseBlankLines(collapsed)
+		out = strings.Join(collapsed, "\n")
+	}
+
+	// 3. Final safety cap if non-bullet content alone exceeds maxBytes.
+	if len(out) > maxBytes {
+		out = strings.TrimSpace(out[:maxBytes])
+	}
+	return out
+}
+
+func collapseBlankLines(lines []string) []string {
+	out := make([]string, 0, len(lines))
+	prevBlank := false
+	for _, line := range lines {
+		isBlank := strings.TrimSpace(line) == ""
+		if isBlank && prevBlank {
+			continue
+		}
+		out = append(out, line)
+		prevBlank = isBlank
+	}
+	return out
 }
 
 // SaveSkill saves a procedural skill to skills/<name>.md using os.OpenRoot confinement.

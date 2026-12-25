@@ -588,14 +588,14 @@ func TestToolsEndToEndAndWorkspaceConfinement(t *testing.T) {
 	reg := tools.NewRegistry(10000)
 	RegisterTools(reg, mgr, ws)
 
-	if len(reg.Tools()) != 4 {
-		t.Fatalf("expected 4 registered LSP tools, got %d", len(reg.Tools()))
+	if len(reg.Tools()) != 6 {
+		t.Fatalf("expected 6 registered LSP tools, got %d", len(reg.Tools()))
 	}
-	if len(reg.OpenAITools()) != 4 {
-		t.Fatalf("expected 4 OpenAI tool schemas, got %d", len(reg.OpenAITools()))
+	if len(reg.OpenAITools()) != 6 {
+		t.Fatalf("expected 6 OpenAI tool schemas, got %d", len(reg.OpenAITools()))
 	}
 
-	// Verify read-only & workspace-confined markers on all 4 tools.
+	// Verify read-only & workspace-confined markers on all 6 tools.
 	for _, tool := range reg.Tools() {
 		ro, ok := tool.(interface{ ReadOnly() bool })
 		if !ok || !ro.ReadOnly() {

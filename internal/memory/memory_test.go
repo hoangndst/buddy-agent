@@ -92,3 +92,65 @@ func TestPromptCannotReadOutsideWorkspaceThroughLinks(t *testing.T) {
 		t.Fatalf("workspace prompt confinement failed: %v", err)
 	}
 }
+
+func TestConsolidateMemoryDeduplicatesAndCapsSize(t *testing.T) {
+	dir := t.TempDir()
+	mgr := NewManager(dir)
+
+	// Deduplication preserves non-bullet lines and keeps most recent occurrence
+	initial := strings.Join([]string{
+		"# Project Facts",
+		"- fact A",
+		"- fact B",
+		"- fact A",
+		"- fact C",
+		"",
+	}, "\n")
+	memPath := filepath.Join(dir, "MEMORY.md")
+	if err := os.WriteFile(memPath, []byte(initial), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.ConsolidateMemory(); err != nil {
+		t.Fatalf("ConsolidateMemory failed: %v", err)
+	}
+	raw, err := os.ReadFile(memPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(raw)
+	if strings.Count(got, "- fact A") != 1 {
+		t.Fatalf("expected deduplicated fact A, got:\n%s", got)
+	}
+	if strings.Index(got, "- fact B") > strings.Index(got, "- fact A") {
+		t.Fatalf("expected most recent fact A after fact B, got:\n%s", got)
+	}
+
+	// Auto-consolidation when AppendMemory crosses MaxMemoryBytes
+	bigNote := strings.Repeat("x", 1024)
+	for i := 0; i < 20; i++ {
+		if err := mgr.AppendMemory(strings.Repeat("a", 8) + string(rune('A'+i)) + " " + bigNote); err != nil {
+			t.Fatalf("AppendMemory %d failed: %v", i, err)
+		}
+	}
+	after, err := os.ReadFile(memPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) > MaxMemoryBytes {
+		t.Fatalf("expected MEMORY.md <= %d bytes after auto-consolidation, got %d", MaxMemoryBytes, len(after))
+	}
+	if !strings.Contains(string(after), "aaaaaaaaT ") {
+		t.Fatal("expected newest entry to be retained after trimming oldest entries")
+	}
+
+	// Verify no leftover temp files
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".tmp.") {
+			t.Fatalf("found leftover temp file: %s", e.Name())
+		}
+	}
+}
