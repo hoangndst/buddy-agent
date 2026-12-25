@@ -82,7 +82,7 @@ func RenderMarkdown(source string, width int) (string, error) {
 	}
 	markdownCacheMu.Unlock()
 
-	preprocessed := source
+	preprocessed := expandEmojiShortcodes(source)
 	if strings.Contains(preprocessed, "mermaid") || strings.Contains(strings.ToLower(preprocessed), "mermaid") {
 		preprocessed = renderMermaidFences(preprocessed, max(1, width-8))
 	}
@@ -147,6 +147,148 @@ func closeUnclosedCodeFence(source string) string {
 		return source + "```"
 	}
 	return source + "\n```"
+}
+
+var emojiShortcodes = map[string]string{
+	":rocket:":           "🚀",
+	":white_check_mark:": "✅",
+	":warning:":          "⚠️",
+	":fire:":             "🔥",
+	":bug:":              "🐛",
+	":sparkles:":         "✨",
+	":memo:":             "📝",
+	":wrench:":           "🔧",
+	":tada:":             "🎉",
+	":eyes:":             "👀",
+	":bulb:":             "💡",
+	":lock:":             "🔒",
+	":package:":          "📦",
+	":zap:":              "⚡",
+	":100:":              "💯",
+	":x:":                "❌",
+	":check:":            "✓",
+	":heart:":            "❤️",
+	":thumbsup:":         "👍",
+	":hourglass:":        "⏳",
+	":gear:":             "⚙️",
+	":mag:":              "🔍",
+	":hammer:":           "🔨",
+	":link:":             "🔗",
+	":shield:":           "🛡️",
+}
+
+// expandEmojiShortcodes replaces common :shortcode: tokens with Unicode emoji
+// outside fenced code blocks and inline backtick code spans.
+func expandEmojiShortcodes(source string) string {
+	if !strings.Contains(source, ":") {
+		return source
+	}
+	lines := strings.Split(source, "\n")
+	inFence := false
+	changed := false
+	for i, line := range lines {
+		trimmed := strings.TrimLeft(line, " \t")
+		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+			inFence = !inFence
+			continue
+		}
+		if inFence || !strings.Contains(line, ":") {
+			continue
+		}
+		expanded := expandEmojiOutsideInlineCode(line)
+		if expanded != line {
+			lines[i] = expanded
+			changed = true
+		}
+	}
+	if !changed {
+		return source
+	}
+	return strings.Join(lines, "\n")
+}
+
+func expandEmojiOutsideInlineCode(line string) string {
+	var out strings.Builder
+	i := 0
+	for i < len(line) {
+		if line[i] == '`' {
+			tickStart := i
+			for i < len(line) && line[i] == '`' {
+				i++
+			}
+			tickLen := i - tickStart
+			out.WriteString(line[tickStart:i])
+			// Copy verbatim until matching closing backtick run or end of line.
+			for i < len(line) {
+				if line[i] == '`' {
+					closeStart := i
+					for i < len(line) && line[i] == '`' {
+						i++
+					}
+					out.WriteString(line[closeStart:i])
+					if i-closeStart == tickLen {
+						break
+					}
+					continue
+				}
+				out.WriteByte(line[i])
+				i++
+			}
+			continue
+		}
+		if line[i] == ':' {
+			end := strings.IndexByte(line[i+1:], ':')
+			if end > 0 && end <= 24 {
+				token := line[i : i+1+end+1]
+				if emoji, ok := emojiShortcodes[token]; ok {
+					out.WriteString(emoji)
+					i += len(token)
+					continue
+				}
+			}
+		}
+		out.WriteByte(line[i])
+		i++
+	}
+	return out.String()
+}
+
+// extractCodeBlocks extracts the inner text of every fenced code block in markdown.
+func extractCodeBlocks(markdown string) []string {
+	if !strings.Contains(markdown, "```") && !strings.Contains(markdown, "~~~") {
+		return nil
+	}
+	lines := strings.Split(markdown, "\n")
+	var blocks []string
+	var current []string
+	fence := ""
+	for _, line := range lines {
+		trimmed := strings.TrimLeft(line, " \t")
+		if fence == "" {
+			if strings.HasPrefix(trimmed, "```") {
+				fence = "```"
+				current = nil
+				continue
+			}
+			if strings.HasPrefix(trimmed, "~~~") {
+				fence = "~~~"
+				current = nil
+				continue
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, fence) && strings.TrimSpace(trimmed[len(fence):]) == "" {
+			blocks = append(blocks, strings.Join(current, "\n"))
+			fence = ""
+			current = nil
+			continue
+		}
+		current = append(current, line)
+	}
+	if fence != "" && len(current) > 0 {
+		blocks = append(blocks, strings.Join(current, "\n"))
+	}
+	return blocks
 }
 
 func markdownStyle(width int) glamour.TermRendererOption {

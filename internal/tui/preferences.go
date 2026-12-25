@@ -15,7 +15,9 @@ const preferencesFileName = "preferences.json"
 
 // Preferences stores user-level TUI preferences persisted under ~/.buddy/preferences.json.
 type Preferences struct {
-	Theme string `json:"theme,omitempty"`
+	Theme      string            `json:"theme,omitempty"`
+	VimMode    bool              `json:"vim_mode,omitempty"`
+	Statusline *StatuslineConfig `json:"statusline,omitempty"`
 }
 
 // PreferencesPath returns the canonical path to ~/.buddy/preferences.json under home.
@@ -26,6 +28,24 @@ func PreferencesPath(home string) string {
 	return filepath.Join(home, ".buddy", preferencesFileName)
 }
 
+// LoadPreferences loads all persisted TUI preferences from ~/.buddy/preferences.json.
+// Missing or corrupt files return a zero-value Preferences struct.
+func LoadPreferences(home string) Preferences {
+	path := PreferencesPath(home)
+	if path == "" {
+		return Preferences{}
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Preferences{}
+	}
+	var prefs Preferences
+	if err := json.Unmarshal(data, &prefs); err != nil {
+		return Preferences{}
+	}
+	return prefs
+}
+
 // LoadThemePreference loads the persisted theme name from ~/.buddy/preferences.json.
 // When NO_COLOR is set in the environment, it returns "mono" so color preferences
 // never override NO_COLOR.
@@ -33,18 +53,7 @@ func LoadThemePreference(home string) string {
 	if os.Getenv("NO_COLOR") != "" {
 		return "mono"
 	}
-	path := PreferencesPath(home)
-	if path == "" {
-		return ""
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	var prefs Preferences
-	if err := json.Unmarshal(data, &prefs); err != nil {
-		return ""
-	}
+	prefs := LoadPreferences(home)
 	name := strings.ToLower(strings.TrimSpace(prefs.Theme))
 	if _, ok := ThemePresetByName(name); !ok {
 		return ""
@@ -73,16 +82,58 @@ func SaveThemePreference(home, theme string) error {
 	if _, ok := ThemePresetByName(name); !ok {
 		return fmt.Errorf("unknown theme %q", theme)
 	}
+	return updatePreferences(home, func(p *Preferences) {
+		p.Theme = name
+	})
+}
+
+// SaveVimModePreference atomically persists the VimMode toggle to ~/.buddy/preferences.json.
+func SaveVimModePreference(home string, enabled bool) error {
+	if strings.TrimSpace(home) == "" {
+		return errors.New("home directory is required")
+	}
+	return updatePreferences(home, func(p *Preferences) {
+		p.VimMode = enabled
+	})
+}
+
+// SaveStatuslinePreference atomically persists the StatuslineConfig to ~/.buddy/preferences.json.
+func SaveStatuslinePreference(home string, cfg StatuslineConfig) error {
+	if strings.TrimSpace(home) == "" {
+		return errors.New("home directory is required")
+	}
+	cp := cfg
+	return updatePreferences(home, func(p *Preferences) {
+		p.Statusline = &cp
+	})
+}
+
+// SavePreferences atomically writes the full Preferences struct to ~/.buddy/preferences.json.
+func SavePreferences(home string, prefs Preferences) error {
+	if strings.TrimSpace(home) == "" {
+		return errors.New("home directory is required")
+	}
+	if name := strings.ToLower(strings.TrimSpace(prefs.Theme)); name != "" {
+		if _, ok := ThemePresetByName(name); !ok {
+			return fmt.Errorf("unknown theme %q", prefs.Theme)
+		}
+		prefs.Theme = name
+	}
+	return writePreferencesAtomic(home, prefs)
+}
+
+func updatePreferences(home string, mutate func(*Preferences)) error {
+	prefs := LoadPreferences(home)
+	mutate(&prefs)
+	return writePreferencesAtomic(home, prefs)
+}
+
+func writePreferencesAtomic(home string, prefs Preferences) error {
 	dir := filepath.Join(home, ".buddy")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create preferences directory: %w", err)
 	}
 	path := filepath.Join(dir, preferencesFileName)
-	var prefs Preferences
-	if existing, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(existing))) > 0 {
-		_ = json.Unmarshal(existing, &prefs)
-	}
-	prefs.Theme = name
 	encoded, err := json.MarshalIndent(prefs, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal preferences: %w", err)

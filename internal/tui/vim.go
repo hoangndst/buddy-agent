@@ -30,6 +30,13 @@ func (c *Composer) VimInsertMode() bool { return !c.vimMode || c.vimInsert }
 // VimVisualMode reports whether the composer is currently in VISUAL mode.
 func (c *Composer) VimVisualMode() bool { return c.vimMode && c.vimVisual }
 
+// VimConsumesEsc reports whether pressing Esc should be consumed by Vim mode
+// (leaving INSERT/VISUAL mode or canceling a pending operator/find chord)
+// rather than interrupting an active run.
+func (c *Composer) VimConsumesEsc() bool {
+	return c.VimMode() && (c.VimInsertMode() || c.VimVisualMode() || c.vimPending != "")
+}
+
 // VimModeLabel returns "INSERT", "VISUAL", "NORMAL", or "" when Vim mode is disabled.
 func (c *Composer) VimModeLabel() string {
 	if !c.vimMode {
