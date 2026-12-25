@@ -138,7 +138,7 @@ func extractResponsesReasoningDelta(event responses.ResponseStreamEventUnion) st
 }
 
 func responseParams(req GenerateRequest) (responses.ResponseNewParams, []option.RequestOption) {
-	inputItems := mapMessagesToResponseInputs(req.Messages)
+	inputItems := mapMessagesToResponseInputs(attachImagesToLastUserMessage(req.Messages, req.PendingImages))
 
 	params := responses.ResponseNewParams{
 		Model: req.Model,
@@ -203,6 +203,7 @@ func normalizeResponse(resp *responses.Response) (*GenerateResponse, error) {
 		PromptTokens:     resp.Usage.InputTokens,
 		CompletionTokens: resp.Usage.OutputTokens,
 		ReasoningTokens:  resp.Usage.OutputTokensDetails.ReasoningTokens,
+		CacheReadTokens:  resp.Usage.InputTokensDetails.CachedTokens,
 		TotalTokens:      resp.Usage.TotalTokens,
 	}
 
@@ -245,6 +246,23 @@ func mapMessagesToResponseInputs(msgs []openai.ChatCompletionMessageParamUnion) 
 					msg.OfUser.Content.OfString.Value,
 					responses.EasyInputMessageRoleUser,
 				))
+			} else if len(msg.OfUser.Content.OfArrayOfContentParts) > 0 {
+				contentList := make(responses.ResponseInputMessageContentListParam, 0, len(msg.OfUser.Content.OfArrayOfContentParts))
+				for _, part := range msg.OfUser.Content.OfArrayOfContentParts {
+					if part.OfText != nil {
+						contentList = append(contentList, responses.ResponseInputContentParamOfInputText(part.OfText.Text))
+					} else if part.OfImageURL != nil && part.OfImageURL.ImageURL.URL != "" {
+						imgPart := responses.ResponseInputContentParamOfInputImage(responses.ResponseInputImageDetailAuto)
+						imgPart.OfInputImage.ImageURL = openai.String(part.OfImageURL.ImageURL.URL)
+						contentList = append(contentList, imgPart)
+					}
+				}
+				if len(contentList) > 0 {
+					items = append(items, responses.ResponseInputItemParamOfMessage(
+						contentList,
+						responses.EasyInputMessageRoleUser,
+					))
+				}
 			}
 			continue
 		}

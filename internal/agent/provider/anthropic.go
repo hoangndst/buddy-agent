@@ -84,10 +84,17 @@ type anthropicTool struct {
 	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
 }
 
+type anthropicImageSource struct {
+	Type      string `json:"type"`
+	MediaType string `json:"media_type"`
+	Data      string `json:"data"`
+}
+
 type anthropicContentBlock struct {
 	Type         string                 `json:"type"`
 	Text         string                 `json:"text,omitempty"`
 	Thinking     string                 `json:"thinking,omitempty"`
+	Source       *anthropicImageSource  `json:"source,omitempty"`
 	ID           string                 `json:"id,omitempty"`
 	Name         string                 `json:"name,omitempty"`
 	Input        json.RawMessage        `json:"input,omitempty"`
@@ -166,7 +173,7 @@ func (p *AnthropicProvider) buildRequest(req GenerateRequest, stream bool) anthr
 		maxTokens = thinking.BudgetTokens + 4096
 	}
 
-	systemBlocks, messages := mapMessagesToAnthropic(req.Messages)
+	systemBlocks, messages := mapMessagesToAnthropic(attachImagesToLastUserMessage(req.Messages, req.PendingImages))
 
 	// Apply ephemeral prompt caching to the system boundary.
 	if len(systemBlocks) > 0 {
@@ -249,6 +256,28 @@ func mapMessagesToAnthropic(msgs []openai.ChatCompletionMessageParamUnion) ([]an
 					Type: "text",
 					Text: msg.OfUser.Content.OfString.Value,
 				})
+			} else if len(msg.OfUser.Content.OfArrayOfContentParts) > 0 {
+				var blocks []anthropicContentBlock
+				for _, part := range msg.OfUser.Content.OfArrayOfContentParts {
+					if part.OfText != nil {
+						blocks = append(blocks, anthropicContentBlock{
+							Type: "text",
+							Text: part.OfText.Text,
+						})
+					} else if part.OfImageURL != nil {
+						if img, ok := parseImageDataURI(part.OfImageURL.ImageURL.URL); ok {
+							blocks = append(blocks, anthropicContentBlock{
+								Type: "image",
+								Source: &anthropicImageSource{
+									Type:      "base64",
+									MediaType: img.MIMEType,
+									Data:      img.Base64Data,
+								},
+							})
+						}
+					}
+				}
+				appendMsg("user", blocks...)
 			}
 			continue
 		}
@@ -390,6 +419,8 @@ func (p *AnthropicProvider) Generate(ctx context.Context, req GenerateRequest) (
 	usage := TokenUsage{
 		PromptTokens:     promptTokens,
 		CompletionTokens: parsed.Usage.OutputTokens,
+		CacheReadTokens:  parsed.Usage.CacheReadInputTokens,
+		CacheWriteTokens: parsed.Usage.CacheCreationInputTokens,
 		TotalTokens:      promptTokens + parsed.Usage.OutputTokens,
 	}
 
@@ -491,6 +522,8 @@ func (p *AnthropicProvider) GenerateStreamWithCallbacks(ctx context.Context, req
 		switch typ {
 		case "message_start":
 			usage.PromptTokens = ev.Message.Usage.InputTokens + ev.Message.Usage.CacheCreationInputTokens + ev.Message.Usage.CacheReadInputTokens
+			usage.CacheReadTokens = ev.Message.Usage.CacheReadInputTokens
+			usage.CacheWriteTokens = ev.Message.Usage.CacheCreationInputTokens
 		case "content_block_start":
 			switch ev.ContentBlock.Type {
 			case "text":
