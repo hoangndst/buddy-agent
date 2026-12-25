@@ -582,6 +582,89 @@ func SaveLocalRule(workspace string, decision PermissionDecision, rule string) e
 		rules.Deny = mergeUnique(rules.Deny, []string{rule})
 	}
 
+	return writeLocalRulesAtomic(root, rules)
+}
+
+// RemoveLocalRule removes rule from the given decision bucket in
+// <workspace>/.buddy/permissions.local.json, confined to workspace via
+// os.OpenRoot, using an atomic 0600 temp-file rename. It returns true if the
+// rule was found and removed.
+func RemoveLocalRule(workspace string, decision PermissionDecision, rule string) (bool, error) {
+	rule = strings.TrimSpace(rule)
+	if rule == "" {
+		return false, fmt.Errorf("invalid permission rule %q", rule)
+	}
+	switch decision {
+	case DecisionAllow, DecisionAsk, DecisionDeny:
+	default:
+		return false, fmt.Errorf("invalid permission decision %q (expected allow, ask, or deny)", decision)
+	}
+
+	localRulesMu.Lock()
+	defer localRulesMu.Unlock()
+
+	root, err := os.OpenRoot(workspace)
+	if err != nil {
+		return false, fmt.Errorf("open workspace root: %w", err)
+	}
+	defer root.Close()
+
+	rel := path.Join(localPermissionsDir, localPermissionsFile)
+	existing, err := root.ReadFile(rel)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("read local permission rules %s: %w", rel, err)
+	}
+	rules, err := unmarshalRules(existing, rel)
+	if err != nil {
+		return false, err
+	}
+
+	var removed bool
+	switch decision {
+	case DecisionAllow:
+		rules.Allow, removed = removeExactRule(rules.Allow, rule)
+	case DecisionAsk:
+		rules.Ask, removed = removeExactRule(rules.Ask, rule)
+	case DecisionDeny:
+		rules.Deny, removed = removeExactRule(rules.Deny, rule)
+	}
+	if !removed {
+		return false, nil
+	}
+
+	if err := writeLocalRulesAtomic(root, rules); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func removeExactRule(list []string, target string) ([]string, bool) {
+	if len(list) == 0 {
+		return nil, false
+	}
+	out := make([]string, 0, len(list))
+	removed := false
+	for _, item := range list {
+		if strings.TrimSpace(item) == target {
+			removed = true
+			continue
+		}
+		out = append(out, item)
+	}
+	if !removed {
+		return list, false
+	}
+	if len(out) == 0 {
+		return nil, true
+	}
+	return out, true
+}
+
+func writeLocalRulesAtomic(root *os.Root, rules PermissionRules) error {
+	rel := path.Join(localPermissionsDir, localPermissionsFile)
 	encoded, err := json.MarshalIndent(rules, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal permission rules: %w", err)

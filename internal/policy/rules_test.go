@@ -324,3 +324,149 @@ func TestSaveLocalRuleConcurrent(t *testing.T) {
 		t.Fatalf("got %d saved allow rules, want %d: %v", len(rules.Allow), n, rules.Allow)
 	}
 }
+
+func TestRemoveLocalRule(t *testing.T) {
+	workspace := t.TempDir()
+
+	// Missing file returns (false, nil).
+	removed, err := RemoveLocalRule(workspace, DecisionAllow, "Glob")
+	if err != nil {
+		t.Fatalf("RemoveLocalRule on missing file: %v", err)
+	}
+	if removed {
+		t.Fatal("expected removed=false on missing file")
+	}
+
+	// Invalid inputs.
+	if _, err := RemoveLocalRule(workspace, DecisionAllow, "   "); err == nil {
+		t.Fatal("expected error for empty rule")
+	}
+	if _, err := RemoveLocalRule(workspace, PermissionDecision("maybe"), "Glob"); err == nil {
+		t.Fatal("expected error for invalid decision")
+	}
+
+	// Seed rules.
+	if err := SaveLocalRule(workspace, DecisionAllow, "Glob"); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveLocalRule(workspace, DecisionAllow, "Bash(go test *)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveLocalRule(workspace, DecisionDeny, "Read(.env)"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Absent rule returns (false, nil).
+	removed, err = RemoveLocalRule(workspace, DecisionAllow, "Bash(ls)")
+	if err != nil {
+		t.Fatalf("RemoveLocalRule absent: %v", err)
+	}
+	if removed {
+		t.Fatal("expected removed=false for absent rule")
+	}
+
+	// Removing from wrong bucket returns (false, nil).
+	removed, err = RemoveLocalRule(workspace, DecisionDeny, "Glob")
+	if err != nil {
+		t.Fatalf("RemoveLocalRule wrong bucket: %v", err)
+	}
+	if removed {
+		t.Fatal("expected removed=false for rule in different bucket")
+	}
+
+	// Remove existing rule.
+	removed, err = RemoveLocalRule(workspace, DecisionAllow, "Glob")
+	if err != nil {
+		t.Fatalf("RemoveLocalRule existing: %v", err)
+	}
+	if !removed {
+		t.Fatal("expected removed=true for existing rule")
+	}
+
+	// Check file mode remains 0600.
+	info, err := os.Stat(filepath.Join(workspace, ".buddy", "permissions.local.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Errorf("local permissions file mode after remove = %o, want 0600", perm)
+	}
+
+	rules, err := LoadLocalRules(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(rules.Allow, []string{"Bash(go test *)"}) {
+		t.Errorf("rules.Allow = %v, want [Bash(go test *)]", rules.Allow)
+	}
+	if !slices.Equal(rules.Deny, []string{"Read(.env)"}) {
+		t.Errorf("rules.Deny = %v, want [Read(.env)]", rules.Deny)
+	}
+
+	// Removing again returns (false, nil).
+	removed, err = RemoveLocalRule(workspace, DecisionAllow, "Glob")
+	if err != nil {
+		t.Fatalf("RemoveLocalRule second time: %v", err)
+	}
+	if removed {
+		t.Fatal("expected removed=false after already removed")
+	}
+}
+
+func TestRemoveLocalRuleSymlinkEscapeAndConcurrent(t *testing.T) {
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "permissions.local.json")
+	if err := os.WriteFile(outsideFile, []byte(`{"allow":["Glob"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symWS := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(symWS, ".buddy")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RemoveLocalRule(symWS, DecisionAllow, "Glob"); err == nil {
+		t.Fatal("expected RemoveLocalRule to reject symlinked .buddy escaping workspace")
+	}
+
+	workspace := t.TempDir()
+	const n = 10
+	for i := range n {
+		if err := SaveLocalRule(workspace, DecisionAllow, fmt.Sprintf("Bash(echo %d)", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, n*2)
+	for i := range n {
+		wg.Add(2)
+		go func(idx int) {
+			defer wg.Done()
+			removed, err := RemoveLocalRule(workspace, DecisionAllow, fmt.Sprintf("Bash(echo %d)", idx))
+			if err != nil {
+				errs <- err
+			} else if !removed {
+				errs <- fmt.Errorf("expected rule %d to be removed", idx)
+			}
+		}(i)
+		go func(idx int) {
+			defer wg.Done()
+			errs <- SaveLocalRule(workspace, DecisionDeny, fmt.Sprintf("Read(file%d)", idx))
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent RemoveLocalRule/SaveLocalRule failed: %v", err)
+		}
+	}
+	rules, err := LoadLocalRules(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rules.Allow) != 0 {
+		t.Errorf("expected all allow rules removed, got %v", rules.Allow)
+	}
+	if len(rules.Deny) != n {
+		t.Errorf("expected %d deny rules, got %d", n, len(rules.Deny))
+	}
+}
