@@ -64,6 +64,30 @@ func (a *ToolAdapter) Description() string {
 	return a.tool.Description
 }
 
+// Annotations returns a shallow copy of the MCP tool annotations, or nil if omitted.
+func (a *ToolAdapter) Annotations() *mcp.ToolAnnotations {
+	if a.tool.Annotations == nil {
+		return nil
+	}
+	cp := *a.tool.Annotations
+	return &cp
+}
+
+// ReadOnlyHint reports the MCP server's declared ReadOnlyHint annotation and whether
+// annotations were provided at all.
+func (a *ToolAdapter) ReadOnlyHint() (hint bool, set bool) {
+	if a.tool.Annotations == nil {
+		return false, false
+	}
+	return a.tool.Annotations.ReadOnlyHint, true
+}
+
+// IsReadOnly returns true only when the MCP server explicitly declared ReadOnlyHint=true.
+func (a *ToolAdapter) IsReadOnly() bool {
+	hint, set := a.ReadOnlyHint()
+	return set && hint
+}
+
 // Parameters returns canonicalized OpenAI function parameters.
 func (a *ToolAdapter) Parameters() any {
 	return tools.CanonicalizeParameters(a.tool.InputSchema)

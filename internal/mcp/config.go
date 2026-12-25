@@ -31,6 +31,7 @@ type ServerConfig struct {
 	// Remote HTTP/SSE transport parameters
 	URL     string            `json:"url,omitempty"`
 	Headers map[string]string `json:"headers,omitempty"`
+	OAuth   *OAuthConfig      `json:"oauth,omitempty"`
 
 	// Context token protection filters
 	IncludeTools []string `json:"includeTools,omitempty"`
