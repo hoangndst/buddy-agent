@@ -26,10 +26,12 @@ import (
 	"github.com/hoangndst/buddy-agent/internal/agent"
 	"github.com/hoangndst/buddy-agent/internal/client"
 	"github.com/hoangndst/buddy-agent/internal/cmdutil"
+	"github.com/hoangndst/buddy-agent/internal/config"
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
 	"github.com/hoangndst/buddy-agent/internal/execenv"
 	"github.com/hoangndst/buddy-agent/internal/ext"
 	"github.com/hoangndst/buddy-agent/internal/mcp"
+	"github.com/hoangndst/buddy-agent/internal/memory"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
 	"github.com/hoangndst/buddy-agent/internal/policy"
 	"github.com/hoangndst/buddy-agent/internal/tui"
@@ -84,6 +86,7 @@ type conversationTUI struct {
 	interruptOnStart        bool
 	planMode                bool
 	userHome                string
+	configLoader            func() (*config.Config, error)
 	checkpoints             []protocol.ConversationCheckpoint
 	rewindMode              string
 	lastEscAt               time.Time
@@ -372,6 +375,9 @@ func runConversationTUIWithAPI(ctx context.Context, f *cmdutil.Factory, api conv
 		ui:              uiModel,
 		userHome:        home,
 	}
+	if f != nil && f.ConfigLoader != nil {
+		m.configLoader = f.ConfigLoader
+	}
 	for _, command := range []tui.SlashCommand{
 		{Name: "/status", Description: "Show workspace, approvals and tool access"},
 		{Name: "/help", Description: "Show available commands"},
@@ -396,6 +402,10 @@ func runConversationTUIWithAPI(ctx context.Context, f *cmdutil.Factory, api conv
 		{Name: "/rewind", Description: "Rewind files/context to a checkpoint", ArgsHint: "[code|chat|both]"},
 		{Name: "/fork", Description: "Fork the current conversation into a new branch"},
 		{Name: "/sessions", Description: "Open workspace and session switcher"},
+		{Name: "/doctor", Description: "Run environment and workspace diagnostics"},
+		{Name: "/memory", Description: "Show memory files, instructions hierarchy, and skills"},
+		{Name: "/init", Description: "Inspect the workspace and create or update AGENTS.md"},
+		{Name: "/review", Description: "Review uncommitted changes or diff against a base ref", ArgsHint: "[base]"},
 	} {
 		m.ui.Composer.Commands.Register(command)
 	}
@@ -1825,6 +1835,63 @@ func (m *conversationTUI) handlePromptInput(input string) tea.Cmd {
 		m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Help", Body: strings.TrimSpace(help.String()), CreatedAt: time.Now()})
 		return nil
 	}
+	if text == "/doctor" {
+		if custom, ok := m.customCommands["/doctor"]; ok {
+			return tui.EmitAction(tui.Action{Kind: tui.ActionSubmitPrompt, Prompt: ext.ExpandCommand(custom, ""), Mode: string(persistence.SubmissionQueue)})
+		}
+		var cfg *config.Config
+		if m.configLoader != nil {
+			if loaded, err := m.configLoader(); err == nil {
+				cfg = loaded
+			}
+		}
+		if cfg == nil {
+			cfg = &config.Config{
+				WorkspaceDir:     m.workspace,
+				Model:            m.startParams.Model,
+				BaseURL:          m.startParams.BaseURL,
+				DBPath:           m.databasePath,
+				MaxSteps:         m.startParams.MaxSteps,
+				MaxContextTokens: m.startParams.MaxContextTokens,
+				MaxOutputChars:   m.startParams.MaxOutputChars,
+				WorkingTailSize:  m.startParams.WorkingTailSize,
+				APIType:          m.startParams.APIType,
+			}
+			if m.startParams.APIKey != nil {
+				cfg.APIKey = *m.startParams.APIKey
+			}
+			if m.startParams.ReasoningEffort != nil {
+				cfg.ReasoningEffort = *m.startParams.ReasoningEffort
+			}
+		}
+		ctx := m.ctx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		report := RunDoctorReport(ctx, m.workspace, m.userHome, cfg)
+		m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Doctor", Body: strings.TrimSpace(report.Format()), CreatedAt: time.Now()})
+		return nil
+	}
+	if text == "/memory" {
+		if custom, ok := m.customCommands["/memory"]; ok {
+			return tui.EmitAction(tui.Action{Kind: tui.ActionSubmitPrompt, Prompt: ext.ExpandCommand(custom, ""), Mode: string(persistence.SubmissionQueue)})
+		}
+		m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Memory", Body: formatMemorySummary(m.workspace), CreatedAt: time.Now()})
+		return nil
+	}
+	if text == "/init" {
+		if custom, ok := m.customCommands["/init"]; ok {
+			return tui.EmitAction(tui.Action{Kind: tui.ActionSubmitPrompt, Prompt: ext.ExpandCommand(custom, ""), Mode: string(persistence.SubmissionQueue)})
+		}
+		return tui.EmitAction(tui.Action{Kind: tui.ActionSubmitPrompt, Prompt: initCommandPrompt, Mode: string(persistence.SubmissionQueue)})
+	}
+	if text == "/review" || strings.HasPrefix(text, "/review ") {
+		base := strings.TrimSpace(strings.TrimPrefix(text, "/review"))
+		if custom, ok := m.customCommands["/review"]; ok {
+			return tui.EmitAction(tui.Action{Kind: tui.ActionSubmitPrompt, Prompt: ext.ExpandCommand(custom, base), Mode: string(persistence.SubmissionQueue)})
+		}
+		return tui.EmitAction(tui.Action{Kind: tui.ActionSubmitPrompt, Prompt: reviewCommandPrompt(base), Mode: string(persistence.SubmissionQueue)})
+	}
 	if text == "/diff" {
 		if m.conversation == "" {
 			m.errorText = "Start or resume a conversation before opening /diff."
@@ -1904,6 +1971,62 @@ func (m *conversationTUI) copyLatestResponse() tea.Cmd {
 	}
 	m.noticeText = "No completed response to copy yet."
 	return nil
+}
+
+func formatMemorySummary(workspace string) string {
+	var b strings.Builder
+	b.WriteString("Memory files:\n")
+	for _, name := range []string{"SOUL.md", "USER.md", "MEMORY.md"} {
+		info, err := os.Stat(filepath.Join(workspace, name))
+		if err == nil && !info.IsDir() {
+			fmt.Fprintf(&b, "  ✓ %s (%d bytes)\n", name, info.Size())
+		} else {
+			fmt.Fprintf(&b, "  · %s (not present)\n", name)
+		}
+	}
+
+	mgr := memory.NewManager(workspace)
+	b.WriteString("\nInstructions hierarchy (AGENTS.md / CLAUDE.md):\n")
+	instructions, err := mgr.LoadInstructions()
+	if err != nil {
+		fmt.Fprintf(&b, "  ! error: %v\n", err)
+	} else if len(instructions) == 0 {
+		b.WriteString("  (none)\n")
+	} else {
+		for _, inst := range instructions {
+			suffix := ""
+			if inst.Truncated {
+				suffix = " (truncated)"
+			}
+			fmt.Fprintf(&b, "  ✓ %s (%d bytes)%s\n", inst.Path, len(inst.Content), suffix)
+		}
+	}
+
+	b.WriteString("\nSkills:\n")
+	skills, err := mgr.ListSkills()
+	if err != nil {
+		fmt.Fprintf(&b, "  ! error: %v\n", err)
+	} else if len(skills) == 0 {
+		b.WriteString("  (none)\n")
+	} else {
+		for _, sk := range skills {
+			if sk.Description != "" {
+				fmt.Fprintf(&b, "  - %s: %s\n", sk.Name, sk.Description)
+			} else {
+				fmt.Fprintf(&b, "  - %s\n", sk.Name)
+			}
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+const initCommandPrompt = "Inspect this workspace using repo_map, directory listings, and key build/test/config files (such as go.mod, package.json, Makefile, README.md, and existing AGENTS.md if present). Then write or update a concise, accurate AGENTS.md at the workspace root documenting the repository layout, build/test commands, architecture conventions, and key guidelines for coding agents."
+
+func reviewCommandPrompt(base string) string {
+	if base != "" {
+		return fmt.Sprintf("Perform a focused code review of `git diff %s...HEAD` in this workspace. Inspect the changed files in context as needed and report real bugs, security or race-condition issues, regressions, and missing tests with `file:line` citations, ordered by severity.", base)
+	}
+	return "Perform a focused code review of uncommitted changes (`git status` and `git diff`, plus `git diff --cached`) in this workspace. Inspect the changed files in context as needed and report real bugs, security or race-condition issues, regressions, and missing tests with `file:line` citations, ordered by severity."
 }
 
 func openExternalLink(raw string) tea.Cmd {

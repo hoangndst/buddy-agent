@@ -23,6 +23,7 @@ import (
 	mcpcmd "github.com/hoangndst/buddy-agent/internal/cmd/mcp"
 	sessioncmd "github.com/hoangndst/buddy-agent/internal/cmd/session"
 	"github.com/hoangndst/buddy-agent/internal/cmdutil"
+	"github.com/hoangndst/buddy-agent/internal/config"
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
 	"github.com/hoangndst/buddy-agent/internal/execenv"
 	"github.com/hoangndst/buddy-agent/internal/ext"
@@ -30,6 +31,7 @@ import (
 	"github.com/hoangndst/buddy-agent/internal/memory"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
 	"github.com/hoangndst/buddy-agent/internal/policy"
+	"github.com/hoangndst/buddy-agent/internal/worktree"
 	"github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
 	"github.com/spf13/cobra"
@@ -65,6 +67,7 @@ func NewRootCmd(source *cmdutil.Factory) *cobra.Command {
 	var outputFormat string
 	var printPrompt string
 	var imagePaths []string
+	var worktreeName string
 
 	rootCmd := &cobra.Command{
 		Use:   "buddy [task]",
@@ -82,6 +85,11 @@ three-partition context memory compaction, and Model Context Protocol (MCP) inte
 			}
 			if continueConversation && (len(args) > 0 || printPrompt != "") {
 				return fmt.Errorf("--continue cannot be combined with a task argument")
+			}
+			if worktreeName != "" {
+				if err := applyWorktree(c.Context(), f, worktreeName, outputFormat); err != nil {
+					return err
+				}
 			}
 			if printPrompt != "" {
 				images, err := loadImageAttachments(f, imagePaths)
@@ -123,6 +131,8 @@ three-partition context memory compaction, and Model Context Protocol (MCP) inte
 	rootCmd.PersistentFlags().StringVar(&outputFormat, "output-format", outputFormatText, "Output format for headless task execution (text, json, stream-json)")
 	rootCmd.Flags().StringVarP(&printPrompt, "print", "p", "", "Run a single prompt non-interactively and print the result")
 	rootCmd.Flags().StringSliceVarP(&imagePaths, "image", "i", nil, "Attach image file(s) relative to workspace (png, jpg, webp, gif)")
+	rootCmd.Flags().StringVarP(&worktreeName, "worktree", "w", "", "Run in an isolated git worktree under .buddy/worktrees/<name>")
+	rootCmd.Flags().Lookup("worktree").NoOptDefVal = "auto"
 
 	rootCmd.PersistentFlags().StringVar(&f.Policy.Sandbox, "sandbox", f.Policy.Sandbox, "Tool filesystem policy (read-only, workspace-write, full-access)")
 	rootCmd.PersistentFlags().StringVar(&f.Policy.Approval, "approval", f.Policy.Approval, "Tool approval (always, on-request, never)")
@@ -162,8 +172,47 @@ three-partition context memory compaction, and Model Context Protocol (MCP) inte
 	rootCmd.AddCommand(daemoncmd.NewCmdDaemon(f))
 	rootCmd.AddCommand(NewCmdAttach(f))
 	rootCmd.AddCommand(NewStatsCmd(f))
+	rootCmd.AddCommand(NewDoctorCmd(f))
 
 	return rootCmd
+}
+
+func applyWorktree(ctx context.Context, f *cmdutil.Factory, worktreeName, outputFormat string) error {
+	workspace := "."
+	if f.WorkDir != nil {
+		if wd, err := f.WorkDir(); err == nil && wd != "" {
+			workspace = wd
+		}
+	}
+	name := worktreeName
+	if name == "auto" {
+		name = ""
+	}
+	wt, err := worktree.Create(ctx, workspace, name)
+	if err != nil {
+		return err
+	}
+	f.WorkDir = func() (string, error) {
+		return wt.Path, nil
+	}
+	origConfigLoader := f.ConfigLoader
+	if origConfigLoader != nil {
+		f.ConfigLoader = func() (*config.Config, error) {
+			cfg, err := origConfigLoader()
+			if err != nil || cfg == nil {
+				return cfg, err
+			}
+			cloned := *cfg
+			cloned.WorkspaceDir = wt.Path
+			return &cloned, nil
+		}
+	}
+	noticeOut := f.IOStreams.Out
+	if outputFormat == outputFormatJSON || outputFormat == outputFormatStreamJSON {
+		noticeOut = f.IOStreams.ErrOut
+	}
+	_, _ = fmt.Fprintf(noticeOut, "Using isolated worktree: %s (branch %s)\n", wt.Path, wt.Branch)
+	return nil
 }
 
 // formatToolPreview produces clean, human-readable tool invocation previews.

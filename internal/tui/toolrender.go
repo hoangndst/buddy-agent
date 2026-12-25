@@ -40,7 +40,8 @@ func isReadOnlyExplorationTool(tool string) bool {
 		"repo_map",
 		"recall_sessions",
 		"load_skill",
-		"web_fetch":
+		"web_fetch",
+		"web_search":
 		return true
 	default:
 		return false

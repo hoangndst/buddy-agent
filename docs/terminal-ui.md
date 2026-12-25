@@ -38,7 +38,7 @@ The footer status line displays:
 
 At compact sizes (40–79 columns or 12–23 rows), Buddy shortens the header and trims secondary hints. Below 40 columns or 12 rows, it hides optional metadata before the active interaction.
 
-The transcript scrolls independently from the composer; use the mouse wheel or `PageUp`/`PageDown` to inspect history. Read-only exploration tool calls (`list_directory`, `read_file`, `search_files`, `glob`, `lsp_diagnostics`, `lsp_definition`, `lsp_references`, `lsp_hover`, `repo_map`, `recall_sessions`, `load_skill`, `web_fetch`) collapse by default when they succeed and render compact summaries (such as `Explored files`), while failed tool calls expand automatically. Long outputs (> 500 chars or paged output refs) also collapse by default. Model reasoning events appear as collapsible `▸ Thinking…` / `▾ Thinking…` blocks toggled with `Ctrl+T` or via transcript focus.
+The transcript scrolls independently from the composer; use the mouse wheel or `PageUp`/`PageDown` to inspect history. Read-only exploration tool calls (`list_directory`, `read_file`, `search_files`, `glob`, `lsp_diagnostics`, `lsp_definition`, `lsp_references`, `lsp_hover`, `repo_map`, `recall_sessions`, `load_skill`, `web_fetch`, `web_search`) collapse by default when they succeed and render compact summaries (such as `Explored files`), while failed tool calls expand automatically. Long outputs (> 500 chars or paged output refs) also collapse by default. Model reasoning events appear as collapsible `▸ Thinking…` / `▾ Thinking…` blocks toggled with `Ctrl+T` or via transcript focus.
 
 Workspace and conversation pickers, `/diff`, `/rewind`, and output inspection use the same header and contextual controls. They temporarily replace the conversation and composer while keeping the prompt draft in memory.
 
@@ -78,8 +78,12 @@ Built-in slash commands:
 * `/export [file.md]`: Export the conversation transcript as Markdown to a workspace-relative file (default `buddy-transcript-<YYYYMMDD-HHMMSS>.md`) using root-confined atomic writes.
 * `/rewind [code|chat|both]`: Open the shadow-git checkpoint picker to rewind files, conversation history, or both (also accessible via double-`Esc` when the composer is empty).
 * `/fork`: Atomically fork the current conversation into a new branch without mutating the source conversation.
+* `/doctor`: Run environment and workspace diagnostics inline.
+* `/memory`: Show `SOUL.md`/`USER.md`/`MEMORY.md` presence, loaded `AGENTS.md`/`CLAUDE.md` hierarchy, and progressive skills index.
+* `/init`: Inspect the workspace and write or update a concise, accurate `AGENTS.md`.
+* `/review [base]`: Review uncommitted changes (or `git diff <base>...HEAD` when `<base>` is supplied) for bugs, security/race issues, and missing tests.
 
-Custom slash commands (such as `/review`, `/init`, `/memory`, or `/doctor` workflows) can also be added as Markdown files under `~/.buddy/commands/*.md` or `<workspace>/.buddy/commands/*.md`. They automatically register in the `/` autocomplete menu with their frontmatter `description`. For CLI environment diagnostics, run `buddy doctor`.
+Custom slash commands can also be added as Markdown files under `~/.buddy/commands/*.md` or `<workspace>/.buddy/commands/*.md`. They automatically register in the `/` autocomplete menu with their frontmatter `description`. For CLI environment diagnostics, run `buddy doctor`.
 
 ### 4. Interactive Tool Approvals & Inline Diffs
 When a tool call requires confirmation, the TUI shows its arguments in an approval card while conversation events continue streaming. For `edit_file`, `write_file`, and `apply_patch`, Buddy synthesizes a compact color-coded unified diff preview (`+` green, `-` red, `@@` cyan, respecting `NO_COLOR`/`TERM=dumb`) directly inside the modal.

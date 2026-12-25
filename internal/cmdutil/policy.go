@@ -24,6 +24,7 @@ func NativeTools(p policy.Policy, workspace string, limit int, env []string, mem
 	reg.Register(tools.NewTodoWriteTool(nil))
 	if p.Network == "enabled" {
 		reg.Register(tools.NewWebFetchTool())
+		reg.Register(tools.NewWebSearchTool())
 	}
 	if mem != nil {
 		reg.Register(memory.NewLoadSkillTool(mem))
