@@ -379,7 +379,7 @@ func (e *Engine) SetModelProvider(p provider.ModelProvider, modelName string) {
 		}
 	} else if !e.customCompClient {
 		if adapter, ok := e.compClient.(*providerCompletionAdapter); ok {
-			adapter.model = e.model
+			e.compClient = &providerCompletionAdapter{prov: adapter.prov, model: e.model}
 		}
 	}
 }

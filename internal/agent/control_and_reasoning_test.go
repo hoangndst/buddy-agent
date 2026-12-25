@@ -257,16 +257,22 @@ func TestEngine_SetModelProviderSwapsBetweenTurns(t *testing.T) {
 		t.Fatalf("turn 1 failed: out=%q err=%v", out1, err)
 	}
 
-	// Swap provider and model concurrently with reads to verify race safety.
+	// Swap provider and model concurrently with reads and compClient use to verify race safety.
+	_, _, oldComp := engine.currentProviderAndModel()
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
+		engine.SetModelProvider(nil, "model-v1b")
 		engine.SetModelProvider(prov2, "model-v2")
 	}()
 	go func() {
 		defer wg.Done()
 		_ = engine.ModelName()
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = oldComp.CreateChatCompletion(context.Background(), openai.ChatCompletionNewParams{})
 	}()
 	wg.Wait()
 
