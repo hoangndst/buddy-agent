@@ -35,6 +35,9 @@ func NewRecallSessionsTool(store Store, catalog *WorkspaceCatalog) *RecallSessio
 // Name returns the tool identifier.
 func (t *RecallSessionsTool) Name() string { return "recall_sessions" }
 
+// ReadOnly reports that recall_sessions performs read-only FTS5 queries.
+func (t *RecallSessionsTool) ReadOnly() bool { return true }
+
 // Description returns the LLM-facing description of the recall tool.
 func (t *RecallSessionsTool) Description() string {
 	return "Search past sessions and conversations using full-text search (FTS5) to recall prior context, decisions, errors, or code snippets. Read-only and token-bounded."

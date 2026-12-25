@@ -14,6 +14,7 @@ import (
 
 	"github.com/hoangndst/buddy-agent/internal/agent/provider"
 	"github.com/hoangndst/buddy-agent/internal/history"
+	"github.com/hoangndst/buddy-agent/internal/hooks"
 	"github.com/hoangndst/buddy-agent/internal/memory"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
 	"github.com/hoangndst/buddy-agent/internal/policy"
@@ -161,6 +162,13 @@ func WithSessionIDOverride(sessionID string) EngineOption {
 	}
 }
 
+// WithHookRunner attaches a deterministic lifecycle hook runner to the engine.
+func WithHookRunner(runner *hooks.Runner) EngineOption {
+	return func(e *Engine) {
+		e.SetHookRunner(runner)
+	}
+}
+
 // providerCompletionAdapter bridges a ModelProvider to history.CompletionClient.
 type providerCompletionAdapter struct {
 	prov  provider.ModelProvider
@@ -219,6 +227,7 @@ type Engine struct {
 	eventHandler             EventHandler
 	policy                   policy.Policy
 	toolInterceptor          ToolInterceptor
+	hookRunner               *hooks.Runner
 	store                    persistence.Store
 	workspaceDir             string
 	depth                    int
@@ -254,6 +263,23 @@ func (e *Engine) SetToolInterceptor(interceptor ToolInterceptor) {
 			}
 		}
 	}
+}
+
+// SetHookRunner installs the lifecycle hook runner on this engine and its subagent tool.
+func (e *Engine) SetHookRunner(runner *hooks.Runner) {
+	e.hookRunner = runner
+	if e.registry != nil {
+		if tool, ok := e.registry.Get("invoke_subagent"); ok {
+			if subagent, ok := tool.(*InvokeSubagentTool); ok {
+				subagent.SetHookRunner(runner)
+			}
+		}
+	}
+}
+
+// HookRunner returns the lifecycle hook runner configured on this engine, if any.
+func (e *Engine) HookRunner() *hooks.Runner {
+	return e.hookRunner
 }
 
 func (e *Engine) commitAndEmit(commit func() error, events ...Event) error {
@@ -386,8 +412,28 @@ func (e *Engine) Run(ctx context.Context, task string) (string, error) {
 			if subTool, ok := t.(*InvokeSubagentTool); ok {
 				subTool.SetParentSessionID(sessionID)
 				subTool.SetParentTracker(session.Tracker())
+				subTool.SetHookRunner(e.hookRunner)
 				subTool.Reset()
 			}
+		}
+	}
+	if e.hookRunner != nil && e.depth == 0 {
+		_ = e.hookRunner.Run(ctx, hooks.EventSessionStart, hooks.Payload{
+			Event:     hooks.EventSessionStart,
+			SessionID: sessionID,
+			Cwd:       e.workspaceDir,
+			Prompt:    task,
+		})
+		promptRes := e.hookRunner.Run(ctx, hooks.EventUserPromptSubmit, hooks.Payload{
+			Event:     hooks.EventUserPromptSubmit,
+			SessionID: sessionID,
+			Cwd:       e.workspaceDir,
+			Prompt:    task,
+		})
+		if promptRes.Blocked {
+			err := fmt.Errorf("prompt blocked by UserPromptSubmit hook: %s", promptRes.Feedback)
+			e.eventHandler(Event{Type: EventError, Step: 0, Error: err})
+			return "", err
 		}
 	}
 	if e.store != nil {
@@ -509,8 +555,31 @@ func (e *Engine) RunConversationTurn(
 			if subTool, ok := tool.(*InvokeSubagentTool); ok {
 				subTool.SetParentSessionID(sessionID)
 				subTool.SetParentTracker(session.Tracker())
+				subTool.SetHookRunner(e.hookRunner)
 				subTool.Reset()
 			}
+		}
+	}
+	if e.hookRunner != nil && e.depth == 0 {
+		prompt := lastUserPrompt(session)
+		if startStep == 1 {
+			_ = e.hookRunner.Run(ctx, hooks.EventSessionStart, hooks.Payload{
+				Event:     hooks.EventSessionStart,
+				SessionID: sessionID,
+				Cwd:       e.workspaceDir,
+				Prompt:    prompt,
+			})
+		}
+		promptRes := e.hookRunner.Run(ctx, hooks.EventUserPromptSubmit, hooks.Payload{
+			Event:     hooks.EventUserPromptSubmit,
+			SessionID: sessionID,
+			Cwd:       e.workspaceDir,
+			Prompt:    prompt,
+		})
+		if promptRes.Blocked {
+			err := fmt.Errorf("prompt blocked by UserPromptSubmit hook: %s", promptRes.Feedback)
+			e.eventHandler(Event{Type: EventError, Step: startStep, Error: err})
+			return "", err
 		}
 	}
 	if e.store != nil {
@@ -1049,7 +1118,37 @@ func (e *Engine) executeLoop(
 								if tc.Name == "invoke_subagent" {
 									toolCtx = withParentActivity(ctx, actID)
 								}
-								res = e.registry.Dispatch(toolCtx, tc.Name, json.RawMessage(tc.Arguments))
+								rawArgs := json.RawMessage(tc.Arguments)
+								if e.hookRunner != nil {
+									preRes := e.hookRunner.Run(toolCtx, hooks.EventPreToolUse, hooks.Payload{
+										Event:     hooks.EventPreToolUse,
+										SessionID: sessionID,
+										Cwd:       e.workspaceDir,
+										ToolName:  tc.Name,
+										ToolInput: rawArgs,
+									})
+									if preRes.Blocked {
+										res = fmt.Sprintf("Tool %s blocked by PreToolUse hook: %s\nexit code: 2", tc.Name, preRes.Feedback)
+										return
+									}
+								}
+								res = e.registry.Dispatch(toolCtx, tc.Name, rawArgs)
+								if e.hookRunner != nil {
+									postPayload := hooks.Payload{
+										Event:      hooks.EventPostToolUse,
+										SessionID:  sessionID,
+										Cwd:        e.workspaceDir,
+										ToolName:   tc.Name,
+										ToolInput:  rawArgs,
+										ToolOutput: res,
+									}
+									if parseToolExitCode(res) != 0 {
+										postPayload.ToolError = res
+									}
+									if postRes := e.hookRunner.Run(toolCtx, hooks.EventPostToolUse, postPayload); postRes.Blocked && postRes.Feedback != "" {
+										res = fmt.Sprintf("%s\n[PostToolUse hook feedback]: %s", res, postRes.Feedback)
+									}
+								}
 							}()
 							outcomes[offset] = parallelToolOutcome{
 								result:   res,
@@ -1139,6 +1238,7 @@ func (e *Engine) executeLoop(
 
 			startTool := time.Now()
 			result := ""
+			blockedByHook := false
 			if denied != nil {
 				reason := strings.TrimSpace(denied.Reason)
 				if reason == "" {
@@ -1152,11 +1252,42 @@ func (e *Engine) executeLoop(
 				if tc.Name == "invoke_subagent" {
 					toolCtx = withParentActivity(ctx, activityID)
 				}
-				result = e.registry.Dispatch(toolCtx, tc.Name, args)
+				if e.hookRunner != nil {
+					preRes := e.hookRunner.Run(toolCtx, hooks.EventPreToolUse, hooks.Payload{
+						Event:     hooks.EventPreToolUse,
+						SessionID: sessionID,
+						Cwd:       e.workspaceDir,
+						ToolName:  tc.Name,
+						ToolInput: args,
+					})
+					if preRes.Blocked {
+						blockedByHook = true
+						result = fmt.Sprintf("Tool %s blocked by PreToolUse hook: %s\nexit code: 2", tc.Name, preRes.Feedback)
+					}
+				}
+				if !blockedByHook {
+					result = e.registry.Dispatch(toolCtx, tc.Name, args)
+					if e.hookRunner != nil {
+						postPayload := hooks.Payload{
+							Event:      hooks.EventPostToolUse,
+							SessionID:  sessionID,
+							Cwd:        e.workspaceDir,
+							ToolName:   tc.Name,
+							ToolInput:  args,
+							ToolOutput: result,
+						}
+						if parseToolExitCode(result) != 0 {
+							postPayload.ToolError = result
+						}
+						if postRes := e.hookRunner.Run(toolCtx, hooks.EventPostToolUse, postPayload); postRes.Blocked && postRes.Feedback != "" {
+							result = fmt.Sprintf("%s\n[PostToolUse hook feedback]: %s", result, postRes.Feedback)
+						}
+					}
+				}
 			}
 			toolDuration := time.Since(startTool)
 			exitCode := parseToolExitCode(result)
-			if denied == nil && exitCode == 0 && (tc.Name == "write_file" || tc.Name == "edit_file") {
+			if denied == nil && !blockedByHook && exitCode == 0 && (tc.Name == "write_file" || tc.Name == "edit_file") {
 				var fileArgs struct {
 					Path string `json:"path"`
 				}
@@ -1474,27 +1605,60 @@ func (e *Engine) canRunConcurrently(tc provider.ToolCall) bool {
 		return true
 	}
 	// Under standard policy, built-in read-only tools auto-approve unless Approval == "always".
-	switch tool.(type) {
-	case *tools.ReadFileTool, *tools.ListDirectoryTool, *tools.SearchFilesTool:
+	if isAutoApprovedReadOnlyTool(tool) {
 		return e.policy.Approval != "always"
-	default:
-		return false
 	}
+	return false
+}
+
+// toolDeclaresReadOnly checks optional ReadOnly() / IsReadOnly() interfaces.
+func toolDeclaresReadOnly(tool tools.Tool) (bool, bool) {
+	if tool == nil {
+		return false, false
+	}
+	if ro, ok := tool.(interface{ ReadOnly() bool }); ok {
+		return ro.ReadOnly(), true
+	}
+	if ro, ok := tool.(interface{ IsReadOnly() bool }); ok {
+		return ro.IsReadOnly(), true
+	}
+	return false, false
 }
 
 func isConcurrentSafeTool(tool tools.Tool) bool {
-	if ro, ok := tool.(interface{ ReadOnly() bool }); ok {
-		return ro.ReadOnly()
+	if tool == nil {
+		return false
+	}
+	if strings.HasPrefix(tool.Name(), "mcp_") {
+		return isReadOnlyMCPTool(tool)
+	}
+	if ro, declared := toolDeclaresReadOnly(tool); declared {
+		return ro
 	}
 	switch tool.(type) {
-	case *tools.ReadFileTool, *tools.ListDirectoryTool, *tools.SearchFilesTool, *InvokeSubagentTool:
+	case *tools.ReadFileTool, *tools.ListDirectoryTool, *tools.SearchFilesTool, *tools.GlobTool, *InvokeSubagentTool:
 		return true
 	}
 	switch tool.Name() {
-	case "read_file", "list_directory", "search_files", "invoke_subagent":
+	case "read_file", "list_directory", "search_files", "glob", "load_skill", "recall_sessions", "invoke_subagent":
 		return true
 	}
 	return isReadOnlyMCPTool(tool)
+}
+
+func lastUserPrompt(session *history.Session) string {
+	if session == nil {
+		return ""
+	}
+	msgs := session.CompileMessages()
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].OfUser != nil {
+			if msgs[i].OfUser.Content.OfString.Valid() {
+				return msgs[i].OfUser.Content.OfString.Value
+			}
+		}
+	}
+	return ""
 }
 
 func generateSessionID() string {

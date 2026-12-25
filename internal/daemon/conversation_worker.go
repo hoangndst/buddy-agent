@@ -1208,16 +1208,44 @@ func resetTimer(timer *time.Timer, delay time.Duration) {
 func (w *ConversationWorker) sessionToolIsAllowedLocked(tool string, args map[string]any) bool {
 	if tool == "bash" {
 		command, _ := args["command"].(string)
-		_, ok := w.sessionBashAllow[command]
-		return ok && command != ""
+		if command == "" {
+			return false
+		}
+		if _, ok := w.sessionBashAllow[command]; ok {
+			return true
+		}
+		for pattern := range w.sessionBashAllow {
+			if agent.MatchBashCommandPattern(pattern, command) {
+				return true
+			}
+		}
+		return false
 	}
 	_, ok := w.sessionToolAllow[tool]
-	return ok && isReadOnlyTool(tool)
+	return ok && w.isReadOnlyToolLocked(tool)
+}
+
+func (w *ConversationWorker) isReadOnlyToolLocked(toolName string) bool {
+	if isReadOnlyTool(toolName) {
+		return true
+	}
+	if w.engine != nil && w.engine.Registry() != nil {
+		if tool, ok := w.engine.Registry().Get(toolName); ok {
+			if ro, ok := tool.(interface{ ReadOnly() bool }); ok {
+				return ro.ReadOnly()
+			}
+			if ro, ok := tool.(interface{ IsReadOnly() bool }); ok {
+				return ro.IsReadOnly()
+			}
+		}
+	}
+	return false
 }
 
 func isReadOnlyTool(tool string) bool {
 	switch tool {
-	case "read_file", "list_directory", "search_files":
+	case "read_file", "list_directory", "search_files", "glob", "load_skill", "recall_sessions",
+		"lsp_diagnostics", "lsp_definition", "lsp_references", "lsp_hover":
 		return true
 	default:
 		return false
@@ -1229,14 +1257,17 @@ func (w *ConversationWorker) cacheSessionApprovalLocked(tool string, args map[st
 		return
 	}
 	if tool == "bash" {
-		command, _ := args["command"].(string)
-		if command != "" {
+		pattern := strings.TrimSpace(response.CommandPattern)
+		if pattern == "" {
+			pattern, _ = args["command"].(string)
+		}
+		if pattern != "" {
 			if w.sessionBashAllow == nil {
 				w.sessionBashAllow = make(map[string]struct{})
 			}
-			w.sessionBashAllow[command] = struct{}{}
+			w.sessionBashAllow[pattern] = struct{}{}
 		}
-	} else if isReadOnlyTool(tool) {
+	} else if w.isReadOnlyToolLocked(tool) {
 		if w.sessionToolAllow == nil {
 			w.sessionToolAllow = make(map[string]struct{})
 		}
@@ -1274,12 +1305,13 @@ func (w *ConversationWorker) RespondPermission(conn ClientConn, params protocol.
 			if command == "" {
 				return errors.New("cannot authorize an empty bash command for the session")
 			}
-			if params.CommandPattern != "" && params.CommandPattern != command {
-				return errors.New("bash session authorization must match the exact approved command")
+			if params.CommandPattern == "" {
+				params.CommandPattern = command
+			} else if err := agent.ValidateBashCommandPattern(params.CommandPattern, command); err != nil {
+				return err
 			}
-			params.CommandPattern = command
-		} else if !isReadOnlyTool(pending.request.Tool) {
-			return errors.New("session authorization is limited to read-only tools and exact bash commands")
+		} else if !w.isReadOnlyToolLocked(pending.request.Tool) {
+			return errors.New("session authorization is limited to read-only tools and bash commands")
 		} else if params.CommandPattern != "" {
 			return errors.New("command patterns apply only to bash session authorization")
 		}
