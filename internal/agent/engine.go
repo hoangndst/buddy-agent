@@ -355,10 +355,18 @@ func (e *Engine) WorkingTailSize() int {
 }
 
 // ProviderBaseURL returns the configured endpoint without credentials.
-func (e *Engine) ProviderBaseURL() string { return e.providerBaseURL }
+func (e *Engine) ProviderBaseURL() string {
+	e.stateMu.RLock()
+	defer e.stateMu.RUnlock()
+	return e.providerBaseURL
+}
 
 // ProviderAPIType returns the configured provider protocol.
-func (e *Engine) ProviderAPIType() string { return e.providerAPIType }
+func (e *Engine) ProviderAPIType() string {
+	e.stateMu.RLock()
+	defer e.stateMu.RUnlock()
+	return e.providerAPIType
+}
 
 // ReasoningEffort returns the configured model reasoning effort.
 func (e *Engine) ReasoningEffort() string {
@@ -452,6 +460,21 @@ func (e *Engine) ModelName() string {
 func (e *Engine) SetModelProvider(p provider.ModelProvider, modelName string) {
 	e.stateMu.Lock()
 	defer e.stateMu.Unlock()
+	e.setModelProviderLocked(p, modelName)
+}
+
+// SetModelProviderWithConfig swaps the active model provider, model name, API type,
+// and base URL metadata safely between turns so switching between protocols (e.g.
+// Anthropic -> OpenAI) keeps provider metadata consistent.
+func (e *Engine) SetModelProviderWithConfig(p provider.ModelProvider, modelName, apiType, baseURL string) {
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
+	e.setModelProviderLocked(p, modelName)
+	e.providerAPIType = strings.TrimSpace(apiType)
+	e.providerBaseURL = strings.TrimSpace(baseURL)
+}
+
+func (e *Engine) setModelProviderLocked(p provider.ModelProvider, modelName string) {
 	if trimmed := strings.TrimSpace(modelName); trimmed != "" {
 		e.model = trimmed
 	}
@@ -1639,6 +1662,9 @@ func (e *Engine) executeLoop(
 						tc := &genResp.ToolCalls[i+offset]
 						outcome := outcomes[offset]
 						exitCode := parseToolExitCode(outcome.result)
+						if exitCode == 0 {
+							e.maybeAttachReadImage(tc.Name, json.RawMessage(tc.Arguments), outcome.result)
+						}
 						if exitCode != 0 {
 							session.RecordError(fmt.Sprintf("%s: %s", tc.Name, outcome.result))
 						}
@@ -1803,6 +1829,7 @@ func (e *Engine) executeLoop(
 				}
 			}
 			if !blockedByPlanMode && denied == nil && !blockedByHook && exitCode == 0 {
+				e.maybeAttachReadImage(tc.Name, args, result)
 				result = e.maybeAppendPostEditDiagnostics(ctx, tc.Name, args, exitCode, result)
 			}
 
@@ -2073,6 +2100,22 @@ func (e *Engine) callProviderWithRetry(ctx context.Context, step int, req provid
 					e.eventHandler(Event{Type: EventReasoningDelta, Step: step, Timestamp: time.Now(), Content: delta, Protocol: prov.Protocol()})
 				}
 				return ctx.Err()
+			},
+			OnToolArgDelta: func(toolID, toolName, argDelta string) {
+				if argDelta != "" {
+					if onVisible != nil {
+						onVisible()
+					}
+					e.eventHandler(Event{
+						Type:       EventToolArgDelta,
+						Step:       step,
+						Timestamp:  time.Now(),
+						ToolCallID: toolID,
+						ToolName:   toolName,
+						ToolArgs:   argDelta,
+						Protocol:   prov.Protocol(),
+					})
+				}
 			},
 		}
 	}
@@ -2384,6 +2427,40 @@ func parseToolExitCode(output string) int {
 	}
 
 	return 0
+}
+
+func (e *Engine) maybeAttachReadImage(toolName string, args json.RawMessage, result string) {
+	if toolName != "read_file" || e.workspaceDir == "" {
+		return
+	}
+	var imgRes struct {
+		Type string `json:"type"`
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(result)), &imgRes); err != nil || imgRes.Type != "image" {
+		return
+	}
+	relPath := strings.TrimSpace(imgRes.Path)
+	if relPath == "" {
+		var fileArgs struct {
+			Path string `json:"path"`
+		}
+		if json.Unmarshal(args, &fileArgs) == nil {
+			relPath = strings.TrimSpace(fileArgs.Path)
+		}
+	}
+	if relPath == "" {
+		return
+	}
+	normalized := normalizeWorkspacePath(e.workspaceDir, relPath)
+	if normalized == "" {
+		return
+	}
+	img, err := provider.LoadImageAttachment(e.workspaceDir, filepath.FromSlash(normalized))
+	if err != nil {
+		return
+	}
+	e.AttachImages([]provider.ImagePart{img})
 }
 
 func (e *Engine) maybeAppendPostEditDiagnostics(ctx context.Context, toolName string, args json.RawMessage, exitCode int, result string) string {

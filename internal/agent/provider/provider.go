@@ -22,10 +22,11 @@ type StreamModelProvider interface {
 	GenerateStream(ctx context.Context, req GenerateRequest, onTextDelta func(string) error) (*GenerateResponse, error)
 }
 
-// StreamCallbacks receives live text and reasoning deltas during streaming generation.
+// StreamCallbacks receives live text, reasoning, and tool-argument deltas during streaming generation.
 type StreamCallbacks struct {
 	OnTextDelta      func(string) error
 	OnReasoningDelta func(string) error
+	OnToolArgDelta   func(toolID, toolName, argDelta string)
 }
 
 // ReasoningStreamProvider is an optional provider capability that streams both

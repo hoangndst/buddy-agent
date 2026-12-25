@@ -55,6 +55,11 @@ func (p *ChatCompletionsProvider) GenerateStreamWithCallbacks(ctx context.Contex
 
 	var accumulated openai.ChatCompletionAccumulator
 	var reasoningBuilder strings.Builder
+	type streamToolInfo struct {
+		id   string
+		name string
+	}
+	activeTools := make(map[int64]streamToolInfo)
 	for stream.Next() {
 		chunk := stream.Current()
 		if !accumulated.AddChunk(chunk) {
@@ -73,6 +78,19 @@ func (p *ChatCompletionsProvider) GenerateStreamWithCallbacks(ctx context.Contex
 			if delta.Content != "" && cb.OnTextDelta != nil {
 				if err := cb.OnTextDelta(delta.Content); err != nil {
 					return nil, err
+				}
+			}
+			for _, tc := range delta.ToolCalls {
+				info := activeTools[tc.Index]
+				if tc.ID != "" {
+					info.id = tc.ID
+				}
+				if tc.Function.Name != "" {
+					info.name = tc.Function.Name
+				}
+				activeTools[tc.Index] = info
+				if tc.Function.Arguments != "" && cb.OnToolArgDelta != nil {
+					cb.OnToolArgDelta(info.id, info.name, tc.Function.Arguments)
 				}
 			}
 		}

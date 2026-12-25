@@ -338,6 +338,14 @@ func (p *RetryProvider) GenerateStreamWithCallbacks(ctx context.Context, req Gen
 					}
 					return nil
 				},
+				OnToolArgDelta: func(toolID, toolName, argDelta string) {
+					if argDelta != "" {
+						visible = true
+					}
+					if cb.OnToolArgDelta != nil {
+						cb.OnToolArgDelta(toolID, toolName, argDelta)
+					}
+				},
 			}
 			r, err := reasoningProv.GenerateStreamWithCallbacks(ctx, req, wrapped)
 			if err != nil {

@@ -19,7 +19,7 @@ const (
 	definitionContextLines = 2
 )
 
-// Compile-time assertions that all 6 LSP tools satisfy internal/tools.Tool.
+// Compile-time assertions that all 9 LSP tools satisfy internal/tools.Tool.
 var (
 	_ tools.Tool = (*DiagnosticsTool)(nil)
 	_ tools.Tool = (*DefinitionTool)(nil)
@@ -27,9 +27,12 @@ var (
 	_ tools.Tool = (*HoverTool)(nil)
 	_ tools.Tool = (*DocumentSymbolsTool)(nil)
 	_ tools.Tool = (*WorkspaceSymbolsTool)(nil)
+	_ tools.Tool = (*RenameTool)(nil)
+	_ tools.Tool = (*CodeActionsTool)(nil)
+	_ tools.Tool = (*WorkspaceDiagnosticsTool)(nil)
 )
 
-// NewTools creates all 6 read-only, workspace-confined LSP tools backed by the shared Manager.
+// NewTools creates all 9 workspace-confined LSP tools backed by the shared Manager.
 func NewTools(manager *Manager, workspace string) []tools.Tool {
 	return []tools.Tool{
 		NewDiagnosticsTool(manager, workspace),
@@ -38,10 +41,13 @@ func NewTools(manager *Manager, workspace string) []tools.Tool {
 		NewHoverTool(manager, workspace),
 		NewDocumentSymbolsTool(manager, workspace),
 		NewWorkspaceSymbolsTool(manager, workspace),
+		NewRenameTool(manager, workspace),
+		NewCodeActionsTool(manager, workspace),
+		NewWorkspaceDiagnosticsTool(manager, workspace),
 	}
 }
 
-// RegisterTools registers all 6 LSP tools into a Buddy tool registry.
+// RegisterTools registers all 9 LSP tools into a Buddy tool registry.
 func RegisterTools(registry *tools.Registry, manager *Manager, workspace string) {
 	if registry == nil || manager == nil {
 		return
@@ -997,6 +1003,496 @@ func (t *WorkspaceSymbolsTool) Execute(ctx context.Context, raw json.RawMessage)
 
 	if total > len(shown) {
 		fmt.Fprintf(&sb, "... (%d more symbols omitted; showing %d of %d)", total-len(shown), len(shown), total)
+	}
+	return strings.TrimRight(sb.String(), "\n"), nil
+}
+
+// TextEdit represents a single LSP text edit replacing Range with NewText.
+type TextEdit struct {
+	Range   Range  `json:"range"`
+	NewText string `json:"newText"`
+}
+
+// TextDocumentEdit groups edits for a single versioned document.
+type TextDocumentEdit struct {
+	TextDocument VersionedTextDocumentIdentifier `json:"textDocument"`
+	Edits        []TextEdit                      `json:"edits"`
+}
+
+// WorkspaceEdit represents edits across one or more documents returned by rename or codeAction.
+type WorkspaceEdit struct {
+	Changes         map[string][]TextEdit `json:"changes,omitempty"`
+	DocumentChanges []TextDocumentEdit    `json:"documentChanges,omitempty"`
+}
+
+// RenameParams is sent for textDocument/rename requests.
+type RenameParams struct {
+	TextDocument TextDocumentIdentifier `json:"textDocument"`
+	Position     Position               `json:"position"`
+	NewName      string                 `json:"newName"`
+}
+
+// CodeActionContext provides diagnostic context for textDocument/codeAction requests.
+type CodeActionContext struct {
+	Diagnostics []Diagnostic `json:"diagnostics"`
+}
+
+// CodeActionParams is sent for textDocument/codeAction requests.
+type CodeActionParams struct {
+	TextDocument TextDocumentIdentifier `json:"textDocument"`
+	Range        Range                  `json:"range"`
+	Context      CodeActionContext      `json:"context"`
+}
+
+// Command represents an LSP executable command.
+type Command struct {
+	Title     string `json:"title"`
+	Command   string `json:"command"`
+	Arguments []any  `json:"arguments,omitempty"`
+}
+
+// CodeAction represents a fix or refactoring returned by textDocument/codeAction.
+type CodeAction struct {
+	Title       string         `json:"title"`
+	Kind        string         `json:"kind,omitempty"`
+	IsPreferred bool           `json:"isPreferred,omitempty"`
+	Edit        *WorkspaceEdit `json:"edit,omitempty"`
+	Command     *Command       `json:"command,omitempty"`
+}
+
+// Rename queries textDocument/rename for the symbol at (line, character) (0-based).
+func (m *Manager) Rename(ctx context.Context, workspaceRoot, filePath string, line, character int, newName string) (*WorkspaceEdit, error) {
+	root, err := canonicalWorkspaceRoot(workspaceRoot)
+	if err != nil {
+		return nil, err
+	}
+	inst, uri, _, _, err := m.syncDocument(ctx, root, filePath)
+	if err != nil {
+		return nil, err
+	}
+
+	reqCtx, cancel := m.withRequestTimeout(ctx)
+	defer cancel()
+
+	var edit *WorkspaceEdit
+	if err := inst.client.Call(reqCtx, "textDocument/rename", RenameParams{
+		TextDocument: TextDocumentIdentifier{URI: uri},
+		Position:     Position{Line: line, Character: character},
+		NewName:      newName,
+	}, &edit); err != nil {
+		m.evictIfDead(inst)
+		return nil, fmt.Errorf("textDocument/rename: %w", err)
+	}
+	inst.touch()
+	return edit, nil
+}
+
+// CodeActions queries textDocument/codeAction for rng (0-based) in filePath.
+func (m *Manager) CodeActions(ctx context.Context, workspaceRoot, filePath string, rng Range) ([]CodeAction, error) {
+	root, err := canonicalWorkspaceRoot(workspaceRoot)
+	if err != nil {
+		return nil, err
+	}
+	inst, uri, _, _, err := m.syncDocument(ctx, root, filePath)
+	if err != nil {
+		return nil, err
+	}
+
+	// Include any cached diagnostics overlapping the target range as context.
+	inst.diagMu.Lock()
+	cached := inst.diagnostics[uri]
+	inst.diagMu.Unlock()
+	diags := make([]Diagnostic, 0, len(cached))
+	for _, d := range cached {
+		if rangesOverlap(d.Range, rng) {
+			diags = append(diags, d)
+		}
+	}
+
+	reqCtx, cancel := m.withRequestTimeout(ctx)
+	defer cancel()
+
+	var rawItems []json.RawMessage
+	if err := inst.client.Call(reqCtx, "textDocument/codeAction", CodeActionParams{
+		TextDocument: TextDocumentIdentifier{URI: uri},
+		Range:        rng,
+		Context:      CodeActionContext{Diagnostics: diags},
+	}, &rawItems); err != nil {
+		m.evictIfDead(inst)
+		return nil, fmt.Errorf("textDocument/codeAction: %w", err)
+	}
+	inst.touch()
+
+	actions := make([]CodeAction, 0, len(rawItems))
+	for _, rawItem := range rawItems {
+		var ca CodeAction
+		if err := json.Unmarshal(rawItem, &ca); err != nil {
+			continue
+		}
+		// Plain Command responses have a "command" string instead of an object.
+		if ca.Command == nil {
+			var cmd Command
+			if err := json.Unmarshal(rawItem, &cmd); err == nil && cmd.Command != "" {
+				ca.Title = cmd.Title
+				ca.Command = &cmd
+			}
+		}
+		if ca.Title != "" {
+			actions = append(actions, ca)
+		}
+	}
+	return actions, nil
+}
+
+func rangesOverlap(a, b Range) bool {
+	if a.End.Line < b.Start.Line || (a.End.Line == b.Start.Line && a.End.Character < b.Start.Character) {
+		return false
+	}
+	if b.End.Line < a.Start.Line || (b.End.Line == a.Start.Line && b.End.Character < a.Start.Character) {
+		return false
+	}
+	return true
+}
+
+// RenameTool computes structured symbol rename edits via textDocument/rename.
+type RenameTool struct {
+	manager   *Manager
+	workspace string
+}
+
+// NewRenameTool creates a new lsp_rename tool bound to workspace.
+func NewRenameTool(manager *Manager, workspace string) *RenameTool {
+	return &RenameTool{manager: manager, workspace: workspace}
+}
+
+func (t *RenameTool) Name() string { return "lsp_rename" }
+
+func (t *RenameTool) Description() string {
+	return "Rename a symbol across the workspace using LSP textDocument/rename, returning structured edits."
+}
+
+func (t *RenameTool) ReadOnly() bool          { return false }
+func (t *RenameTool) WorkspaceConfined() bool { return true }
+
+func (t *RenameTool) Parameters() any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"file": map[string]any{
+				"type":        "string",
+				"description": "Path to the file, relative to the workspace.",
+			},
+			"line": map[string]any{
+				"type":        "integer",
+				"description": "1-based line number of the symbol.",
+			},
+			"character": map[string]any{
+				"type":        "integer",
+				"description": "1-based column/character offset on the line.",
+			},
+			"new_name": map[string]any{
+				"type":        "string",
+				"description": "New identifier name for the symbol.",
+			},
+		},
+		"required": []string{"file", "line", "character", "new_name"},
+	}
+}
+
+type renameInput struct {
+	File      string `json:"file"`
+	Line      int    `json:"line"`
+	Character int    `json:"character"`
+	NewName   string `json:"new_name"`
+}
+
+func (t *RenameTool) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+	if t.manager == nil {
+		return "LSP unavailable: language server manager is not configured.", nil
+	}
+
+	var input renameInput
+	if err := json.Unmarshal(raw, &input); err != nil {
+		return "", fmt.Errorf("invalid arguments: %w", err)
+	}
+	if input.Line < 1 || input.Character < 1 {
+		return "", errors.New("line and character must be 1-based positive integers")
+	}
+	if strings.TrimSpace(input.NewName) == "" {
+		return "", errors.New("new_name cannot be empty")
+	}
+
+	absWorkspace, err := canonicalWorkspaceRoot(t.workspace)
+	if err != nil {
+		return "", err
+	}
+	absFile, _, err := resolveWorkspacePath(absWorkspace, input.File)
+	if err != nil {
+		return "", err
+	}
+
+	wsEdit, err := t.manager.Rename(ctx, absWorkspace, absFile, input.Line-1, input.Character-1, input.NewName)
+	if err != nil {
+		if msg, ok := unavailableMessage(err); ok {
+			return msg, nil
+		}
+		return "", err
+	}
+
+	type structuredEdit struct {
+		StartLine int    `json:"start_line"`
+		StartChar int    `json:"start_character"`
+		EndLine   int    `json:"end_line"`
+		EndChar   int    `json:"end_character"`
+		NewText   string `json:"new_text"`
+	}
+	type fileEditGroup struct {
+		File  string           `json:"file"`
+		Edits []structuredEdit `json:"edits"`
+	}
+
+	var groups []fileEditGroup
+	addURI := func(rawURI string, edits []TextEdit) {
+		if len(edits) == 0 {
+			return
+		}
+		targetPath, err := URIToFilePath(rawURI)
+		if err != nil {
+			targetPath = rawURI
+		}
+		displayPath := displayWorkspacePath(absWorkspace, targetPath)
+		outEdits := make([]structuredEdit, len(edits))
+		for i, e := range edits {
+			outEdits[i] = structuredEdit{
+				StartLine: e.Range.Start.Line + 1,
+				StartChar: e.Range.Start.Character + 1,
+				EndLine:   e.Range.End.Line + 1,
+				EndChar:   e.Range.End.Character + 1,
+				NewText:   e.NewText,
+			}
+		}
+		groups = append(groups, fileEditGroup{File: displayPath, Edits: outEdits})
+	}
+
+	if wsEdit != nil {
+		for uri, edits := range wsEdit.Changes {
+			addURI(uri, edits)
+		}
+		for _, dc := range wsEdit.DocumentChanges {
+			addURI(dc.TextDocument.URI, dc.Edits)
+		}
+	}
+
+	if len(groups) == 0 {
+		return fmt.Sprintf("No rename edits returned for %s:%d:%d.", input.File, input.Line, input.Character), nil
+	}
+
+	out := struct {
+		NewName string          `json:"new_name"`
+		Files   []fileEditGroup `json:"files"`
+	}{
+		NewName: input.NewName,
+		Files:   groups,
+	}
+	b, err := json.MarshalIndent(out, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// CodeActionsTool lists available code actions (fixes, refactors) via textDocument/codeAction.
+type CodeActionsTool struct {
+	manager   *Manager
+	workspace string
+}
+
+// NewCodeActionsTool creates a new lsp_code_actions tool bound to workspace.
+func NewCodeActionsTool(manager *Manager, workspace string) *CodeActionsTool {
+	return &CodeActionsTool{manager: manager, workspace: workspace}
+}
+
+func (t *CodeActionsTool) Name() string { return "lsp_code_actions" }
+
+func (t *CodeActionsTool) Description() string {
+	return "List available quick fixes, refactors, and code actions from the language server at a given file range."
+}
+
+func (t *CodeActionsTool) ReadOnly() bool          { return true }
+func (t *CodeActionsTool) WorkspaceConfined() bool { return true }
+
+func (t *CodeActionsTool) Parameters() any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"file": map[string]any{
+				"type":        "string",
+				"description": "Path to the file, relative to the workspace.",
+			},
+			"line": map[string]any{
+				"type":        "integer",
+				"description": "1-based start line number.",
+			},
+			"character": map[string]any{
+				"type":        "integer",
+				"description": "1-based start column/character offset.",
+			},
+			"end_line": map[string]any{
+				"type":        "integer",
+				"description": "Optional 1-based end line number (defaults to line).",
+			},
+			"end_character": map[string]any{
+				"type":        "integer",
+				"description": "Optional 1-based end column/character offset (defaults to character).",
+			},
+		},
+		"required": []string{"file", "line", "character"},
+	}
+}
+
+type codeActionsInput struct {
+	File         string `json:"file"`
+	Line         int    `json:"line"`
+	Character    int    `json:"character"`
+	EndLine      int    `json:"end_line"`
+	EndCharacter int    `json:"end_character"`
+}
+
+func (t *CodeActionsTool) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+	if t.manager == nil {
+		return "LSP unavailable: language server manager is not configured.", nil
+	}
+
+	var input codeActionsInput
+	if err := json.Unmarshal(raw, &input); err != nil {
+		return "", fmt.Errorf("invalid arguments: %w", err)
+	}
+	if input.Line < 1 || input.Character < 1 {
+		return "", errors.New("line and character must be 1-based positive integers")
+	}
+	endLine := input.EndLine
+	if endLine <= 0 {
+		endLine = input.Line
+	}
+	endChar := input.EndCharacter
+	if endChar <= 0 {
+		endChar = input.Character
+	}
+
+	absWorkspace, err := canonicalWorkspaceRoot(t.workspace)
+	if err != nil {
+		return "", err
+	}
+	absFile, _, err := resolveWorkspacePath(absWorkspace, input.File)
+	if err != nil {
+		return "", err
+	}
+
+	rng := Range{
+		Start: Position{Line: input.Line - 1, Character: input.Character - 1},
+		End:   Position{Line: endLine - 1, Character: endChar - 1},
+	}
+	actions, err := t.manager.CodeActions(ctx, absWorkspace, absFile, rng)
+	if err != nil {
+		if msg, ok := unavailableMessage(err); ok {
+			return msg, nil
+		}
+		return "", err
+	}
+
+	if len(actions) == 0 {
+		return fmt.Sprintf("No code actions available at %s:%d:%d.", input.File, input.Line, input.Character), nil
+	}
+
+	var sb strings.Builder
+	for i, a := range actions {
+		pref := ""
+		if a.IsPreferred {
+			pref = " (preferred)"
+		}
+		kind := a.Kind
+		if kind == "" {
+			kind = "action"
+		}
+		fmt.Fprintf(&sb, "%d. [%s] %s%s", i+1, kind, singleLine(a.Title), pref)
+		if a.Command != nil && a.Command.Command != "" {
+			fmt.Fprintf(&sb, " (command: %s)", a.Command.Command)
+		}
+		if a.Edit != nil {
+			nFiles := len(a.Edit.Changes) + len(a.Edit.DocumentChanges)
+			if nFiles > 0 {
+				fmt.Fprintf(&sb, " (edits %d file(s))", nFiles)
+			}
+		}
+		sb.WriteByte('\n')
+	}
+	return strings.TrimRight(sb.String(), "\n"), nil
+}
+
+// WorkspaceDiagnosticsTool aggregates cached diagnostics across all active workspace language servers.
+type WorkspaceDiagnosticsTool struct {
+	manager   *Manager
+	workspace string
+}
+
+// NewWorkspaceDiagnosticsTool creates a new lsp_workspace_diagnostics tool bound to workspace.
+func NewWorkspaceDiagnosticsTool(manager *Manager, workspace string) *WorkspaceDiagnosticsTool {
+	return &WorkspaceDiagnosticsTool{manager: manager, workspace: workspace}
+}
+
+func (t *WorkspaceDiagnosticsTool) Name() string { return "lsp_workspace_diagnostics" }
+
+func (t *WorkspaceDiagnosticsTool) Description() string {
+	return "Aggregate cached compiler/typechecker diagnostics across all active language servers in the workspace."
+}
+
+func (t *WorkspaceDiagnosticsTool) ReadOnly() bool          { return true }
+func (t *WorkspaceDiagnosticsTool) WorkspaceConfined() bool { return true }
+
+func (t *WorkspaceDiagnosticsTool) Parameters() any {
+	return map[string]any{
+		"type":       "object",
+		"properties": map[string]any{},
+	}
+}
+
+func (t *WorkspaceDiagnosticsTool) Execute(ctx context.Context, _ json.RawMessage) (string, error) {
+	if t.manager == nil {
+		return "LSP unavailable: language server manager is not configured.", nil
+	}
+
+	absWorkspace, err := canonicalWorkspaceRoot(t.workspace)
+	if err != nil {
+		return "", err
+	}
+
+	results, err := t.manager.Diagnostics(ctx, absWorkspace, "")
+	if err != nil {
+		if msg, ok := unavailableMessage(err); ok {
+			return msg, nil
+		}
+		return "", err
+	}
+
+	var sb strings.Builder
+	total := 0
+	for _, fd := range results {
+		displayPath := displayWorkspacePath(absWorkspace, fd.Path)
+		for _, d := range fd.Diagnostics {
+			total++
+			line := d.Range.Start.Line + 1
+			col := d.Range.Start.Character + 1
+			sev := d.Severity.String()
+			if d.Source != "" {
+				fmt.Fprintf(&sb, "%s:%d:%d [%s] (%s) %s\n", displayPath, line, col, sev, d.Source, singleLine(d.Message))
+			} else {
+				fmt.Fprintf(&sb, "%s:%d:%d [%s] %s\n", displayPath, line, col, sev, singleLine(d.Message))
+			}
+		}
+	}
+
+	if total == 0 {
+		return "No cached workspace diagnostics reported.", nil
 	}
 	return strings.TrimRight(sb.String(), "\n"), nil
 }

@@ -46,6 +46,7 @@ const (
 	EventSubmissionAccepted EventType = "submission_accepted"
 	EventSubmissionApplied  EventType = "submission_applied"
 	EventToolCall           EventType = "tool_call"
+	EventToolArgDelta       EventType = "tool_arg_delta"
 	EventToolResult         EventType = "tool_result"
 	EventFinished           EventType = "finished"
 	EventError              EventType = "error"

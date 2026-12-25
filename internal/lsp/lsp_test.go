@@ -509,14 +509,23 @@ func TestManagerMissingBinaryGracefulFallback(t *testing.T) {
 	// All 4 Buddy tools gracefully return an "unavailable" message instead of crashing.
 	for _, tool := range NewTools(mgr, ws) {
 		var args string
-		if tool.Name() == "lsp_diagnostics" {
+		switch tool.Name() {
+		case "lsp_diagnostics":
 			args = `{"file":"app.go"}`
-		} else {
+		case "lsp_rename":
+			args = `{"file":"app.go","line":1,"character":1,"new_name":"renamed"}`
+		default:
 			args = `{"file":"app.go","line":1,"character":1}`
 		}
 		out, err := tool.Execute(context.Background(), json.RawMessage(args))
 		if err != nil {
 			t.Fatalf("tool %s returned error on missing binary: %v", tool.Name(), err)
+		}
+		if tool.Name() == "lsp_workspace_diagnostics" {
+			if !strings.Contains(strings.ToLower(out), "no cached workspace diagnostics") && !strings.Contains(strings.ToLower(out), "unavailable") {
+				t.Fatalf("tool %s unexpected output on missing binary: %q", tool.Name(), out)
+			}
+			continue
 		}
 		if !strings.Contains(strings.ToLower(out), "unavailable") {
 			t.Fatalf("tool %s expected 'unavailable' in output, got %q", tool.Name(), out)
@@ -588,17 +597,21 @@ func TestToolsEndToEndAndWorkspaceConfinement(t *testing.T) {
 	reg := tools.NewRegistry(10000)
 	RegisterTools(reg, mgr, ws)
 
-	if len(reg.Tools()) != 6 {
-		t.Fatalf("expected 6 registered LSP tools, got %d", len(reg.Tools()))
+	if len(reg.Tools()) != 9 {
+		t.Fatalf("expected 9 registered LSP tools, got %d", len(reg.Tools()))
 	}
-	if len(reg.OpenAITools()) != 6 {
-		t.Fatalf("expected 6 OpenAI tool schemas, got %d", len(reg.OpenAITools()))
+	if len(reg.OpenAITools()) != 9 {
+		t.Fatalf("expected 9 OpenAI tool schemas, got %d", len(reg.OpenAITools()))
 	}
 
-	// Verify read-only & workspace-confined markers on all 6 tools.
+	// Verify read-only (except lsp_rename) & workspace-confined markers on all 9 tools.
 	for _, tool := range reg.Tools() {
 		ro, ok := tool.(interface{ ReadOnly() bool })
-		if !ok || !ro.ReadOnly() {
+		if tool.Name() == "lsp_rename" {
+			if ok && ro.ReadOnly() {
+				t.Fatalf("tool %s must not be marked ReadOnly() == true", tool.Name())
+			}
+		} else if !ok || !ro.ReadOnly() {
 			t.Fatalf("tool %s is not marked ReadOnly() == true", tool.Name())
 		}
 		wc, ok := tool.(interface{ WorkspaceConfined() bool })
