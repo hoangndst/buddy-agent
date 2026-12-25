@@ -2,12 +2,15 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/hoangndst/buddy-agent/internal/tools"
 	"github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
 	"github.com/openai/openai-go/packages/param"
+	"github.com/openai/openai-go/packages/respjson"
 	"github.com/openai/openai-go/shared"
 )
 
@@ -39,20 +42,38 @@ func (p *ChatCompletionsProvider) Generate(ctx context.Context, req GenerateRequ
 // GenerateStream streams user-visible text while buffering tool arguments until
 // the provider has completed the response.
 func (p *ChatCompletionsProvider) GenerateStream(ctx context.Context, req GenerateRequest, onTextDelta func(string) error) (*GenerateResponse, error) {
+	return p.GenerateStreamWithCallbacks(ctx, req, StreamCallbacks{OnTextDelta: onTextDelta})
+}
+
+// GenerateStreamWithCallbacks streams user-visible text and any reasoning_content
+// or reasoning delta chunks while buffering tool arguments until completion.
+func (p *ChatCompletionsProvider) GenerateStreamWithCallbacks(ctx context.Context, req GenerateRequest, cb StreamCallbacks) (*GenerateResponse, error) {
 	params, opts := chatCompletionParams(req)
 	params.StreamOptions = openai.ChatCompletionStreamOptionsParam{IncludeUsage: openai.Bool(true)}
 	stream := p.client.Chat.Completions.NewStreaming(ctx, params, opts...)
 	defer func() { _ = stream.Close() }()
 
 	var accumulated openai.ChatCompletionAccumulator
+	var reasoningBuilder strings.Builder
 	for stream.Next() {
 		chunk := stream.Current()
 		if !accumulated.AddChunk(chunk) {
 			return nil, fmt.Errorf("chat completion stream returned inconsistent chunks")
 		}
-		if len(chunk.Choices) > 0 && chunk.Choices[0].Delta.Content != "" && onTextDelta != nil {
-			if err := onTextDelta(chunk.Choices[0].Delta.Content); err != nil {
-				return nil, err
+		if len(chunk.Choices) > 0 {
+			delta := chunk.Choices[0].Delta
+			if reasoningDelta := extractExtraReasoningString(delta.JSON.ExtraFields, delta.RawJSON()); reasoningDelta != "" {
+				reasoningBuilder.WriteString(reasoningDelta)
+				if cb.OnReasoningDelta != nil {
+					if err := cb.OnReasoningDelta(reasoningDelta); err != nil {
+						return nil, err
+					}
+				}
+			}
+			if delta.Content != "" && cb.OnTextDelta != nil {
+				if err := cb.OnTextDelta(delta.Content); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -62,7 +83,45 @@ func (p *ChatCompletionsProvider) GenerateStream(ctx context.Context, req Genera
 	if len(accumulated.Choices) == 0 || accumulated.Choices[0].FinishReason == "" {
 		return nil, fmt.Errorf("chat completion stream ended without a finish reason for the selected choice")
 	}
-	return normalizeChatCompletion(&accumulated.ChatCompletion)
+	resp, err := normalizeChatCompletion(&accumulated.ChatCompletion)
+	if err != nil {
+		return nil, err
+	}
+	if resp.ReasoningContent == "" && reasoningBuilder.Len() > 0 {
+		resp.ReasoningContent = reasoningBuilder.String()
+	}
+	return resp, nil
+}
+
+func extractExtraReasoningString(extra map[string]respjson.Field, rawJSON string) string {
+	for _, key := range []string{"reasoning_content", "reasoning"} {
+		if field, ok := extra[key]; ok {
+			raw := strings.TrimSpace(field.Raw())
+			if raw != "" && raw != "null" {
+				var text string
+				if err := json.Unmarshal([]byte(raw), &text); err == nil && text != "" {
+					return text
+				}
+			}
+		}
+	}
+	rawJSON = strings.TrimSpace(rawJSON)
+	if rawJSON == "" {
+		return ""
+	}
+	var env struct {
+		ReasoningContent string `json:"reasoning_content"`
+		Reasoning        string `json:"reasoning"`
+	}
+	if err := json.Unmarshal([]byte(rawJSON), &env); err == nil {
+		if env.ReasoningContent != "" {
+			return env.ReasoningContent
+		}
+		if env.Reasoning != "" {
+			return env.Reasoning
+		}
+	}
+	return ""
 }
 
 func chatCompletionParams(req GenerateRequest) (openai.ChatCompletionNewParams, []option.RequestOption) {
@@ -133,7 +192,7 @@ func normalizeChatCompletion(resp *openai.ChatCompletion) (*GenerateResponse, er
 
 	return &GenerateResponse{
 		Content:          choice.Message.Content,
-		ReasoningContent: "",
+		ReasoningContent: extractExtraReasoningString(choice.Message.JSON.ExtraFields, choice.Message.RawJSON()),
 		ToolCalls:        toolCalls,
 		Usage:            usage,
 		Protocol:         "chat",

@@ -140,9 +140,16 @@ func (p *AutoProvider) Generate(ctx context.Context, req GenerateRequest) (*Gene
 // can be retried through the existing negotiation path only before any text
 // has been exposed to the caller.
 func (p *AutoProvider) GenerateStream(ctx context.Context, req GenerateRequest, onTextDelta func(string) error) (*GenerateResponse, error) {
+	return p.GenerateStreamWithCallbacks(ctx, req, StreamCallbacks{OnTextDelta: onTextDelta})
+}
+
+// GenerateStreamWithCallbacks preserves the unary negotiation policy while
+// forwarding both text and reasoning deltas. Any visible text or reasoning delta
+// prevents silent fallback retries.
+func (p *AutoProvider) GenerateStreamWithCallbacks(ctx context.Context, req GenerateRequest, cb StreamCallbacks) (*GenerateResponse, error) {
 	currentLatch := atomic.LoadInt32(&p.latch)
 	if currentLatch == latchResponses {
-		return p.responses.GenerateStream(ctx, req, onTextDelta)
+		return p.responses.GenerateStreamWithCallbacks(ctx, req, cb)
 	}
 	mode := atomic.LoadInt32(&p.reasoningMode)
 	switch mode {
@@ -151,18 +158,31 @@ func (p *AutoProvider) GenerateStream(ctx context.Context, req GenerateRequest, 
 	case reasoningModeOmit:
 		req.ReasoningEffort = ""
 	}
+	wrapCallbacks := func(visible *bool) StreamCallbacks {
+		return StreamCallbacks{
+			OnTextDelta: func(delta string) error {
+				if delta != "" {
+					*visible = true
+				}
+				if cb.OnTextDelta != nil {
+					return cb.OnTextDelta(delta)
+				}
+				return nil
+			},
+			OnReasoningDelta: func(delta string) error {
+				if delta != "" {
+					*visible = true
+				}
+				if cb.OnReasoningDelta != nil {
+					return cb.OnReasoningDelta(delta)
+				}
+				return nil
+			},
+		}
+	}
 	if currentLatch == latchChat {
 		visible := false
-		trackDelta := func(delta string) error {
-			if delta != "" {
-				visible = true
-			}
-			if onTextDelta != nil {
-				return onTextDelta(delta)
-			}
-			return nil
-		}
-		resp, err := p.chat.GenerateStream(ctx, req, trackDelta)
+		resp, err := p.chat.GenerateStreamWithCallbacks(ctx, req, wrapCallbacks(&visible))
 		if err == nil {
 			return resp, nil
 		}
@@ -174,16 +194,7 @@ func (p *AutoProvider) GenerateStream(ctx context.Context, req GenerateRequest, 
 	}
 
 	visible := false
-	trackDelta := func(delta string) error {
-		if delta != "" {
-			visible = true
-		}
-		if onTextDelta != nil {
-			return onTextDelta(delta)
-		}
-		return nil
-	}
-	resp, err := p.chat.GenerateStream(ctx, req, trackDelta)
+	resp, err := p.chat.GenerateStreamWithCallbacks(ctx, req, wrapCallbacks(&visible))
 	if err == nil {
 		if len(req.Tools) > 0 {
 			atomic.CompareAndSwapInt32(&p.latch, latchUnset, latchChat)

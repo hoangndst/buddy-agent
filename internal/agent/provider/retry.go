@@ -309,6 +309,49 @@ func (p *RetryProvider) Generate(ctx context.Context, req GenerateRequest) (*Gen
 // GenerateStream retries transient failures on the underlying provider only if
 // no visible text delta has been emitted to the caller yet.
 func (p *RetryProvider) GenerateStream(ctx context.Context, req GenerateRequest, onTextDelta func(string) error) (*GenerateResponse, error) {
+	return p.GenerateStreamWithCallbacks(ctx, req, StreamCallbacks{OnTextDelta: onTextDelta})
+}
+
+// GenerateStreamWithCallbacks retries transient failures on the underlying provider
+// only if neither visible text nor reasoning deltas have been emitted yet.
+func (p *RetryProvider) GenerateStreamWithCallbacks(ctx context.Context, req GenerateRequest, cb StreamCallbacks) (*GenerateResponse, error) {
+	if reasoningProv, ok := p.inner.(ReasoningStreamProvider); ok {
+		var resp *GenerateResponse
+		visible := false
+		err := p.policy.Do(ctx, func() bool { return !visible }, func() error {
+			wrapped := StreamCallbacks{
+				OnTextDelta: func(delta string) error {
+					if delta != "" {
+						visible = true
+					}
+					if cb.OnTextDelta != nil {
+						return cb.OnTextDelta(delta)
+					}
+					return nil
+				},
+				OnReasoningDelta: func(delta string) error {
+					if delta != "" {
+						visible = true
+					}
+					if cb.OnReasoningDelta != nil {
+						return cb.OnReasoningDelta(delta)
+					}
+					return nil
+				},
+			}
+			r, err := reasoningProv.GenerateStreamWithCallbacks(ctx, req, wrapped)
+			if err != nil {
+				return err
+			}
+			resp = r
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return resp, nil
+	}
+
 	streamProv, ok := p.inner.(StreamModelProvider)
 	if !ok {
 		return p.Generate(ctx, req)
@@ -320,8 +363,8 @@ func (p *RetryProvider) GenerateStream(ctx context.Context, req GenerateRequest,
 			if delta != "" {
 				visible = true
 			}
-			if onTextDelta != nil {
-				return onTextDelta(delta)
+			if cb.OnTextDelta != nil {
+				return cb.OnTextDelta(delta)
 			}
 			return nil
 		}

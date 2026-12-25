@@ -404,6 +404,12 @@ func (p *AnthropicProvider) Generate(ctx context.Context, req GenerateRequest) (
 
 // GenerateStream executes a streaming Anthropic Messages API request via SSE.
 func (p *AnthropicProvider) GenerateStream(ctx context.Context, req GenerateRequest, onTextDelta func(string) error) (*GenerateResponse, error) {
+	return p.GenerateStreamWithCallbacks(ctx, req, StreamCallbacks{OnTextDelta: onTextDelta})
+}
+
+// GenerateStreamWithCallbacks executes a streaming Anthropic Messages API request via SSE,
+// emitting both text deltas and live thinking deltas.
+func (p *AnthropicProvider) GenerateStreamWithCallbacks(ctx context.Context, req GenerateRequest, cb StreamCallbacks) (*GenerateResponse, error) {
 	payload := p.buildRequest(req, true)
 	resp, err := p.doRequest(ctx, payload, true)
 	if err != nil {
@@ -490,8 +496,8 @@ func (p *AnthropicProvider) GenerateStream(ctx context.Context, req GenerateRequ
 			case "text":
 				if ev.ContentBlock.Text != "" {
 					textBuilder.WriteString(ev.ContentBlock.Text)
-					if onTextDelta != nil {
-						if err := onTextDelta(ev.ContentBlock.Text); err != nil {
+					if cb.OnTextDelta != nil {
+						if err := cb.OnTextDelta(ev.ContentBlock.Text); err != nil {
 							return err
 						}
 					}
@@ -499,6 +505,11 @@ func (p *AnthropicProvider) GenerateStream(ctx context.Context, req GenerateRequ
 			case "thinking":
 				if ev.ContentBlock.Thinking != "" {
 					thinkingBuilder.WriteString(ev.ContentBlock.Thinking)
+					if cb.OnReasoningDelta != nil {
+						if err := cb.OnReasoningDelta(ev.ContentBlock.Thinking); err != nil {
+							return err
+						}
+					}
 				}
 			case "tool_use":
 				tb := &activeToolBlock{
@@ -516,8 +527,8 @@ func (p *AnthropicProvider) GenerateStream(ctx context.Context, req GenerateRequ
 			case "text_delta":
 				if ev.Delta.Text != "" {
 					textBuilder.WriteString(ev.Delta.Text)
-					if onTextDelta != nil {
-						if err := onTextDelta(ev.Delta.Text); err != nil {
+					if cb.OnTextDelta != nil {
+						if err := cb.OnTextDelta(ev.Delta.Text); err != nil {
 							return err
 						}
 					}
@@ -525,6 +536,11 @@ func (p *AnthropicProvider) GenerateStream(ctx context.Context, req GenerateRequ
 			case "thinking_delta":
 				if ev.Delta.Thinking != "" {
 					thinkingBuilder.WriteString(ev.Delta.Thinking)
+					if cb.OnReasoningDelta != nil {
+						if err := cb.OnReasoningDelta(ev.Delta.Thinking); err != nil {
+							return err
+						}
+					}
 				}
 			case "input_json_delta":
 				if tb, ok := activeTools[ev.Index]; ok {
