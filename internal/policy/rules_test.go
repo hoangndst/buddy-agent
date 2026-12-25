@@ -1,9 +1,11 @@
 package policy
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 )
 
@@ -291,5 +293,34 @@ func TestLocalRulesConfinedAgainstSymlinkEscape(t *testing.T) {
 	}
 	if err := SaveLocalRule(workspace, DecisionAllow, "Glob"); err == nil {
 		t.Fatal("expected SaveLocalRule to reject symlinked .buddy escaping workspace")
+	}
+}
+
+func TestSaveLocalRuleConcurrent(t *testing.T) {
+	workspace := t.TempDir()
+	const n = 12
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for i := range n {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			rule := fmt.Sprintf("Bash(echo %d)", idx)
+			errs <- SaveLocalRule(workspace, DecisionAllow, rule)
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent SaveLocalRule failed: %v", err)
+		}
+	}
+	rules, err := LoadLocalRules(workspace)
+	if err != nil {
+		t.Fatalf("LoadLocalRules: %v", err)
+	}
+	if len(rules.Allow) != n {
+		t.Fatalf("got %d saved allow rules, want %d: %v", len(rules.Allow), n, rules.Allow)
 	}
 }

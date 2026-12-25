@@ -1,6 +1,8 @@
 package policy
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +12,10 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 )
+
+var localRulesMu sync.Mutex
 
 // PermissionDecision represents the outcome of evaluating permission rules.
 type PermissionDecision string
@@ -488,6 +493,9 @@ func loadRulesFromPath(filePath string) (PermissionRules, error) {
 // LoadLocalRules loads permission rules from <workspace>/.buddy/permissions.local.json
 // using os.OpenRoot to prevent symlink escapes outside workspace.
 func LoadLocalRules(workspace string) (PermissionRules, error) {
+	localRulesMu.Lock()
+	defer localRulesMu.Unlock()
+
 	root, err := os.OpenRoot(workspace)
 	if err != nil {
 		return PermissionRules{}, fmt.Errorf("open workspace root: %w", err)
@@ -541,6 +549,9 @@ func SaveLocalRule(workspace string, decision PermissionDecision, rule string) e
 		return fmt.Errorf("invalid permission decision %q (expected allow, ask, or deny)", decision)
 	}
 
+	localRulesMu.Lock()
+	defer localRulesMu.Unlock()
+
 	root, err := os.OpenRoot(workspace)
 	if err != nil {
 		return fmt.Errorf("open workspace root: %w", err)
@@ -577,8 +588,12 @@ func SaveLocalRule(workspace string, decision PermissionDecision, rule string) e
 	}
 	encoded = append(encoded, '\n')
 
-	tmpRel := path.Join(localPermissionsDir, fmt.Sprintf(".%s.tmp-%d", localPermissionsFile, os.Getpid()))
-	tmpFile, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	var nonce [8]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return fmt.Errorf("generate temp filename nonce: %w", err)
+	}
+	tmpRel := path.Join(localPermissionsDir, fmt.Sprintf(".%s.tmp-%d-%s", localPermissionsFile, os.Getpid(), hex.EncodeToString(nonce[:])))
+	tmpFile, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
 	if err != nil {
 		return fmt.Errorf("create temp permission file: %w", err)
 	}

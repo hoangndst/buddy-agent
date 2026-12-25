@@ -23,7 +23,14 @@ const (
 	webFetchMaxRedirects = 10
 )
 
-var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+var blockedPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),     // RFC 1122 "this network" (routes locally on Linux)
+	netip.MustParsePrefix("100.64.0.0/10"), // RFC 6598 CGNAT
+	netip.MustParsePrefix("198.18.0.0/15"), // RFC 2544 benchmarking
+	netip.MustParsePrefix("240.0.0.0/4"),   // RFC 1112 reserved (includes 255.255.255.255)
+	netip.MustParsePrefix("64:ff9b::/96"),  // RFC 6052 NAT64
+	netip.MustParsePrefix("100::/64"),      // RFC 6666 discard-only
+}
 
 // WebFetchTool fetches a public HTTP/HTTPS URL and returns readable text while
 // blocking SSRF targets (loopback, private, link-local, metadata, multicast,
@@ -98,7 +105,8 @@ func (w *WebFetchTool) Execute(ctx context.Context, raw json.RawMessage) (string
 	fetchCtx, cancel := context.WithTimeout(ctx, webFetchTimeout)
 	defer cancel()
 
-	client := w.newHTTPClient()
+	client, transport := w.newHTTPClient()
+	defer transport.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, parsedURL.String(), nil)
 	if err != nil {
 		return "", fmt.Errorf("create request: %w", err)
@@ -164,13 +172,14 @@ func validateFetchURL(rawURL string) (*url.URL, error) {
 	return u, nil
 }
 
-func (w *WebFetchTool) newHTTPClient() *http.Client {
+func (w *WebFetchTool) newHTTPClient() (*http.Client, *http.Transport) {
 	dialer := &net.Dialer{
 		Timeout:   10 * time.Second,
 		KeepAlive: 30 * time.Second,
 	}
 	transport := &http.Transport{
-		Proxy: nil, // Never route through an external proxy that bypasses IP checks.
+		Proxy:             nil, // Never route through an external proxy that bypasses IP checks.
+		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {
@@ -185,9 +194,8 @@ func (w *WebFetchTool) newHTTPClient() *http.Client {
 		},
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 15 * time.Second,
-		MaxIdleConns:          10,
 	}
-	return &http.Client{
+	client := &http.Client{
 		Timeout:   webFetchTimeout,
 		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -204,6 +212,7 @@ func (w *WebFetchTool) newHTTPClient() *http.Client {
 			return nil
 		},
 	}
+	return client, transport
 }
 
 func (w *WebFetchTool) resolveAndValidateHost(ctx context.Context, host string) (netip.Addr, error) {
@@ -237,13 +246,20 @@ func (w *WebFetchTool) isBlockedAddr(addr netip.Addr) bool {
 	if w.allowLoopback && addr.IsLoopback() {
 		return false
 	}
-	return addr.IsLoopback() ||
+	if addr.IsLoopback() ||
 		addr.IsPrivate() ||
 		addr.IsLinkLocalUnicast() ||
 		addr.IsLinkLocalMulticast() ||
 		addr.IsMulticast() ||
-		addr.IsUnspecified() ||
-		cgnatPrefix.Contains(addr)
+		addr.IsUnspecified() {
+		return true
+	}
+	for _, prefix := range blockedPrefixes {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 func looksLikeHTML(s string) bool {
