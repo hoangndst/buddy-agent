@@ -386,6 +386,12 @@ func (s *Session) DownscaleWatermark(newCeiling int) error {
 // ForceCompaction immediately forces compaction of intermediate blocks outside the working tail,
 // executing Tier 2 distillation or Tier 3 fallback regardless of current token watermark levels.
 func (s *Session) ForceCompaction(ctx context.Context, client CompletionClient, model string) error {
+	return s.ForceCompactionWithInstructions(ctx, client, model, "")
+}
+
+// ForceCompactionWithInstructions immediately forces compaction of intermediate blocks outside
+// the working tail, optionally guiding distillation with custom focus instructions.
+func (s *Session) ForceCompactionWithInstructions(ctx context.Context, client CompletionClient, model, instructions string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -422,13 +428,14 @@ func (s *Session) ForceCompaction(ctx context.Context, client CompletionClient, 
 		return err
 	}
 
-	summary, err := DistillIntermediateBlocks(
+	summary, err := DistillIntermediateBlocksWithInstructions(
 		ctx,
 		client,
 		distillModel,
 		narrativeSnapshot,
 		intermediateBlocks,
 		trackerRef,
+		instructions,
 	)
 
 	s.mu.Lock()

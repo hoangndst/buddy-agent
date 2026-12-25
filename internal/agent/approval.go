@@ -368,6 +368,12 @@ func (e *Engine) authorize(next ToolInterceptor) ToolInterceptor {
 		if ruleMatch == ruleMatchAllow && p.Approval != "never" {
 			return true, nil, nil
 		}
+		if e.AcceptEdits() && !e.PlanMode() && p.Sandbox != "read-only" {
+			switch name {
+			case "edit_file", "write_file", "apply_patch":
+				return true, nil, nil
+			}
+		}
 		if p.FullAccess() {
 			return true, nil, nil
 		}
