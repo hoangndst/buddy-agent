@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -27,6 +28,8 @@ import (
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
 	"github.com/hoangndst/buddy-agent/internal/execenv"
 	"github.com/hoangndst/buddy-agent/internal/ext"
+	"github.com/hoangndst/buddy-agent/internal/hooks"
+	"github.com/hoangndst/buddy-agent/internal/lsp"
 	core "github.com/hoangndst/buddy-agent/internal/mcp"
 	"github.com/hoangndst/buddy-agent/internal/memory"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
@@ -66,6 +69,7 @@ func NewRootCmd(source *cmdutil.Factory) *cobra.Command {
 	var yolo bool
 	var outputFormat string
 	var printPrompt string
+	var resumeSessionID string
 	var imagePaths []string
 	var worktreeName string
 
@@ -92,12 +96,19 @@ three-partition context memory compaction, and Model Context Protocol (MCP) inte
 				}
 			}
 			if printPrompt != "" {
+				if printPrompt == "-" {
+					data, err := io.ReadAll(f.IOStreams.In)
+					if err != nil {
+						return fmt.Errorf("read prompt from stdin: %w", err)
+					}
+					printPrompt = string(data)
+				}
 				images, err := loadImageAttachments(f, imagePaths)
 				if err != nil {
 					return err
 				}
 				if outputFormat == outputFormatJSON || outputFormat == outputFormatStreamJSON {
-					return runHeadlessTask(c.Context(), f, printPrompt, outputFormat)
+					return runHeadlessTask(c.Context(), f, printPrompt, outputFormat, images, resumeSessionID)
 				}
 				return runTaskWithImages(c.Context(), f, []string{printPrompt}, standalone, socketPath, images)
 			}
@@ -107,9 +118,19 @@ three-partition context memory compaction, and Model Context Protocol (MCP) inte
 					return err
 				}
 				if outputFormat == outputFormatJSON || outputFormat == outputFormatStreamJSON {
-					return runHeadlessTask(c.Context(), f, strings.Join(args, " "), outputFormat)
+					return runHeadlessTask(c.Context(), f, strings.Join(args, " "), outputFormat, images, resumeSessionID)
 				}
 				return runTaskWithImages(c.Context(), f, args, standalone, socketPath, images)
+			}
+			if resumeSessionID != "" {
+				images, err := loadImageAttachments(f, imagePaths)
+				if err != nil {
+					return err
+				}
+				if outputFormat == outputFormatJSON || outputFormat == outputFormatStreamJSON {
+					return runHeadlessTask(c.Context(), f, "", outputFormat, images, resumeSessionID)
+				}
+				return fmt.Errorf("--resume flag on root command requires --output-format json or stream-json (or use 'buddy resume %s')", resumeSessionID)
 			}
 			if outputFormat == outputFormatJSON || outputFormat == outputFormatStreamJSON {
 				return fmt.Errorf("--output-format %s requires a task prompt or -p/--print", outputFormat)
@@ -129,7 +150,8 @@ three-partition context memory compaction, and Model Context Protocol (MCP) inte
 	rootCmd.Flags().BoolVar(&continueConversation, "continue", false, "Continue the latest conversation in the current workspace")
 	rootCmd.PersistentFlags().BoolVar(&yolo, "yolo", false, "Run with full host access and no tool approval prompts")
 	rootCmd.PersistentFlags().StringVar(&outputFormat, "output-format", outputFormatText, "Output format for headless task execution (text, json, stream-json)")
-	rootCmd.Flags().StringVarP(&printPrompt, "print", "p", "", "Run a single prompt non-interactively and print the result")
+	rootCmd.Flags().StringVarP(&printPrompt, "print", "p", "", "Run a single prompt non-interactively and print the result (use - to read from stdin)")
+	rootCmd.Flags().StringVar(&resumeSessionID, "resume", "", "Resume a previous headless session by ID")
 	rootCmd.Flags().StringSliceVarP(&imagePaths, "image", "i", nil, "Attach image file(s) relative to workspace (png, jpg, webp, gif)")
 	rootCmd.Flags().StringVarP(&worktreeName, "worktree", "w", "", "Run in an isolated git worktree under .buddy/worktrees/<name>")
 	rootCmd.Flags().Lookup("worktree").NoOptDefVal = "auto"
@@ -287,6 +309,10 @@ func setupEngine(ctx context.Context, f *cmdutil.Factory) (*agent.Engine, func()
 }
 
 func setupEngineWithEventHandler(ctx context.Context, f *cmdutil.Factory, customHandler agent.EventHandler) (*agent.Engine, func(), error) {
+	return setupEngineWithEventHandlerAndSessionID(ctx, f, customHandler, "")
+}
+
+func setupEngineWithEventHandlerAndSessionID(ctx context.Context, f *cmdutil.Factory, customHandler agent.EventHandler, sessionIDOverride string) (*agent.Engine, func(), error) {
 	if err := f.Policy.Validate(); err != nil {
 		return nil, nil, err
 	}
@@ -413,6 +439,32 @@ func setupEngineWithEventHandler(ctx context.Context, f *cmdutil.Factory, custom
 		}
 	}
 
+	// Register recall_sessions tool when persistence store is available
+	cmdutil.RegisterRecallTool(reg, store, nil)
+
+	// Wire LSP manager & post-edit diagnostics formatter
+	var postEditDiagnostics func(context.Context, []string) string
+	if wd != "" {
+		lspMgr := lsp.NewManager(lsp.ManagerConfig{})
+		lsp.RegisterTools(reg, lspMgr, wd)
+		postEditDiagnostics = lsp.PostEditDiagnosticsFormatter(lspMgr, wd)
+		prevCleanup := combinedCleanup
+		combinedCleanup = func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = lspMgr.Shutdown(shutdownCtx)
+			cancel()
+			prevCleanup()
+		}
+	}
+
+	// Load deterministic lifecycle hooks
+	var hookRunner *hooks.Runner
+	if wd != "" {
+		if runner, hookErr := hooks.LoadRunner(wd, home); hookErr == nil {
+			hookRunner = runner
+		}
+	}
+
 	// Register InvokeSubagentTool on the root engine (depth = 0)
 	var customAgents []ext.CustomAgent
 	if loaded, err := ext.LoadAgents(home, cfg.WorkspaceDir); err == nil {
@@ -435,13 +487,7 @@ func setupEngineWithEventHandler(ctx context.Context, f *cmdutil.Factory, custom
 		reg.Register(subTool)
 	}
 
-	engine := agent.NewEngine(
-		prov,
-		cfg.Model,
-		cfg.MaxSteps,
-		reg,
-		memMgr,
-		eventHandler,
+	engineOpts := []agent.EngineOption{
 		agent.WithMaxContextTokens(cfg.MaxContextTokens),
 		agent.WithWorkingTailSize(cfg.WorkingTailSize),
 		agent.WithIsLocal(cfg.IsLocal),
@@ -450,6 +496,25 @@ func setupEngineWithEventHandler(ctx context.Context, f *cmdutil.Factory, custom
 		agent.WithExecutionPolicy(f.Policy),
 		agent.WithToolInterceptor(localToolApproval(f.IOStreams)),
 		agent.WithWorkspaceDir(cfg.WorkspaceDir),
+	}
+	if sessionIDOverride != "" {
+		engineOpts = append(engineOpts, agent.WithSessionIDOverride(sessionIDOverride))
+	}
+	if postEditDiagnostics != nil {
+		engineOpts = append(engineOpts, agent.WithPostEditDiagnostics(postEditDiagnostics))
+	}
+	if hookRunner != nil {
+		engineOpts = append(engineOpts, agent.WithHookRunner(hookRunner))
+	}
+
+	engine := agent.NewEngine(
+		prov,
+		cfg.Model,
+		cfg.MaxSteps,
+		reg,
+		memMgr,
+		eventHandler,
+		engineOpts...,
 	)
 
 	return engine, combinedCleanup, nil
@@ -495,7 +560,7 @@ func runTaskWithConnector(ctx context.Context, f *cmdutil.Factory, args []string
 
 func runTaskWithConnectorAndImages(ctx context.Context, f *cmdutil.Factory, args []string, standalone bool, socketPath string, connect func(string) (*client.Client, error), images []provider.ImagePart) error {
 	task := strings.Join(args, " ")
-	if !standalone && len(images) == 0 {
+	if !standalone {
 		// Attempt to execute via background daemon
 		cl, err := connect(socketPath)
 		if err == nil {
@@ -560,6 +625,17 @@ func runTaskWithConnectorAndImages(ctx context.Context, f *cmdutil.Factory, args
 			if err != nil {
 				return fmt.Errorf("failed to resolve caller PATH entries: %w", err)
 			}
+			var protoImages []protocol.ImageAttachment
+			if len(images) > 0 {
+				protoImages = make([]protocol.ImageAttachment, 0, len(images))
+				for _, img := range images {
+					protoImages = append(protoImages, protocol.ImageAttachment{
+						MIMEType:   img.MIMEType,
+						Base64Data: img.Base64Data,
+						Filename:   img.Filename,
+					})
+				}
+			}
 			sessionID, startErr := cl.StartSession(protocol.SessionStartParams{
 				Policy:           f.Policy,
 				Task:             task,
@@ -577,6 +653,7 @@ func runTaskWithConnectorAndImages(ctx context.Context, f *cmdutil.Factory, args
 				MCPConfig:        mcpCfg,
 				DBPath:           dbPath,
 				Env:              callerEnv,
+				Images:           protoImages,
 			})
 			if startErr != nil {
 				// Avoid ambiguous double-execution: if daemon connection succeeded but start failed, abort immediately

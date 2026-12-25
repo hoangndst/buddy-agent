@@ -463,7 +463,61 @@ func (s *SQLiteStore) Migrate(ctx context.Context) error {
 		}
 	}
 
+	if currentVersion < 8 {
+		tx, err := s.writerDB.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin migration 008: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		for _, col := range []struct {
+			table string
+			name  string
+			def   string
+		}{
+			{table: "sessions", name: "cache_read_tokens", def: "INTEGER NOT NULL DEFAULT 0"},
+			{table: "sessions", name: "cache_write_tokens", def: "INTEGER NOT NULL DEFAULT 0"},
+			{table: "turns", name: "cache_read_tokens", def: "INTEGER NOT NULL DEFAULT 0"},
+			{table: "turns", name: "cache_write_tokens", def: "INTEGER NOT NULL DEFAULT 0"},
+		} {
+			if err := ensureColumnTx(ctx, tx, col.table, col.name, col.def); err != nil {
+				return fmt.Errorf("apply migration 008 (%s.%s): %w", col.table, col.name, err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit migration 008: %w", err)
+		}
+		if _, err := s.writerDB.ExecContext(ctx, "PRAGMA user_version = 8;"); err != nil {
+			return fmt.Errorf("bump PRAGMA user_version to 8: %w", err)
+		}
+	}
+
 	return nil
+}
+
+func ensureColumnTx(ctx context.Context, tx *sql.Tx, table, column, definition string) error {
+	rows, err := tx.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s);", table))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull int
+		var dfltValue sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			return err
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s;", table, column, definition))
+	return err
 }
 
 // Close flushes open WAL transactions, runs incremental vacuum, and closes database handles.
@@ -507,9 +561,10 @@ func (s *SQLiteStore) CreateSession(ctx context.Context, session *SessionRecord)
 	query := `
 	INSERT INTO sessions (
 		id, created_at, updated_at, status, task, model, working_dir,
-		max_steps, total_steps, prompt_tokens, completion_tokens, reasoning_tokens, total_tokens, error_message,
+		max_steps, total_steps, prompt_tokens, completion_tokens, reasoning_tokens,
+		cache_read_tokens, cache_write_tokens, total_tokens, error_message,
 		parent_session_id, role, depth, interaction_kind
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`
 
 	errMsg := ""
@@ -551,6 +606,8 @@ func (s *SQLiteStore) CreateSession(ctx context.Context, session *SessionRecord)
 		session.TokenUsage.PromptTokens,
 		session.TokenUsage.CompletionTokens,
 		session.TokenUsage.ReasoningTokens,
+		session.TokenUsage.CacheReadTokens,
+		session.TokenUsage.CacheWriteTokens,
 		session.TokenUsage.TotalTokens,
 		sql.NullString{String: errMsg, Valid: session.ErrorMessage != nil},
 		parentID,
@@ -633,12 +690,14 @@ func (s *SQLiteStore) CreateConversation(ctx context.Context, request *Conversat
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO sessions (
 			id, created_at, updated_at, status, task, model, working_dir,
-			max_steps, total_steps, prompt_tokens, completion_tokens, reasoning_tokens, total_tokens, error_message,
+			max_steps, total_steps, prompt_tokens, completion_tokens, reasoning_tokens,
+			cache_read_tokens, cache_write_tokens, total_tokens, error_message,
 			parent_session_id, role, depth, interaction_kind, history_revision
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1);
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1);
 	`, session.ID, session.CreatedAt.UTC(), session.UpdatedAt.UTC(), string(session.Status), redactedTask,
 		session.Model, session.WorkingDir, session.MaxSteps, session.TotalSteps,
 		session.TokenUsage.PromptTokens, session.TokenUsage.CompletionTokens, session.TokenUsage.ReasoningTokens,
+		session.TokenUsage.CacheReadTokens, session.TokenUsage.CacheWriteTokens,
 		session.TokenUsage.TotalTokens, sql.NullString{}, parentID, session.Role, session.Depth, string(InteractionConversation))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create conversation session %s: %w", session.ID, err)
@@ -1240,7 +1299,7 @@ func (s *SQLiteStore) ListConversations(ctx context.Context, workingDir string, 
 	}
 	rows, err := s.readerDB.QueryContext(ctx, `
 		SELECT id, created_at, updated_at, status, task, model, working_dir, max_steps, total_steps,
-		       prompt_tokens, completion_tokens, reasoning_tokens, total_tokens, error_message,
+		       prompt_tokens, completion_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, total_tokens, error_message,
 		       parent_session_id, role, depth, interaction_kind
 		FROM sessions WHERE working_dir = ? AND depth = 0 AND interaction_kind = ?
 		ORDER BY updated_at DESC LIMIT ?;
@@ -1446,7 +1505,7 @@ func (s *SQLiteStore) GetSession(ctx context.Context, idOrPrefix string) (*Sessi
 
 	query := `
 	SELECT id, created_at, updated_at, status, task, model, working_dir, max_steps, total_steps,
-	       prompt_tokens, completion_tokens, reasoning_tokens, total_tokens, error_message,
+	       prompt_tokens, completion_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, total_tokens, error_message,
 	       parent_session_id, role, depth, interaction_kind
 	FROM sessions
 	WHERE id LIKE ? || '%'
@@ -1497,7 +1556,7 @@ func (s *SQLiteStore) GetSession(ctx context.Context, idOrPrefix string) (*Sessi
 func (s *SQLiteStore) GetLatestResumableSession(ctx context.Context, workingDir string) (*SessionRecord, error) {
 	query := `
 	SELECT id, created_at, updated_at, status, task, model, working_dir, max_steps, total_steps,
-	       prompt_tokens, completion_tokens, reasoning_tokens, total_tokens, error_message,
+	       prompt_tokens, completion_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, total_tokens, error_message,
 	       parent_session_id, role, depth, interaction_kind
 	FROM sessions
 	WHERE working_dir = ? AND depth = 0 AND status IN ('interrupted', 'failed', 'running')
@@ -1524,7 +1583,7 @@ func (s *SQLiteStore) ListSessions(ctx context.Context, workingDir string, limit
 
 	query := `
 	SELECT id, created_at, updated_at, status, task, model, working_dir, max_steps, total_steps,
-	       prompt_tokens, completion_tokens, reasoning_tokens, total_tokens, error_message,
+	       prompt_tokens, completion_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, total_tokens, error_message,
 	       parent_session_id, role, depth, interaction_kind
 	FROM sessions
 	WHERE working_dir = ? AND depth = 0
@@ -1557,7 +1616,7 @@ func (s *SQLiteStore) ListAllSessions(ctx context.Context, workingDir string, li
 
 	query := `
 	SELECT id, created_at, updated_at, status, task, model, working_dir, max_steps, total_steps,
-	       prompt_tokens, completion_tokens, reasoning_tokens, total_tokens, error_message,
+	       prompt_tokens, completion_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, total_tokens, error_message,
 	       parent_session_id, role, depth, interaction_kind
 	FROM sessions
 	WHERE working_dir = ?
@@ -1586,7 +1645,7 @@ func (s *SQLiteStore) ListAllSessions(ctx context.Context, workingDir string, li
 func (s *SQLiteStore) GetChildSessions(ctx context.Context, parentID string) ([]*SessionRecord, error) {
 	query := `
 	SELECT id, created_at, updated_at, status, task, model, working_dir, max_steps, total_steps,
-	       prompt_tokens, completion_tokens, reasoning_tokens, total_tokens, error_message,
+	       prompt_tokens, completion_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, total_tokens, error_message,
 	       parent_session_id, role, depth, interaction_kind
 	FROM sessions
 	WHERE parent_session_id = ?
@@ -1620,6 +1679,8 @@ func (s *SQLiteStore) IncrementSessionTokens(ctx context.Context, sessionID stri
 		prompt_tokens = prompt_tokens + ?,
 		completion_tokens = completion_tokens + ?,
 		reasoning_tokens = reasoning_tokens + ?,
+		cache_read_tokens = cache_read_tokens + ?,
+		cache_write_tokens = cache_write_tokens + ?,
 		total_tokens = total_tokens + ?,
 		updated_at = ?
 	WHERE id = ?;
@@ -1631,6 +1692,8 @@ func (s *SQLiteStore) IncrementSessionTokens(ctx context.Context, sessionID stri
 		usage.PromptTokens,
 		usage.CompletionTokens,
 		usage.ReasoningTokens,
+		usage.CacheReadTokens,
+		usage.CacheWriteTokens,
 		usage.TotalTokens,
 		time.Now().UTC(),
 		sessionID,
@@ -1656,7 +1719,8 @@ func (s *SQLiteStore) UpdateSessionStatus(
 	query := `
 	UPDATE sessions
 	SET status = ?, total_steps = ?, prompt_tokens = ?, completion_tokens = ?,
-	    reasoning_tokens = ?, total_tokens = ?, error_message = ?, updated_at = ?
+	    reasoning_tokens = ?, cache_read_tokens = ?, cache_write_tokens = ?,
+	    total_tokens = ?, error_message = ?, updated_at = ?
 	WHERE id = ?;
 	`
 
@@ -1673,6 +1737,8 @@ func (s *SQLiteStore) UpdateSessionStatus(
 		usage.PromptTokens,
 		usage.CompletionTokens,
 		usage.ReasoningTokens,
+		usage.CacheReadTokens,
+		usage.CacheWriteTokens,
 		usage.TotalTokens,
 		sql.NullString{String: redactedErrMsg, Valid: errMsg != ""},
 		time.Now().UTC(),
@@ -1757,8 +1823,9 @@ func (s *SQLiteStore) CommitTurn(
 	turnQuery := `
 	INSERT INTO turns (
 		session_id, conversation_turn_id, step_number, role, content, reasoning_content, tool_calls,
-		prompt_tokens, completion_tokens, reasoning_tokens, total_tokens, duration_ms, created_at, history_revision
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+		prompt_tokens, completion_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens,
+		total_tokens, duration_ms, created_at, history_revision
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`
 	var conversationTurnID sql.NullString
 	if turn.ConversationTurnID != "" {
@@ -1778,6 +1845,8 @@ func (s *SQLiteStore) CommitTurn(
 		turn.TokenUsage.PromptTokens,
 		turn.TokenUsage.CompletionTokens,
 		turn.TokenUsage.ReasoningTokens,
+		turn.TokenUsage.CacheReadTokens,
+		turn.TokenUsage.CacheWriteTokens,
 		turn.TokenUsage.TotalTokens,
 		turn.DurationMs,
 		turn.CreatedAt.UTC(),
@@ -1790,7 +1859,8 @@ func (s *SQLiteStore) CommitTurn(
 	sessionQuery := `
 	UPDATE sessions
 	SET total_steps = ?, prompt_tokens = ?, completion_tokens = ?,
-	    reasoning_tokens = ?, total_tokens = ?, updated_at = ?, history_revision = ?
+	    reasoning_tokens = ?, cache_read_tokens = ?, cache_write_tokens = ?,
+	    total_tokens = ?, updated_at = ?, history_revision = ?
 	WHERE id = ?;
 	`
 
@@ -1801,6 +1871,8 @@ func (s *SQLiteStore) CommitTurn(
 		sessionUsage.PromptTokens,
 		sessionUsage.CompletionTokens,
 		sessionUsage.ReasoningTokens,
+		sessionUsage.CacheReadTokens,
+		sessionUsage.CacheWriteTokens,
 		sessionUsage.TotalTokens,
 		time.Now().UTC(),
 		turn.HistoryRevision,
@@ -1817,7 +1889,7 @@ func (s *SQLiteStore) CommitTurn(
 func (s *SQLiteStore) GetTurnsAfterStep(ctx context.Context, sessionID string, afterStep int) ([]*TurnRecord, error) {
 	query := `
 	SELECT session_id, conversation_turn_id, step_number, role, content, reasoning_content, tool_calls,
-	       prompt_tokens, completion_tokens, reasoning_tokens, total_tokens, duration_ms, created_at, history_revision
+	       prompt_tokens, completion_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, total_tokens, duration_ms, created_at, history_revision
 	FROM turns
 	WHERE session_id = ? AND step_number > ?
 	ORDER BY step_number ASC;
@@ -1845,11 +1917,60 @@ func (s *SQLiteStore) GetAllTurns(ctx context.Context, sessionID string) ([]*Tur
 	return s.GetTurnsAfterStep(ctx, sessionID, 0)
 }
 
+// TruncateConversationToStep atomically deletes turns and episodic snapshots after step
+// and bumps the conversation's history_revision inside a single write transaction.
+func (s *SQLiteStore) TruncateConversationToStep(ctx context.Context, conversationID string, step int) error {
+	if conversationID == "" {
+		return errors.New("conversation ID is required")
+	}
+	if step < 0 {
+		step = 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.writerDB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin conversation truncation transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var currentRev int64
+	if err := tx.QueryRowContext(ctx, `SELECT history_revision FROM sessions WHERE id = ?`, conversationID).Scan(&currentRev); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrSessionNotFound
+		}
+		return fmt.Errorf("failed to load session %s for truncation: %w", conversationID, err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM turns WHERE session_id = ? AND step_number > ?`, conversationID, step); err != nil {
+		return fmt.Errorf("failed to delete turns after step %d: %w", step, err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM episodic_snapshots WHERE session_id = ? AND step_number > ?`, conversationID, step); err != nil {
+		return fmt.Errorf("failed to delete snapshots after step %d: %w", step, err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE sessions
+		SET history_revision = ?,
+		    total_steps = COALESCE((SELECT MAX(step_number) FROM turns WHERE session_id = ?), 0),
+		    updated_at = ?
+		WHERE id = ?
+	`, currentRev+1, conversationID, time.Now().UTC(), conversationID); err != nil {
+		return fmt.Errorf("failed to update session revision after truncation: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit conversation truncation: %w", err)
+	}
+	return nil
+}
+
 // GetTurnsThroughRevision returns committed steps visible at a durable history revision.
 func (s *SQLiteStore) GetTurnsThroughRevision(ctx context.Context, conversationID string, revision int64) ([]*TurnRecord, error) {
 	rows, err := s.readerDB.QueryContext(ctx, `
 		SELECT session_id, conversation_turn_id, step_number, role, content, reasoning_content, tool_calls,
-		       prompt_tokens, completion_tokens, reasoning_tokens, total_tokens, duration_ms, created_at, history_revision
+		       prompt_tokens, completion_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, total_tokens, duration_ms, created_at, history_revision
 		FROM turns WHERE session_id = ? AND history_revision <= ? ORDER BY step_number ASC;
 	`, conversationID, revision)
 	if err != nil {
@@ -1990,6 +2111,8 @@ func scanSession(scanner interface{ Scan(...interface{}) error }) (*SessionRecor
 		&sess.TokenUsage.PromptTokens,
 		&sess.TokenUsage.CompletionTokens,
 		&sess.TokenUsage.ReasoningTokens,
+		&sess.TokenUsage.CacheReadTokens,
+		&sess.TokenUsage.CacheWriteTokens,
 		&sess.TokenUsage.TotalTokens,
 		&errMsg,
 		&parentSessionID,
@@ -2035,6 +2158,8 @@ func scanTurn(rows *sql.Rows) (*TurnRecord, error) {
 		&turn.TokenUsage.PromptTokens,
 		&turn.TokenUsage.CompletionTokens,
 		&turn.TokenUsage.ReasoningTokens,
+		&turn.TokenUsage.CacheReadTokens,
+		&turn.TokenUsage.CacheWriteTokens,
 		&turn.TokenUsage.TotalTokens,
 		&turn.DurationMs,
 		&turn.CreatedAt,

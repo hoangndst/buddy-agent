@@ -96,8 +96,9 @@ type SessionStartParams struct {
 	APIType          string        `json:"api_type,omitempty"`
 	CredentialSource string        `json:"credential_source,omitempty"`
 	MCPConfig        *mcp.Config   `json:"mcp_config,omitempty"`
-	DBPath           string        `json:"db_path,omitempty"`
-	Env              []string      `json:"env"`
+	DBPath           string            `json:"db_path,omitempty"`
+	Env              []string          `json:"env"`
+	Images           []ImageAttachment `json:"images,omitempty"`
 }
 
 // SessionStartResult returns the created session identifier.
@@ -125,8 +126,9 @@ type ConversationStartParams struct {
 	APIKey           *string       `json:"api_key,omitempty"`
 	APIType          string        `json:"api_type,omitempty"`
 	MCPConfig        *mcp.Config   `json:"mcp_config,omitempty"`
-	DBPath           string        `json:"db_path,omitempty"`
-	Env              []string      `json:"env"`
+	DBPath           string            `json:"db_path,omitempty"`
+	Env              []string          `json:"env"`
+	Images           []ImageAttachment `json:"images,omitempty"`
 }
 
 // ConversationStartResult identifies the accepted conversation and initial turn.
@@ -581,12 +583,16 @@ type ConversationCheckpointsParams struct {
 
 // ConversationCheckpoint describes one captured pre-turn shadow-git checkpoint.
 type ConversationCheckpoint struct {
-	ID            string `json:"id"`
-	TurnID        string `json:"turn_id"`
-	Step          int    `json:"step"`
-	PromptPreview string `json:"prompt_preview"`
-	TreeHash      string `json:"tree_hash"`
-	CreatedAt     string `json:"created_at"`
+	ID            string   `json:"id"`
+	TurnID        string   `json:"turn_id"`
+	Step          int      `json:"step"`
+	PromptPreview string   `json:"prompt_preview"`
+	TreeHash      string   `json:"tree_hash"`
+	CreatedAt     string   `json:"created_at"`
+	FilesChanged  int      `json:"files_changed,omitempty"`
+	Additions     int      `json:"additions,omitempty"`
+	Deletions     int      `json:"deletions,omitempty"`
+	ChangedFiles  []string `json:"changed_files,omitempty"`
 }
 
 // ConversationCheckpointsResult contains captured checkpoints for a conversation.

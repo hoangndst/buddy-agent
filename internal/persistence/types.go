@@ -91,6 +91,8 @@ type TokenUsage struct {
 	PromptTokens     int64 `json:"prompt_tokens"`
 	CompletionTokens int64 `json:"completion_tokens"`
 	ReasoningTokens  int64 `json:"reasoning_tokens"`
+	CacheReadTokens  int64 `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int64 `json:"cache_write_tokens,omitempty"`
 	TotalTokens      int64 `json:"total_tokens"`
 }
 
@@ -285,6 +287,7 @@ type Store interface {
 	GetTurnsAfterStep(ctx context.Context, sessionID string, afterStep int) ([]*TurnRecord, error)
 	GetTurnsThroughRevision(ctx context.Context, conversationID string, revision int64) ([]*TurnRecord, error)
 	GetAllTurns(ctx context.Context, sessionID string) ([]*TurnRecord, error)
+	TruncateConversationToStep(ctx context.Context, conversationID string, step int) error
 
 	// Snapshots
 	SaveSnapshot(ctx context.Context, snapshot *SnapshotRecord) error
