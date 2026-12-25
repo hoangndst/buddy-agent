@@ -95,6 +95,7 @@ func NewConversationRuntime(ctx context.Context, engine *Engine, store persisten
 	if first.Sequence != 1 {
 		return nil, fmt.Errorf("first conversation submission %q has sequence %d", firstSubmissionID, first.Sequence)
 	}
+	engine.SetActiveSession(sessionID, historySession)
 	return &ConversationRuntime{
 		engine:             engine,
 		store:              store,

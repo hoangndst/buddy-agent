@@ -22,6 +22,18 @@ type StreamModelProvider interface {
 	GenerateStream(ctx context.Context, req GenerateRequest, onTextDelta func(string) error) (*GenerateResponse, error)
 }
 
+// StreamCallbacks receives live text and reasoning deltas during streaming generation.
+type StreamCallbacks struct {
+	OnTextDelta      func(string) error
+	OnReasoningDelta func(string) error
+}
+
+// ReasoningStreamProvider is an optional provider capability that streams both
+// user-visible text deltas and live reasoning/thinking deltas.
+type ReasoningStreamProvider interface {
+	GenerateStreamWithCallbacks(ctx context.Context, req GenerateRequest, cb StreamCallbacks) (*GenerateResponse, error)
+}
+
 // GenerateRequest defines canonical parameters for an LLM turn.
 type GenerateRequest struct {
 	Model           string

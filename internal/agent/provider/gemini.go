@@ -351,7 +351,7 @@ func consumeGeminiChunk(
 	thoughtBuilder *strings.Builder,
 	toolCalls *[]ToolCall,
 	usage *TokenUsage,
-	onTextDelta func(string) error,
+	cb StreamCallbacks,
 ) error {
 	if chunk.UsageMetadata.PromptTokenCount > 0 || chunk.UsageMetadata.CandidatesTokenCount > 0 || chunk.UsageMetadata.TotalTokenCount > 0 {
 		usage.PromptTokens = chunk.UsageMetadata.PromptTokenCount
@@ -370,13 +370,18 @@ func consumeGeminiChunk(
 		if part.Thought {
 			if part.Text != "" {
 				thoughtBuilder.WriteString(part.Text)
+				if cb.OnReasoningDelta != nil {
+					if err := cb.OnReasoningDelta(part.Text); err != nil {
+						return err
+					}
+				}
 			}
 			continue
 		}
 		if part.Text != "" {
 			textBuilder.WriteString(part.Text)
-			if onTextDelta != nil {
-				if err := onTextDelta(part.Text); err != nil {
+			if cb.OnTextDelta != nil {
+				if err := cb.OnTextDelta(part.Text); err != nil {
 					return err
 				}
 			}
@@ -421,7 +426,7 @@ func (p *GeminiProvider) Generate(ctx context.Context, req GenerateRequest) (*Ge
 		toolCalls      []ToolCall
 		usage          TokenUsage
 	)
-	if err := consumeGeminiChunk(&parsed, &textBuilder, &thoughtBuilder, &toolCalls, &usage, nil); err != nil {
+	if err := consumeGeminiChunk(&parsed, &textBuilder, &thoughtBuilder, &toolCalls, &usage, StreamCallbacks{}); err != nil {
 		return nil, err
 	}
 
@@ -436,6 +441,12 @@ func (p *GeminiProvider) Generate(ctx context.Context, req GenerateRequest) (*Ge
 
 // GenerateStream executes a streaming Gemini streamGenerateContent?alt=sse request.
 func (p *GeminiProvider) GenerateStream(ctx context.Context, req GenerateRequest, onTextDelta func(string) error) (*GenerateResponse, error) {
+	return p.GenerateStreamWithCallbacks(ctx, req, StreamCallbacks{OnTextDelta: onTextDelta})
+}
+
+// GenerateStreamWithCallbacks executes a streaming Gemini streamGenerateContent?alt=sse request,
+// emitting both visible text deltas and live thought deltas.
+func (p *GeminiProvider) GenerateStreamWithCallbacks(ctx context.Context, req GenerateRequest, cb StreamCallbacks) (*GenerateResponse, error) {
 	payload := p.buildRequest(req)
 	resp, err := p.doRequest(ctx, req.Model, payload, true)
 	if err != nil {
@@ -469,7 +480,7 @@ func (p *GeminiProvider) GenerateStream(ctx context.Context, req GenerateRequest
 			return fmt.Errorf("decode gemini SSE chunk: %w", err)
 		}
 		sawChunk = true
-		return consumeGeminiChunk(&chunk, &textBuilder, &thoughtBuilder, &toolCalls, &usage, onTextDelta)
+		return consumeGeminiChunk(&chunk, &textBuilder, &thoughtBuilder, &toolCalls, &usage, cb)
 	}
 
 	for scanner.Scan() {

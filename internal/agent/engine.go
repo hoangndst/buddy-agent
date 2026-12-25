@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hoangndst/buddy-agent/internal/agent/provider"
 	"github.com/hoangndst/buddy-agent/internal/history"
@@ -98,6 +100,7 @@ func WithWorkspaceDir(dir string) EngineOption {
 func WithCompletionClient(client history.CompletionClient) EngineOption {
 	return func(e *Engine) {
 		e.compClient = client
+		e.customCompClient = client != nil
 	}
 }
 
@@ -136,7 +139,10 @@ func WithInheritedInvariants(invariants []string) EngineOption {
 	}
 }
 
-const defaultMaxConcurrentTools = 8
+const (
+	defaultMaxConcurrentTools  = 8
+	defaultMaxContextNoteChars = 16000
+)
 
 // WithRetryPolicy configures transient LLM error retry behavior on the engine.
 func WithRetryPolicy(p provider.RetryPolicy) EngineOption {
@@ -176,8 +182,12 @@ type providerCompletionAdapter struct {
 }
 
 func (a *providerCompletionAdapter) CreateChatCompletion(ctx context.Context, params openai.ChatCompletionNewParams, _ ...option.RequestOption) (*openai.ChatCompletion, error) {
+	model := params.Model
+	if model == "" {
+		model = a.model
+	}
 	req := provider.GenerateRequest{
-		Model:    params.Model,
+		Model:    model,
 		Messages: params.Messages,
 	}
 	resp, err := a.prov.Generate(ctx, req)
@@ -209,9 +219,14 @@ type ExecutionResult struct {
 
 // Engine orchestrates the ReAct loop: prompting, tool execution, and memory feedback.
 type Engine struct {
+	stateMu                  sync.RWMutex
 	provider                 provider.ModelProvider
 	compClient               history.CompletionClient
+	customCompClient         bool
 	model                    string
+	planMode                 atomic.Bool
+	activeSession            *history.Session
+	activeSessionID          string
 	reasoningEffort          string
 	providerBaseURL          string
 	providerAPIType          string
@@ -341,7 +356,252 @@ func (e *Engine) WorkspaceDir() string {
 
 // ModelName returns the provider model configured for this engine.
 func (e *Engine) ModelName() string {
+	e.stateMu.RLock()
+	defer e.stateMu.RUnlock()
 	return e.model
+}
+
+// SetModelProvider swaps the active model provider and/or model name safely between turns.
+func (e *Engine) SetModelProvider(p provider.ModelProvider, modelName string) {
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
+	if trimmed := strings.TrimSpace(modelName); trimmed != "" {
+		e.model = trimmed
+	}
+	if p != nil {
+		e.provider = p
+		if !e.customCompClient {
+			if comp, ok := p.(history.CompletionClient); ok {
+				e.compClient = comp
+			} else {
+				e.compClient = &providerCompletionAdapter{prov: p, model: e.model}
+			}
+		}
+	} else if !e.customCompClient {
+		if adapter, ok := e.compClient.(*providerCompletionAdapter); ok {
+			adapter.model = e.model
+		}
+	}
+}
+
+// SetPlanMode enables or disables read-only plan mode mid-conversation.
+// When enabled, non-read-only tool calls are cleanly blocked and reported back to the model.
+func (e *Engine) SetPlanMode(enabled bool) {
+	e.planMode.Store(enabled)
+}
+
+// PlanMode reports whether read-only plan mode is currently active.
+func (e *Engine) PlanMode() bool {
+	return e.planMode.Load()
+}
+
+// SetActiveSession binds the active history session and session ID for mid-conversation control APIs.
+func (e *Engine) SetActiveSession(sessionID string, session *history.Session) {
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
+	e.activeSessionID = sessionID
+	e.activeSession = session
+}
+
+// ActiveSession returns the currently bound history session, if any.
+func (e *Engine) ActiveSession() *history.Session {
+	e.stateMu.RLock()
+	defer e.stateMu.RUnlock()
+	return e.activeSession
+}
+
+func (e *Engine) currentProviderAndModel() (provider.ModelProvider, string, history.CompletionClient) {
+	e.stateMu.RLock()
+	defer e.stateMu.RUnlock()
+	return e.provider, e.model, e.compClient
+}
+
+// ContextBreakdown returns real-time token usage metrics from the active history session.
+func (e *Engine) ContextBreakdown() ContextBreakdown {
+	e.stateMu.RLock()
+	session := e.activeSession
+	maxCtx := e.maxContextTokens
+	e.stateMu.RUnlock()
+
+	if session == nil {
+		sysTokens := 0
+		if sysPrompt, err := e.currentSystemPrompt(); err == nil {
+			sysTokens = history.EstimateContent(sysPrompt)
+		}
+		var pct float64
+		if maxCtx > 0 && sysTokens > 0 {
+			pct = float64(sysTokens) / float64(maxCtx) * 100.0
+		}
+		return ContextBreakdown{
+			SystemTokens:     sysTokens,
+			TotalTokens:      sysTokens,
+			MaxContextTokens: maxCtx,
+			UsagePercent:     pct,
+			HasActiveSession: false,
+		}
+	}
+
+	msgs := session.CompileMessages()
+	maxCtx = session.MaxContextTokens()
+	totalTokens := session.CurrentTokens()
+	blockCount := session.BlockCount()
+	compactedStep := session.LastCompactedStep()
+
+	idx := 0
+	systemTokens := 0
+	if idx < len(msgs) && msgs[idx].OfSystem != nil && msgs[idx].OfSystem.Content.OfString.Valid() {
+		systemTokens = history.EstimateContent(msgs[idx].OfSystem.Content.OfString.Value)
+		idx++
+	}
+
+	episodicTokens := 0
+	tracker := session.Tracker()
+	hasEpisodic := session.EpisodicNarrative() != "" || (tracker != nil && tracker.HasDynamicUpdates())
+	if hasEpisodic && idx < len(msgs) && msgs[idx].OfUser != nil && msgs[idx].OfUser.Content.OfString.Valid() {
+		episodicTokens = history.EstimateContent(msgs[idx].OfUser.Content.OfString.Value)
+		idx++
+	}
+
+	workingTailTokens := 0
+	assistantTurns := 0
+	for ; idx < len(msgs); idx++ {
+		workingTailTokens += estimateCompiledMessageTokens(msgs[idx])
+		if msgs[idx].OfAssistant != nil {
+			assistantTurns++
+		}
+	}
+
+	var usagePct float64
+	if maxCtx > 0 {
+		usagePct = float64(totalTokens) / float64(maxCtx) * 100.0
+	}
+
+	return ContextBreakdown{
+		SystemTokens:      systemTokens,
+		EpisodicTokens:    episodicTokens,
+		WorkingTailTokens: workingTailTokens,
+		TotalTokens:       totalTokens,
+		MaxContextTokens:  maxCtx,
+		UsagePercent:      usagePct,
+		BlockCount:        blockCount,
+		TurnCount:         compactedStep + assistantTurns,
+		CompactedStep:     compactedStep,
+		HasActiveSession:  true,
+	}
+}
+
+func estimateCompiledMessageTokens(msg openai.ChatCompletionMessageParamUnion) int {
+	total := history.MessageFramingOverhead
+	switch {
+	case msg.OfSystem != nil:
+		if msg.OfSystem.Content.OfString.Valid() {
+			total += history.EstimateContent(msg.OfSystem.Content.OfString.Value)
+		}
+	case msg.OfDeveloper != nil:
+		if msg.OfDeveloper.Content.OfString.Valid() {
+			total += history.EstimateContent(msg.OfDeveloper.Content.OfString.Value)
+		}
+	case msg.OfUser != nil:
+		if msg.OfUser.Content.OfString.Valid() {
+			total += history.EstimateContent(msg.OfUser.Content.OfString.Value)
+		}
+	case msg.OfAssistant != nil:
+		if msg.OfAssistant.Content.OfString.Valid() {
+			total += history.EstimateContent(msg.OfAssistant.Content.OfString.Value)
+		}
+		for _, tc := range msg.OfAssistant.ToolCalls {
+			total += history.EstimateContent(tc.Function.Name)
+			total += history.EstimateContent(tc.Function.Arguments)
+			total += history.ToolCallOverhead
+		}
+	case msg.OfTool != nil:
+		if msg.OfTool.Content.OfString.Valid() {
+			total += history.EstimateContent(msg.OfTool.Content.OfString.Value)
+		}
+	}
+	return total
+}
+
+// ForceCompact triggers immediate compaction on the active history session
+// and persists the updated episodic snapshot if a store is configured.
+func (e *Engine) ForceCompact(ctx context.Context) (beforeTokens, afterTokens int, err error) {
+	e.stateMu.RLock()
+	session := e.activeSession
+	sessionID := e.activeSessionID
+	compClient := e.compClient
+	model := e.model
+	e.stateMu.RUnlock()
+
+	if session == nil {
+		return 0, 0, errors.New("no active session to compact")
+	}
+
+	beforeTokens = session.CurrentTokens()
+	e.eventHandler(Event{Type: EventCompactionStart, Timestamp: time.Now()})
+
+	err = session.ForceCompaction(ctx, compClient, model)
+	afterTokens = session.CurrentTokens()
+	if err != nil {
+		if errors.Is(err, history.ErrContextExhausted) {
+			e.eventHandler(Event{Type: EventContextExhausted, Timestamp: time.Now(), Error: err})
+		}
+		return beforeTokens, afterTokens, err
+	}
+
+	e.eventHandler(Event{Type: EventCompactionDone, Timestamp: time.Now()})
+	if e.store != nil && sessionID != "" && session.EpisodicNarrative() != "" {
+		narrative, trackerJSON, currentTokens := session.ExtractSnapshot()
+		snapRec := &persistence.SnapshotRecord{
+			SessionID:          sessionID,
+			StepNumber:         session.LastCompactedStep(),
+			DistilledNarrative: narrative,
+			StateTrackerJSON:   trackerJSON,
+			CurrentTokens:      currentTokens,
+			CreatedAt:          time.Now().UTC(),
+		}
+		if saveErr := e.commitAndEmit(func() error { return e.store.SaveSnapshot(ctx, snapRec) }, Event{
+			Type: EventSnapshotCommitted, Step: snapRec.StepNumber, Timestamp: time.Now(),
+		}); saveErr != nil {
+			return beforeTokens, afterTokens, fmt.Errorf("persist compacted snapshot: %w", saveErr)
+		}
+	}
+
+	return beforeTokens, afterTokens, nil
+}
+
+// InjectContextNote appends a bounded user/shell context note into the active
+// conversation history (for example, output from a local !cmd shell-out).
+func (e *Engine) InjectContextNote(ctx context.Context, note string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	note = strings.TrimSpace(note)
+	if note == "" {
+		return errors.New("context note cannot be empty")
+	}
+
+	maxChars := e.maxOutputChars
+	if maxChars <= 0 {
+		maxChars = defaultMaxContextNoteChars
+	}
+	note = truncateRunes(note, maxChars, "\n[context note truncated]")
+
+	e.stateMu.RLock()
+	session := e.activeSession
+	e.stateMu.RUnlock()
+
+	if session == nil {
+		return errors.New("no active session for context note")
+	}
+	return session.AppendUserPrompt(note)
+}
+
+func truncateRunes(s string, maxRunes int, suffix string) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	runes := []rune(s)
+	return string(runes[:maxRunes]) + suffix
 }
 
 // MaxSteps returns the per-turn step budget configured for this engine.
@@ -407,6 +667,7 @@ func (e *Engine) Run(ctx context.Context, task string) (string, error) {
 	if e.sessionIDOverride != "" {
 		sessionID = e.sessionIDOverride
 	}
+	e.SetActiveSession(sessionID, session)
 	if e.registry != nil {
 		if t, ok := e.registry.Get("invoke_subagent"); ok {
 			if subTool, ok := t.(*InvokeSubagentTool); ok {
@@ -436,6 +697,7 @@ func (e *Engine) Run(ctx context.Context, task string) (string, error) {
 			return "", err
 		}
 	}
+	_, activeModel, activeCompClient := e.currentProviderAndModel()
 	if e.store != nil {
 		role := e.role
 		if role == "" {
@@ -451,7 +713,7 @@ func (e *Engine) Run(ctx context.Context, task string) (string, error) {
 			UpdatedAt:  time.Now().UTC(),
 			Status:     persistence.StatusRunning,
 			Task:       task,
-			Model:      e.model,
+			Model:      activeModel,
 			WorkingDir: e.workspaceDir,
 			MaxSteps:   e.maxSteps,
 			TotalSteps: 0,
@@ -465,7 +727,7 @@ func (e *Engine) Run(ctx context.Context, task string) (string, error) {
 	}
 
 	// Guard against oversized initial task or system prompt exceeding context ceiling
-	if err := session.EnsureWatermarks(ctx, e.compClient, e.model); err != nil {
+	if err := session.EnsureWatermarks(ctx, activeCompClient, activeModel); err != nil {
 		if errors.Is(err, history.ErrContextExhausted) {
 			e.eventHandler(Event{Type: EventContextExhausted, Step: 0, Error: err})
 			if e.store != nil {
@@ -543,6 +805,7 @@ func (e *Engine) RunConversationTurn(
 		stepBudget = e.maxSteps
 	}
 	e.lastExecutionResult = nil
+	e.SetActiveSession(sessionID, session)
 	if e.memoryMgr != nil && e.systemPromptOverride == "" {
 		prompt, err := e.memoryMgr.LoadSystemPrompt()
 		if err != nil {
@@ -587,7 +850,8 @@ func (e *Engine) RunConversationTurn(
 			return "", fmt.Errorf("failed to mark conversation active: %w", err)
 		}
 	}
-	if err := session.EnsureWatermarks(ctx, e.compClient, e.model); err != nil {
+	_, activeModel, activeCompClient := e.currentProviderAndModel()
+	if err := session.EnsureWatermarks(ctx, activeCompClient, activeModel); err != nil {
 		if e.store != nil {
 			status := persistence.StatusFailed
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -708,6 +972,7 @@ func (e *Engine) Resume(ctx context.Context, sessionID string, maxStepsOverride 
 	if err != nil {
 		return "", fmt.Errorf("failed to restore history session: %w", err)
 	}
+	e.SetActiveSession(sessionRec.ID, session)
 
 	if e.registry != nil {
 		if t, ok := e.registry.Get("invoke_subagent"); ok {
@@ -743,7 +1008,8 @@ func (e *Engine) Resume(ctx context.Context, sessionID string, maxStepsOverride 
 	_ = e.store.UpdateSessionStatus(ctx, sessionRec.ID, persistence.StatusRunning, startStep-1, sessionRec.TokenUsage, "")
 
 	// Guard against oversized restored history exceeding context ceiling
-	if err := session.EnsureWatermarks(ctx, e.compClient, e.model); err != nil {
+	_, activeModel, activeCompClient := e.currentProviderAndModel()
+	if err := session.EnsureWatermarks(ctx, activeCompClient, activeModel); err != nil {
 		if errors.Is(err, history.ErrContextExhausted) {
 			e.eventHandler(Event{Type: EventContextExhausted, Step: startStep - 1, Error: err})
 			if e.store != nil {
@@ -843,8 +1109,9 @@ func (e *Engine) executeLoop(
 					return "", err
 				}
 			}
+			_, activeModel, activeCompClient := e.currentProviderAndModel()
 			genReq := provider.GenerateRequest{
-				Model:           e.model,
+				Model:           activeModel,
 				Messages:        session.CompileMessages(),
 				Tools:           e.registry.Tools(),
 				ReasoningEffort: e.reasoningEffort,
@@ -915,7 +1182,7 @@ func (e *Engine) executeLoop(
 			}
 
 			e.eventHandler(Event{Type: EventCompactionStart, Step: step})
-			if err := session.ForceCompaction(ctx, e.compClient, e.model); err != nil {
+			if err := session.ForceCompaction(ctx, activeCompClient, activeModel); err != nil {
 				if errors.Is(err, history.ErrContextExhausted) {
 					e.eventHandler(Event{Type: EventContextExhausted, Step: step, Error: err})
 					if e.store != nil && sessionID != "" {
@@ -1194,11 +1461,15 @@ func (e *Engine) executeLoop(
 			tc := &genResp.ToolCalls[i]
 			args := json.RawMessage(tc.Arguments)
 			var denied *ToolDeniedError
+			blockedByPlanMode := false
+			var tool tools.Tool
 			toolExists := false
 			if e.registry != nil {
-				_, toolExists = e.registry.Get(tc.Name)
+				tool, toolExists = e.registry.Get(tc.Name)
 			}
-			if e.toolInterceptor != nil && toolExists {
+			if e.PlanMode() && toolExists && !isPlanModeAllowedTool(tool) {
+				blockedByPlanMode = true
+			} else if e.toolInterceptor != nil && toolExists {
 				allow, modifiedArgs, err := e.toolInterceptor(ctx, tc.Name, args)
 				if err != nil && !errors.As(err, &denied) {
 					toolAuthorizationErr = fmt.Errorf("authorize tool %s: %w", tc.Name, err)
@@ -1239,7 +1510,9 @@ func (e *Engine) executeLoop(
 			startTool := time.Now()
 			result := ""
 			blockedByHook := false
-			if denied != nil {
+			if blockedByPlanMode {
+				result = fmt.Sprintf("Plan mode active: tool %s is blocked because only read-only tools are permitted in plan mode. Continue analyzing and planning without modifying files or executing mutating commands.\nexit code: 1", tc.Name)
+			} else if denied != nil {
 				reason := strings.TrimSpace(denied.Reason)
 				if reason == "" {
 					reason = "denied by user"
@@ -1287,7 +1560,7 @@ func (e *Engine) executeLoop(
 			}
 			toolDuration := time.Since(startTool)
 			exitCode := parseToolExitCode(result)
-			if denied == nil && !blockedByHook && exitCode == 0 && (tc.Name == "write_file" || tc.Name == "edit_file") {
+			if !blockedByPlanMode && denied == nil && !blockedByHook && exitCode == 0 && (tc.Name == "write_file" || tc.Name == "edit_file") {
 				var fileArgs struct {
 					Path string `json:"path"`
 				}
@@ -1304,7 +1577,7 @@ func (e *Engine) executeLoop(
 			}
 
 			// Invariant refresh: reload system anchor if durable notes were updated
-			if denied == nil && tc.Name == "save_memory" {
+			if !blockedByPlanMode && denied == nil && tc.Name == "save_memory" {
 				if refreshedPrompt, err := e.memoryMgr.LoadSystemPrompt(); err == nil {
 					session.ReloadSystemAnchor(refreshedPrompt)
 				}
@@ -1411,7 +1684,8 @@ func (e *Engine) executeLoop(
 		if preTokens >= int(float64(session.MaxContextTokens())*0.70) {
 			e.eventHandler(Event{Type: EventCompactionStart, Step: step, Timestamp: time.Now()})
 		}
-		if err := session.EnsureWatermarks(ctx, e.compClient, e.model); err != nil {
+		_, wmModel, wmCompClient := e.currentProviderAndModel()
+		if err := session.EnsureWatermarks(ctx, wmCompClient, wmModel); err != nil {
 			if errors.Is(err, history.ErrContextExhausted) {
 				e.eventHandler(Event{Type: EventContextExhausted, Step: step, Error: err})
 				if e.store != nil && sessionID != "" {
@@ -1452,12 +1726,13 @@ func (e *Engine) executeLoop(
 	// Reserve-Step Budget Exhaustion Synthesis:
 	// For subagents (depth > 0), if maximum step budget is exhausted without finishing,
 	// make a forced non-tool attempt to synthesize findings so the parent receives analytical output.
-	if e.depth > 0 && e.provider != nil {
+	synthProv, synthModel, _ := e.currentProviderAndModel()
+	if e.depth > 0 && synthProv != nil {
 		synthesisPrompt := "You have reached your maximum step budget. Do not call any tools. Provide a concise, complete synthesis of your findings, touched files, and any unresolved blockers based on your execution so far."
 		msgs := append(session.CompileMessages(), openai.UserMessage(synthesisPrompt))
 
 		genReq := provider.GenerateRequest{
-			Model:           e.model,
+			Model:           synthModel,
 			Messages:        msgs,
 			Tools:           nil, // No tools allowed during emergency synthesis
 			ReasoningEffort: e.reasoningEffort,
@@ -1522,33 +1797,52 @@ func (e *Engine) executeLoop(
 }
 
 func (e *Engine) callProviderWithRetry(ctx context.Context, step int, req provider.GenerateRequest) (*provider.GenerateResponse, error) {
-	if _, alreadyWrapped := e.provider.(*provider.RetryProvider); alreadyWrapped {
-		if streamingProvider, ok := e.provider.(provider.StreamModelProvider); ok {
-			return streamingProvider.GenerateStream(ctx, req, func(delta string) error {
+	prov, _, _ := e.currentProviderAndModel()
+	callbacks := func(onVisible func()) provider.StreamCallbacks {
+		return provider.StreamCallbacks{
+			OnTextDelta: func(delta string) error {
 				if delta != "" {
-					e.eventHandler(Event{Type: EventTextDelta, Step: step, Timestamp: time.Now(), Content: delta, Protocol: e.provider.Protocol()})
+					if onVisible != nil {
+						onVisible()
+					}
+					e.eventHandler(Event{Type: EventTextDelta, Step: step, Timestamp: time.Now(), Content: delta, Protocol: prov.Protocol()})
 				}
 				return ctx.Err()
-			})
+			},
+			OnReasoningDelta: func(delta string) error {
+				if delta != "" {
+					if onVisible != nil {
+						onVisible()
+					}
+					e.eventHandler(Event{Type: EventReasoningDelta, Step: step, Timestamp: time.Now(), Content: delta, Protocol: prov.Protocol()})
+				}
+				return ctx.Err()
+			},
 		}
-		return e.provider.Generate(ctx, req)
+	}
+
+	if _, alreadyWrapped := prov.(*provider.RetryProvider); alreadyWrapped {
+		if reasoningProvider, ok := prov.(provider.ReasoningStreamProvider); ok {
+			return reasoningProvider.GenerateStreamWithCallbacks(ctx, req, callbacks(nil))
+		}
+		if streamingProvider, ok := prov.(provider.StreamModelProvider); ok {
+			return streamingProvider.GenerateStream(ctx, req, callbacks(nil).OnTextDelta)
+		}
+		return prov.Generate(ctx, req)
 	}
 
 	var resp *provider.GenerateResponse
 	visible := false
+	markVisible := func() { visible = true }
 	err := e.retryPolicy.Do(ctx, func() bool { return !visible }, func() error {
 		var r *provider.GenerateResponse
 		var callErr error
-		if streamingProvider, ok := e.provider.(provider.StreamModelProvider); ok {
-			r, callErr = streamingProvider.GenerateStream(ctx, req, func(delta string) error {
-				if delta != "" {
-					visible = true
-					e.eventHandler(Event{Type: EventTextDelta, Step: step, Timestamp: time.Now(), Content: delta, Protocol: e.provider.Protocol()})
-				}
-				return ctx.Err()
-			})
+		if reasoningProvider, ok := prov.(provider.ReasoningStreamProvider); ok {
+			r, callErr = reasoningProvider.GenerateStreamWithCallbacks(ctx, req, callbacks(markVisible))
+		} else if streamingProvider, ok := prov.(provider.StreamModelProvider); ok {
+			r, callErr = streamingProvider.GenerateStream(ctx, req, callbacks(markVisible).OnTextDelta)
 		} else {
-			r, callErr = e.provider.Generate(ctx, req)
+			r, callErr = prov.Generate(ctx, req)
 		}
 		if callErr != nil {
 			return callErr
@@ -1563,12 +1857,13 @@ func (e *Engine) callProviderWithRetry(ctx context.Context, step int, req provid
 }
 
 func (e *Engine) callProviderNonStreamingWithRetry(ctx context.Context, req provider.GenerateRequest) (*provider.GenerateResponse, error) {
-	if _, alreadyWrapped := e.provider.(*provider.RetryProvider); alreadyWrapped {
-		return e.provider.Generate(ctx, req)
+	prov, _, _ := e.currentProviderAndModel()
+	if _, alreadyWrapped := prov.(*provider.RetryProvider); alreadyWrapped {
+		return prov.Generate(ctx, req)
 	}
 	var resp *provider.GenerateResponse
 	err := e.retryPolicy.Do(ctx, nil, func() error {
-		r, callErr := e.provider.Generate(ctx, req)
+		r, callErr := prov.Generate(ctx, req)
 		if callErr != nil {
 			return callErr
 		}
@@ -1589,6 +1884,9 @@ func (e *Engine) canRunConcurrently(tc provider.ToolCall) bool {
 	}
 	tool, ok := e.registry.Get(tc.Name)
 	if !ok || !isConcurrentSafeTool(tool) {
+		return false
+	}
+	if e.PlanMode() && !isPlanModeAllowedTool(tool) {
 		return false
 	}
 	if e.toolInterceptor == nil {
@@ -1623,6 +1921,26 @@ func toolDeclaresReadOnly(tool tools.Tool) (bool, bool) {
 		return ro.IsReadOnly(), true
 	}
 	return false, false
+}
+
+func isPlanModeAllowedTool(tool tools.Tool) bool {
+	if tool == nil {
+		return false
+	}
+	if strings.HasPrefix(tool.Name(), "mcp_") {
+		return isReadOnlyMCPTool(tool)
+	}
+	if ro, declared := toolDeclaresReadOnly(tool); declared {
+		return ro
+	}
+	if isAutoApprovedReadOnlyTool(tool) {
+		return true
+	}
+	switch tool.Name() {
+	case "read_file", "list_directory", "search_files", "glob", "load_skill", "recall_sessions":
+		return true
+	}
+	return false
 }
 
 func isConcurrentSafeTool(tool tools.Tool) bool {

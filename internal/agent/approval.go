@@ -160,6 +160,9 @@ func (e *Engine) authorize(next ToolInterceptor) ToolInterceptor {
 			return false, nil, err
 		}
 		tool, _ := e.registry.Get(name)
+		if e.PlanMode() && !isPlanModeAllowedTool(tool) {
+			return false, nil, &ToolDeniedError{Reason: "plan mode active: only read-only tools are permitted"}
+		}
 		switch tool := tool.(type) {
 		case *tools.BashTool:
 			if !tool.MatchesPolicy(p) {
