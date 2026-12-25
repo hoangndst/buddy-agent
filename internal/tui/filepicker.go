@@ -30,7 +30,14 @@ var skippedDirs = map[string]bool{
 	"target":       true,
 }
 
+// FileIndexScannedMsg delivers the result of an asynchronous workspace file scan.
+type FileIndexScannedMsg struct {
+	Root  string
+	Files []string
+}
+
 type ignorePattern struct {
+	baseDir string
 	raw     string
 	dirOnly bool
 	isSlash bool
@@ -43,6 +50,61 @@ type FileIndex struct {
 	files      []string
 	updatedAt  time.Time
 	refreshing bool
+}
+
+// HasFiles reports whether an initial scan has completed for root.
+func (idx *FileIndex) HasFiles(root string) bool {
+	if root == "" {
+		return false
+	}
+	cleanRoot := filepath.Clean(root)
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	return idx.root == cleanRoot && !idx.updatedAt.IsZero()
+}
+
+// SetFiles installs scanned files for root.
+func (idx *FileIndex) SetFiles(root string, files []string) {
+	if root == "" {
+		return
+	}
+	cleanRoot := filepath.Clean(root)
+	idx.mu.Lock()
+	idx.root = cleanRoot
+	idx.files = append([]string(nil), files...)
+	idx.updatedAt = time.Now()
+	idx.refreshing = false
+	idx.mu.Unlock()
+}
+
+// StartAsyncScan returns a function suitable for tea.Cmd that scans root without blocking the UI.
+func (idx *FileIndex) StartAsyncScan(root string) func() FileIndexScannedMsg {
+	if root == "" {
+		return nil
+	}
+	cleanRoot := filepath.Clean(root)
+	idx.mu.Lock()
+	if idx.root != cleanRoot {
+		idx.root = cleanRoot
+		idx.files = nil
+		idx.updatedAt = time.Time{}
+		idx.refreshing = false
+	}
+	if idx.refreshing {
+		idx.mu.Unlock()
+		return nil
+	}
+	if !idx.updatedAt.IsZero() && time.Since(idx.updatedAt) <= fileIndexTTL {
+		idx.mu.Unlock()
+		return nil
+	}
+	idx.refreshing = true
+	idx.mu.Unlock()
+	return func() FileIndexScannedMsg {
+		files := scanWorkspaceFiles(cleanRoot, fileIndexMaxFiles)
+		idx.SetFiles(cleanRoot, files)
+		return FileIndexScannedMsg{Root: cleanRoot, Files: files}
+	}
 }
 
 // Search returns up to limit workspace-relative paths matching query via fuzzy subsequence ranking.
@@ -141,7 +203,10 @@ func (idx *FileIndex) Invalidate() {
 }
 
 func scanWorkspaceFiles(root string, maxFiles int) []string {
-	patterns := loadGitignorePatterns(root)
+	patternsByDir := map[string][]ignorePattern{}
+	if rootPatterns := loadGitignorePatterns(root, ""); len(rootPatterns) > 0 {
+		patternsByDir[""] = rootPatterns
+	}
 	var files []string
 	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -160,12 +225,15 @@ func scanWorkspaceFiles(root string, maxFiles int) []string {
 		relSlash := filepath.ToSlash(rel)
 		name := d.Name()
 		if d.IsDir() {
-			if skippedDirs[name] || matchesGitignore(relSlash, name, true, patterns) {
+			if skippedDirs[name] || matchesNestedGitignore(relSlash, name, true, patternsByDir) {
 				return filepath.SkipDir
+			}
+			if sub := loadGitignorePatterns(path, relSlash); len(sub) > 0 {
+				patternsByDir[relSlash] = sub
 			}
 			return nil
 		}
-		if matchesGitignore(relSlash, name, false, patterns) {
+		if matchesNestedGitignore(relSlash, name, false, patternsByDir) {
 			return nil
 		}
 		files = append(files, relSlash)
@@ -175,8 +243,8 @@ func scanWorkspaceFiles(root string, maxFiles int) []string {
 	return files
 }
 
-func loadGitignorePatterns(root string) []ignorePattern {
-	data, err := os.ReadFile(filepath.Join(root, ".gitignore"))
+func loadGitignorePatterns(dir, baseDir string) []ignorePattern {
+	data, err := os.ReadFile(filepath.Join(dir, ".gitignore"))
 	if err != nil {
 		return nil
 	}
@@ -191,10 +259,36 @@ func loadGitignorePatterns(root string) []ignorePattern {
 		isSlash := strings.HasPrefix(line, "/") || strings.Contains(line, "/")
 		line = strings.TrimPrefix(line, "/")
 		if line != "" {
-			patterns = append(patterns, ignorePattern{raw: line, dirOnly: dirOnly, isSlash: isSlash})
+			patterns = append(patterns, ignorePattern{baseDir: baseDir, raw: line, dirOnly: dirOnly, isSlash: isSlash})
 		}
 	}
 	return patterns
+}
+
+func matchesNestedGitignore(relSlash, baseName string, isDir bool, patternsByDir map[string][]ignorePattern) bool {
+	// Check root patterns first, then each ancestor directory up to parent of relSlash.
+	if patterns, ok := patternsByDir[""]; ok {
+		if matchesGitignore(relSlash, baseName, isDir, patterns) {
+			return true
+		}
+	}
+	dir := relSlash
+	for {
+		idx := strings.LastIndex(dir, "/")
+		if idx < 0 {
+			break
+		}
+		dir = dir[:idx]
+		patterns, ok := patternsByDir[dir]
+		if !ok {
+			continue
+		}
+		subRel := strings.TrimPrefix(relSlash, dir+"/")
+		if matchesGitignore(subRel, baseName, isDir, patterns) {
+			return true
+		}
+	}
+	return false
 }
 
 func matchesGitignore(relSlash, baseName string, isDir bool, patterns []ignorePattern) bool {

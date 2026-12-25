@@ -21,9 +21,11 @@ type Model struct {
 	Picker        PickerKind
 	PickerCursor  int
 	PickerGen     uint64
+	PickerFilter  string
 	Width, Height int
 	Metadata      Header
 	State         string
+	IsRunning     bool
 
 	deltaBuffer            strings.Builder
 	reasoningDeltaBuffer   strings.Builder
@@ -32,14 +34,21 @@ type Model struct {
 	activeReasoningBlockID string
 	streamingText          string
 	Todos                  []TodoItem
-	blockSequence     uint64
-	approvalModal     *ApprovalModal
-	inspection        inspectionState
-	screenContent     *ScreenContent
-	TranscriptFocused bool
-	SelectedActivity  string
-	HasQueuedPrompts  bool
-	selection         transcriptSelection
+	blockSequence          uint64
+	approvalModal          *ApprovalModal
+	helpModal              HelpModalState
+	askUserModal           AskUserModalState
+	inspection             inspectionState
+	screenContent          *ScreenContent
+	TranscriptFocused      bool
+	SelectedActivity       string
+	HasQueuedPrompts       bool
+	SearchActive           bool
+	SearchQuery            string
+	SearchMatchIndex       int
+	priorTheme             string
+	pendingChord           string
+	selection              transcriptSelection
 }
 
 // NewModel creates conversation presentation state for one terminal session.
@@ -109,6 +118,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.clearTranscriptSelectionIfIdle()
 		m.tickerActive = false
 		m.flushDelta()
+	case FileIndexScannedMsg:
+		if m.Composer != nil {
+			m.Composer.fileIndex.SetFiles(msg.Root, msg.Files)
+			m.Composer.UpdateCompletion(m.Metadata.Workspace)
+		}
+		return m, nil
 	case Event:
 		m.clearTranscriptSelectionIfIdle()
 		return m, m.reduce(msg)
@@ -120,26 +135,115 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, cmd
 		}
+		if m.pendingChord == "ctrl+x" {
+			m.pendingChord = ""
+			if msg.String() == "ctrl+e" {
+				return m, EmitAction(Action{Kind: ActionOpenEditor})
+			}
+		}
+		if m.HasAskUserModal() {
+			return m.updateAskUserModalKey(msg)
+		}
+		if m.HasHelpModal() {
+			return m.updateHelpModalKey(msg)
+		}
 		if m.HasPicker() {
+			filtered := filterChoices(m.Choices, m.PickerFilter)
 			switch msg.String() {
-			case "up", "k":
+			case "up":
 				m.PickerCursor = max(0, m.PickerCursor-1)
-			case "down", "j":
-				m.PickerCursor = min(max(0, len(m.Choices)-1), m.PickerCursor+1)
+				m.previewThemeChoice(filtered)
+			case "down":
+				m.PickerCursor = min(max(0, len(filtered)-1), m.PickerCursor+1)
+				m.previewThemeChoice(filtered)
+			case "k":
+				if m.PickerFilter == "" {
+					m.PickerCursor = max(0, m.PickerCursor-1)
+					m.previewThemeChoice(filtered)
+					return m, nil
+				}
+				m.PickerFilter += "k"
+				m.PickerCursor = 0
+				m.previewThemeChoice(filterChoices(m.Choices, m.PickerFilter))
+			case "j":
+				if m.PickerFilter == "" {
+					m.PickerCursor = min(max(0, len(filtered)-1), m.PickerCursor+1)
+					m.previewThemeChoice(filtered)
+					return m, nil
+				}
+				m.PickerFilter += "j"
+				m.PickerCursor = 0
+				m.previewThemeChoice(filterChoices(m.Choices, m.PickerFilter))
+			case "backspace":
+				if r := []rune(m.PickerFilter); len(r) > 0 {
+					m.PickerFilter = string(r[:len(r)-1])
+					m.PickerCursor = 0
+					m.previewThemeChoice(filterChoices(m.Choices, m.PickerFilter))
+				}
 			case "esc":
 				picker := m.Picker
 				generation := m.PickerGen
+				if picker == PickerTheme && m.priorTheme != "" {
+					SetTheme(m.priorTheme)
+					if m.Composer != nil {
+						m.Composer.RefreshTheme()
+					}
+					m.Transcript.ClearCache()
+				}
 				m.closePicker()
 				return m, EmitAction(Action{Kind: ActionCancelPicker, PickerKind: picker, PickerGeneration: generation})
 			case "enter":
-				if len(m.Choices) > 0 {
-					return m, EmitAction(Action{Kind: ActionSelectChoice, PickerKind: m.Picker, PickerGeneration: m.PickerGen, ChoiceID: m.Choices[m.PickerCursor].ID})
+				if len(filtered) > 0 {
+					idx := min(max(0, m.PickerCursor), len(filtered)-1)
+					choiceID := filtered[idx].ID
+					picker := m.Picker
+					generation := m.PickerGen
+					m.priorTheme = ""
+					return m, EmitAction(Action{Kind: ActionSelectChoice, PickerKind: picker, PickerGeneration: generation, ChoiceID: choiceID})
+				}
+			default:
+				if msg.Text != "" && msg.Mod == 0 {
+					m.PickerFilter += msg.Text
+					m.PickerCursor = 0
+					m.previewThemeChoice(filterChoices(m.Choices, m.PickerFilter))
 				}
 			}
 			return m, nil
 		}
 		if m.HasInspection() {
 			return m.updateInspectionKey(msg)
+		}
+		if m.SearchActive {
+			return m.updateTranscriptSearchKey(msg)
+		}
+		if m.Composer != nil && m.Composer.ReverseSearchActive {
+			m.Composer.HandleReverseSearchKey(msg, m.Width, m.Height)
+			return m, nil
+		}
+		if msg.String() == "shift+tab" {
+			return m, EmitAction(Action{Kind: ActionCycleMode})
+		}
+		if msg.String() == "ctrl+x" {
+			m.pendingChord = "ctrl+x"
+			return m, nil
+		}
+		if msg.String() == "ctrl+f" {
+			m.SearchActive = true
+			m.SearchQuery = ""
+			m.SearchMatchIndex = 0
+			return m, nil
+		}
+		if msg.String() == "ctrl+r" && m.Composer != nil {
+			m.Composer.StartReverseSearch()
+			return m, nil
+		}
+		if msg.String() == "alt+up" {
+			m.Transcript.JumpToTurn(-1, m.transcriptViewportHeight(), m.Width)
+			return m, nil
+		}
+		if msg.String() == "alt+down" {
+			m.Transcript.JumpToTurn(1, m.transcriptViewportHeight(), m.Width)
+			return m, nil
 		}
 		if (msg.String() == "alt+q" || (msg.String() == "ctrl+e" && m.Composer.Editor.Value() == "")) && m.HasQueuedPrompts {
 			return m, EmitAction(Action{Kind: ActionOpenQueuedPicker})
@@ -154,6 +258,20 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.String() == "ctrl+o" {
 			m.toggleActivityGroups()
 			return m, nil
+		}
+		if msg.String() == "?" && m.Composer != nil && m.Composer.Editor.Value() == "" && !m.TranscriptFocused {
+			m.OpenHelpModal()
+			return m, nil
+		}
+		if m.SearchQuery != "" && !m.SearchActive && (m.TranscriptFocused || (m.Composer != nil && m.Composer.Editor.Value() == "")) {
+			if msg.String() == "n" {
+				m.jumpSearchMatch(1)
+				return m, nil
+			}
+			if msg.String() == "N" {
+				m.jumpSearchMatch(-1)
+				return m, nil
+			}
 		}
 		if msg.String() == "f6" {
 			m.TranscriptFocused = !m.TranscriptFocused
@@ -236,6 +354,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		switch msg.String() {
+		case "tab":
+			if (m.IsRunning || m.State == "running") && m.Composer.CompletionKind() == "" {
+				prompt := m.Composer.Submit()
+				m.Composer.Resize(m.Width, m.Height)
+				if prompt != "" {
+					return m, EmitAction(Action{Kind: ActionQueuePrompt, Prompt: prompt})
+				}
+				return m, nil
+			}
 		case "pgup":
 			m.Transcript.ScrollOffset += max(1, m.Height/2)
 			return m, nil
@@ -248,18 +375,21 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 		case "enter":
-			prompt := strings.TrimSpace(m.Composer.Editor.Value())
+			prompt := m.Composer.Submit()
+			m.Composer.Resize(m.Width, m.Height)
 			if prompt == "" {
 				return m, nil
 			}
-			m.Composer.Reset(m.Width, m.Height)
 			return m, EmitAction(Action{Kind: ActionSubmitPrompt, Prompt: prompt})
 		}
 	case tea.PasteMsg:
 		if m.approvalModal != nil && m.approvalModal.Editing() {
 			return m, m.approvalModal.UpdateEditor(msg)
 		}
-		if m.HasPicker() || m.HasInspection() {
+		if m.HasPicker() || m.HasInspection() || m.HasHelpModal() || m.HasAskUserModal() {
+			return m, nil
+		}
+		if m.Composer != nil && m.Composer.HandlePaste(msg.Content, m.Width, m.Height) {
 			return m, nil
 		}
 	}
@@ -272,10 +402,16 @@ func (m *Model) View() tea.View {
 	if m.screenContent != nil {
 		content := m.screenContent
 		body, footer := content.Body, content.Footer
-		if m.HasPicker() && !m.HasPendingApproval() {
+		if m.HasAskUserModal() && !m.HasPendingApproval() {
+			footer = nil
+			body = m.AskUserModalView(m.Width, m.Height-len(content.Header))
+		} else if m.HasHelpModal() && !m.HasPendingApproval() {
+			footer = nil
+			body = m.HelpModalView(m.Width, m.Height-len(content.Header))
+		} else if m.HasPicker() && !m.HasPendingApproval() {
 			footer = nil
 			if m.Width >= 40 && m.Height >= 12 {
-				footer = []string{mutedStyle.Render("↑/↓ select · Enter choose · Esc back")}
+				footer = []string{mutedStyle.Render("↑/↓ select · type to filter · Enter choose · Esc back")}
 			}
 			body = m.PickerView(m.Height - len(content.Header) - len(footer))
 		} else if m.HasInspection() && !m.HasPendingApproval() {
@@ -302,11 +438,34 @@ func (m *Model) View() tea.View {
 		}
 		return RenderScreen(Screen{Width: m.Width, Height: m.Height, Header: content.Header, Body: body, Footer: footer})
 	}
+	if m.HasAskUserModal() && !m.HasPendingApproval() {
+		return RenderScreen(Screen{
+			Width: m.Width, Height: m.Height,
+			Header: RenderHeader(Header{Width: m.Width, Model: m.Metadata.Model, Workspace: m.Metadata.Workspace, GitBranch: m.Metadata.GitBranch, State: m.State, Mode: m.Metadata.Mode, PlanMode: m.Metadata.PlanMode, Standard: m.Metadata.Standard}),
+			Body:   m.AskUserModalView(m.Width, max(0, m.Height-2)),
+		})
+	}
+	if m.HasHelpModal() && !m.HasPendingApproval() {
+		return RenderScreen(Screen{
+			Width: m.Width, Height: m.Height,
+			Header: RenderHeader(Header{Width: m.Width, Model: m.Metadata.Model, Workspace: m.Metadata.Workspace, GitBranch: m.Metadata.GitBranch, State: m.State, Mode: m.Metadata.Mode, PlanMode: m.Metadata.PlanMode, Standard: m.Metadata.Standard}),
+			Body:   m.HelpModalView(m.Width, max(0, m.Height-2)),
+		})
+	}
 	body := m.renderTranscriptSelection(m.transcriptLines(max(0, m.Height-2)))
+	var footer []string
+	if m.SearchActive {
+		footer = []string{m.TranscriptSearchView()}
+	} else if m.Composer != nil && m.Composer.ReverseSearchActive {
+		footer = []string{m.Composer.ReverseSearchView()}
+	} else if chips := m.Composer.ImageChipsView(); chips != "" {
+		footer = []string{chips}
+	}
 	return RenderScreen(Screen{
 		Width: m.Width, Height: m.Height,
-		Header: RenderHeader(Header{Width: m.Width, Model: m.Metadata.Model, Workspace: m.Metadata.Workspace, GitBranch: m.Metadata.GitBranch, State: m.State, Standard: m.Metadata.Standard}),
+		Header: RenderHeader(Header{Width: m.Width, Model: m.Metadata.Model, Workspace: m.Metadata.Workspace, GitBranch: m.Metadata.GitBranch, State: m.State, Mode: m.Metadata.Mode, PlanMode: m.Metadata.PlanMode, Standard: m.Metadata.Standard}),
 		Body:   body,
+		Footer: footer,
 	})
 }
 
@@ -550,12 +709,97 @@ func (m *Model) PickerView(height int) []string {
 		label = "Edit a pending prompt"
 	case PickerRewind:
 		label = "Rewind to a checkpoint"
+	case PickerModel:
+		label = "Choose a model"
+	case PickerTheme:
+		label = "Choose a theme"
+	case PickerMCP:
+		label = "MCP servers"
+	case PickerPermissions:
+		label = "Permission rules"
+	case PickerHooks:
+		label = "Hooks"
+	case PickerRewindMode:
+		label = "Rewind mode"
 	}
-	items := make([]string, len(m.Choices))
-	for i, choice := range m.Choices {
-		items[i] = choice.Label
+	filtered := filterChoices(m.Choices, m.PickerFilter)
+	return RenderChoiceList(ChoiceList{
+		Label:       label,
+		Choices:     filtered,
+		Cursor:      m.PickerCursor,
+		Height:      height,
+		Width:       m.Width,
+		FilterQuery: m.PickerFilter,
+	})
+}
+
+func (m *Model) previewThemeChoice(filtered []Choice) {
+	if m.Picker != PickerTheme || len(filtered) == 0 {
+		return
 	}
-	return RenderChoiceList(ChoiceList{Label: label, Items: items, Cursor: m.PickerCursor, Height: height})
+	idx := min(max(0, m.PickerCursor), len(filtered)-1)
+	if SetTheme(filtered[idx].ID) {
+		if m.Composer != nil {
+			m.Composer.RefreshTheme()
+		}
+		m.Transcript.ClearCache()
+	}
+}
+
+func (m *Model) transcriptViewportHeight() int {
+	return max(1, m.Height-len(m.screenContentHeader())-len(m.screenContentFooter()))
+}
+
+func (m *Model) updateTranscriptSearchKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.SearchActive = false
+		m.SearchQuery = ""
+		m.SearchMatchIndex = 0
+	case "enter":
+		m.SearchActive = false
+		if matches := m.Transcript.SearchMatches(m.SearchQuery); len(matches) > 0 {
+			m.SearchMatchIndex = 0
+			m.Transcript.ScrollToBlock(matches[0], m.transcriptViewportHeight(), m.Width)
+		}
+	case "backspace":
+		if r := []rune(m.SearchQuery); len(r) > 0 {
+			m.SearchQuery = string(r[:len(r)-1])
+			m.SearchMatchIndex = 0
+		}
+	default:
+		if msg.Text != "" && msg.Mod == 0 {
+			m.SearchQuery += msg.Text
+			m.SearchMatchIndex = 0
+			if matches := m.Transcript.SearchMatches(m.SearchQuery); len(matches) > 0 {
+				m.Transcript.ScrollToBlock(matches[0], m.transcriptViewportHeight(), m.Width)
+			}
+		} else if msg.String() == "space" {
+			m.SearchQuery += " "
+			m.SearchMatchIndex = 0
+		}
+	}
+	return m, nil
+}
+
+func (m *Model) jumpSearchMatch(delta int) {
+	matches := m.Transcript.SearchMatches(m.SearchQuery)
+	if len(matches) == 0 {
+		return
+	}
+	m.SearchMatchIndex = (m.SearchMatchIndex + delta + len(matches)) % len(matches)
+	m.Transcript.ScrollToBlock(matches[m.SearchMatchIndex], m.transcriptViewportHeight(), m.Width)
+}
+
+// TranscriptSearchView renders the active in-transcript search bar.
+func (m *Model) TranscriptSearchView() string {
+	matches := m.Transcript.SearchMatches(m.SearchQuery)
+	status := "0 matches"
+	if len(matches) > 0 {
+		idx := min(max(0, m.SearchMatchIndex), len(matches)-1)
+		status = fmt.Sprintf("%d/%d", idx+1, len(matches))
+	}
+	return mutedStyle.Render("search: ") + cleanText(m.SearchQuery) + mutedStyle.Render("  ("+status+")")
 }
 
 // ApprovalView renders the active approval within the supplied footer area.
@@ -629,6 +873,12 @@ func (m *Model) reduce(event Event) tea.Cmd {
 		m.PickerGen = event.PickerGeneration
 		m.Choices = append(m.Choices[:0], event.Choices...)
 		m.PickerCursor = 0
+		m.PickerFilter = ""
+		if event.PickerKind == PickerTheme {
+			m.priorTheme = ActiveTheme()
+		} else {
+			m.priorTheme = ""
+		}
 	case EventPickerGeneration:
 		m.PickerGen = event.PickerGeneration
 	case EventPickerClosed:
@@ -870,6 +1120,8 @@ func (m *Model) closePicker() {
 	m.PickerGen = 0
 	m.Choices = nil
 	m.PickerCursor = 0
+	m.PickerFilter = ""
+	m.priorTheme = ""
 }
 
 func (m *Model) setApprovals(approvals []ApprovalRequest) {

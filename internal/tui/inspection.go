@@ -21,6 +21,8 @@ type inspectionState struct {
 	Error                        string
 	SelectedFile, Scroll, Column int
 	FileOpen                     bool
+	SideBySide                   bool
+	sideBySideToggled            bool
 }
 
 var inspectionErrorStyle = lipgloss.NewStyle().Foreground(ThemeColor("#B42318", "#F07B72"))
@@ -56,9 +58,18 @@ func (m *Model) updateInspectionKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		} else if i.Diff != nil && i.SelectedFile+1 < len(i.Diff.Files) {
 			i.SelectedFile++
 		}
+	case "s":
+		if i.Kind == InspectionDiff && i.FileOpen {
+			i.SideBySide = !i.SideBySide
+			i.sideBySideToggled = true
+			i.Column = 0
+		}
 	case "enter":
 		if i.Kind == InspectionDiff && !i.FileOpen && i.selectedDiff() != nil {
 			i.FileOpen, i.Scroll, i.Column = true, 0, 0
+			if !i.sideBySideToggled {
+				i.SideBySide = m.Width >= 120
+			}
 		}
 	case "left", "right":
 		if i.Kind == InspectionOutput && i.Output != nil {
@@ -189,11 +200,19 @@ func (i *inspectionState) view(width, height int) []string {
 		if i.Loading {
 			hint = "Esc close"
 		} else if i.FileOpen {
-			hint = "↑/↓ scroll · ←/→ pan · PageUp/PageDown hunks · Esc file list"
+			mode := "unified"
+			if i.SideBySide {
+				mode = "side-by-side"
+			}
+			hint = "↑/↓ scroll · ←/→ pan · s " + mode + " · PageUp/PageDown hunks · Esc file list"
 		}
 		if i.FileOpen {
 			if f := i.selectedDiff(); f != nil {
-				content = strings.Split(f.Diff, "\n")
+				if i.SideBySide && width >= 40 {
+					content = renderSideBySideDiff(f.Diff, width)
+				} else {
+					content = strings.Split(f.Diff, "\n")
+				}
 			}
 		} else {
 			for n, f := range files {
@@ -223,6 +242,10 @@ func (i *inspectionState) view(width, height int) []string {
 	result := append(append(append([]string{}, headerRows...), noticeRows...), nil...)
 	start := min(i.Scroll, max(0, len(content)-1))
 	for _, line := range content[start:min(len(content), start+rows)] {
+		if i.Kind == InspectionDiff && i.FileOpen && i.SideBySide && width >= 40 {
+			result = append(result, line)
+			continue
+		}
 		clean := inspectionText(line)
 		visible := ansi.Cut(clean, i.Column, i.Column+width)
 		if i.Kind == InspectionDiff && i.FileOpen {
@@ -335,6 +358,93 @@ func (i *inspectionState) moveHunk(direction, height int) {
 		}
 	}
 	i.Scroll = max(0, i.Scroll-max(1, height/2))
+}
+
+func renderSideBySideDiff(diff string, width int) []string {
+	sep := " │ "
+	if os.Getenv("TERM") == "dumb" {
+		sep = " | "
+	}
+	colW := max(1, (width-ansi.StringWidth(sep))/2)
+	noColor := os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb"
+	t := currentTheme()
+	delStyle := lipgloss.NewStyle().Foreground(pairColor(t.DiffDel))
+	addStyle := lipgloss.NewStyle().Foreground(pairColor(t.DiffAdd))
+	hunkStyle := lipgloss.NewStyle().Foreground(pairColor(t.DiffHunk))
+	headerStyle := lipgloss.NewStyle().Bold(true)
+
+	lines := strings.Split(diff, "\n")
+	var out []string
+	for idx := 0; idx < len(lines); {
+		line := inspectionText(lines[idx])
+		switch {
+		case strings.HasPrefix(line, "diff --git "),
+			strings.HasPrefix(line, "index "),
+			strings.HasPrefix(line, "--- "),
+			strings.HasPrefix(line, "+++ "),
+			strings.HasPrefix(line, "new file mode "),
+			strings.HasPrefix(line, "deleted file mode "),
+			strings.HasPrefix(line, "rename "):
+			vis := ansi.Truncate(line, width, "…")
+			if !noColor {
+				vis = headerStyle.Render(vis)
+			}
+			out = append(out, vis)
+			idx++
+		case strings.HasPrefix(line, "@@"):
+			vis := ansi.Truncate(line, width, "…")
+			if !noColor {
+				vis = hunkStyle.Render(vis)
+			}
+			out = append(out, vis)
+			idx++
+		case strings.HasPrefix(line, "-"):
+			var dels, adds []string
+			for idx < len(lines) && strings.HasPrefix(lines[idx], "-") {
+				dels = append(dels, inspectionText(lines[idx]))
+				idx++
+			}
+			for idx < len(lines) && strings.HasPrefix(lines[idx], "+") {
+				adds = append(adds, inspectionText(lines[idx]))
+				idx++
+			}
+			n := max(len(dels), len(adds))
+			for j := 0; j < n; j++ {
+				left := ""
+				if j < len(dels) {
+					left = padOrTruncate(dels[j], colW)
+					if !noColor {
+						left = delStyle.Render(left)
+					}
+				} else {
+					left = strings.Repeat(" ", colW)
+				}
+				right := ""
+				if j < len(adds) {
+					right = padOrTruncate(adds[j], colW)
+					if !noColor {
+						right = addStyle.Render(right)
+					}
+				} else {
+					right = strings.Repeat(" ", colW)
+				}
+				out = append(out, left+sep+right)
+			}
+		case strings.HasPrefix(line, "+"):
+			left := strings.Repeat(" ", colW)
+			right := padOrTruncate(line, colW)
+			if !noColor {
+				right = addStyle.Render(right)
+			}
+			out = append(out, left+sep+right)
+			idx++
+		default:
+			cell := padOrTruncate(line, colW)
+			out = append(out, cell+sep+cell)
+			idx++
+		}
+	}
+	return out
 }
 
 func (m *Model) closeInspection() { m.inspection = inspectionState{} }
