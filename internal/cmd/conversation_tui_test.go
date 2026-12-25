@@ -2561,6 +2561,17 @@ func TestInlineShellOutRunsInWorkspace(t *testing.T) {
 	if block.Activity == nil || block.Activity.ExitCode == nil || *block.Activity.ExitCode != 0 {
 		t.Fatalf("expected exit code 0, got %+v", block.Activity)
 	}
+	// Verify capped output writer truncates large output without buffering past inlineShellMaxBytes.
+	var cb cappedBuffer
+	cb.maxBytes = 10
+	n, err := cb.Write([]byte("0123456789abcdef"))
+	if err != nil || n != 16 {
+		t.Fatalf("cappedBuffer.Write = (%d, %v), want (16, nil)", n, err)
+	}
+	got := cb.String()
+	if !strings.HasPrefix(got, "0123456789") || !strings.Contains(got, "truncated") {
+		t.Fatalf("unexpected cappedBuffer output: %q", got)
+	}
 }
 
 func TestRichSlashCommandsThemePlanModelContextCompact(t *testing.T) {

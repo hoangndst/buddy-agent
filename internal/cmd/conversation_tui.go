@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -1436,6 +1437,40 @@ const (
 	inlineShellMaxBytes = 16 * 1024
 )
 
+type cappedBuffer struct {
+	mu        sync.Mutex
+	maxBytes  int
+	data      []byte
+	truncated bool
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	remaining := b.maxBytes - len(b.data)
+	if remaining <= 0 {
+		b.truncated = true
+		return len(p), nil
+	}
+	if len(p) > remaining {
+		b.data = append(b.data, p[:remaining]...)
+		b.truncated = true
+	} else {
+		b.data = append(b.data, p...)
+	}
+	return len(p), nil
+}
+
+func (b *cappedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	text := string(b.data)
+	if b.truncated {
+		text += "\n… (output truncated at 16 KiB)"
+	}
+	return text
+}
+
 func (m *conversationTUI) runInlineShell(command string) tea.Cmd {
 	blockID := newConversationID("shell")
 	workspace := m.workspace
@@ -1461,7 +1496,11 @@ func (m *conversationTUI) runInlineShell(command string) tea.Cmd {
 			cmd.Dir = workspace
 		}
 		cmd.Env = execenv.Filter(os.Environ())
-		out, err := cmd.CombinedOutput()
+		cmd.WaitDelay = 500 * time.Millisecond
+		buf := &cappedBuffer{maxBytes: inlineShellMaxBytes}
+		cmd.Stdout = buf
+		cmd.Stderr = buf
+		err := cmd.Run()
 		elapsed := time.Since(startedAt)
 		exitCode := 0
 		if err != nil {
@@ -1473,14 +1512,10 @@ func (m *conversationTUI) runInlineShell(command string) tea.Cmd {
 				exitCode = -1
 			}
 		}
-		text := string(out)
-		if len(text) > inlineShellMaxBytes {
-			text = text[:inlineShellMaxBytes] + "\n… (output truncated at 16 KiB)"
-		}
 		return shellCommandResultMsg{
 			blockID:  blockID,
 			command:  command,
-			output:   strings.TrimRight(text, "\n"),
+			output:   strings.TrimRight(buf.String(), "\n"),
 			exitCode: exitCode,
 			elapsed:  elapsed,
 			err:      err,

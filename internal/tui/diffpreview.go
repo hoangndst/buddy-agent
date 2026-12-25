@@ -18,6 +18,9 @@ func synthesizeToolDiff(tool, argumentsJSON string) string {
 	}
 	switch tool {
 	case "apply_patch":
+		if diff := synthesizeApplyPatchFiles(args); diff != "" {
+			return diff
+		}
 		for _, key := range []string{"patch", "diff", "content"} {
 			if patch, ok := args[key].(string); ok && strings.TrimSpace(patch) != "" {
 				return patch
@@ -67,6 +70,72 @@ func synthesizeToolDiff(tool, argumentsJSON string) string {
 		return strings.TrimSuffix(b.String(), "\n")
 	}
 	return ""
+}
+
+func synthesizeApplyPatchFiles(args map[string]any) string {
+	rawFiles, ok := args["files"].([]any)
+	if !ok || len(rawFiles) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for i, item := range rawFiles {
+		fileMap, ok := item.(map[string]any)
+		if !ok || fileMap == nil {
+			continue
+		}
+		path := firstStringArg(fileMap, "path", "file_path", "file")
+		if path == "" {
+			path = "file"
+		}
+		action := strings.ToLower(firstStringArg(fileMap, "action"))
+		if i > 0 && b.Len() > 0 {
+			b.WriteString("\n")
+		}
+		switch action {
+		case "create":
+			b.WriteString("--- /dev/null\n")
+			b.WriteString("+++ b/" + safeLine(path) + "\n")
+			b.WriteString("@@ new file @@\n")
+			content := firstStringArg(fileMap, "content", "text", "body")
+			if content != "" {
+				for _, line := range strings.Split(strings.TrimSuffix(content, "\n"), "\n") {
+					b.WriteString("+" + line + "\n")
+				}
+			}
+		case "delete":
+			b.WriteString("--- a/" + safeLine(path) + "\n")
+			b.WriteString("+++ /dev/null\n")
+			b.WriteString("@@ deleted file @@\n")
+		default:
+			b.WriteString("--- a/" + safeLine(path) + "\n")
+			b.WriteString("+++ b/" + safeLine(path) + "\n")
+			if hunks, ok := fileMap["hunks"].([]any); ok {
+				for _, rawHunk := range hunks {
+					hunk, ok := rawHunk.(map[string]any)
+					if !ok || hunk == nil {
+						continue
+					}
+					target := firstStringArg(hunk, "target", "old_string", "old_text", "search")
+					replacement := firstStringArg(hunk, "replacement", "new_string", "new_text", "replace")
+					if target == "" && replacement == "" {
+						continue
+					}
+					b.WriteString("@@ edit @@\n")
+					if target != "" {
+						for _, line := range strings.Split(strings.TrimSuffix(target, "\n"), "\n") {
+							b.WriteString("-" + line + "\n")
+						}
+					}
+					if replacement != "" {
+						for _, line := range strings.Split(strings.TrimSuffix(replacement, "\n"), "\n") {
+							b.WriteString("+" + line + "\n")
+						}
+					}
+				}
+			}
+		}
+	}
+	return strings.TrimSuffix(b.String(), "\n")
 }
 
 func firstStringArg(args map[string]any, keys ...string) string {

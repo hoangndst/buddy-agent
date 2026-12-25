@@ -147,10 +147,23 @@ func TestApprovalModalInlineDiffPreview(t *testing.T) {
 	if !strings.Contains(wDiff, "+package main") || !strings.Contains(wDiff, "+++ b/hello.go") {
 		t.Fatalf("unexpected write_file diff: %q", wDiff)
 	}
-	// apply_patch synthesis
+	// apply_patch string fallback
 	pDiff := synthesizeToolDiff("apply_patch", `{"patch":"@@ -1 +1 @@\n-a\n+b"}`)
 	if !strings.Contains(pDiff, "-a") || !strings.Contains(pDiff, "+b") {
 		t.Fatalf("unexpected apply_patch diff: %q", pDiff)
+	}
+	// apply_patch Buddy files/hunks schema
+	fDiff := synthesizeToolDiff("apply_patch", `{
+		"files": [
+			{"path": "a.go", "action": "modify", "hunks": [{"target": "oldVal", "replacement": "newVal"}]},
+			{"path": "b.go", "action": "create", "content": "package b\n"},
+			{"path": "c.go", "action": "delete"}
+		]
+	}`)
+	for _, want := range []string{"--- a/a.go", "+++ b/a.go", "-oldVal", "+newVal", "--- /dev/null", "+++ b/b.go", "+package b", "--- a/c.go", "+++ /dev/null"} {
+		if !strings.Contains(fDiff, want) {
+			t.Fatalf("apply_patch files diff missing %q in:\n%s", want, fDiff)
+		}
 	}
 }
 
