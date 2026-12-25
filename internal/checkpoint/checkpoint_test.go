@@ -452,6 +452,81 @@ func TestSecurity_InvalidHashesAndSymlinkEscape(t *testing.T) {
 	}
 }
 
+func TestRestore_LiteralPathspecsWithGlobChars(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	ws := t.TempDir()
+
+	globFile := filepath.Join(ws, "foo[1].txt")
+	sibling := filepath.Join(ws, "foo1.txt")
+	starFile := filepath.Join(ws, "a*b.txt")
+	starSibling := filepath.Join(ws, "axb.txt")
+
+	mustWriteFile(t, globFile, "glob-v1\n")
+	mustWriteFile(t, sibling, "sibling-v1\n")
+	mustWriteFile(t, starFile, "star-v1\n")
+	mustWriteFile(t, starSibling, "starsib-v1\n")
+
+	past := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+	for _, p := range []string{sibling, starSibling} {
+		if err := os.Chtimes(p, past, past); err != nil {
+			t.Fatalf("chtimes %s: %v", p, err)
+		}
+	}
+	sibInfoBefore, err := os.Stat(sibling)
+	if err != nil {
+		t.Fatalf("stat sibling: %v", err)
+	}
+	starSibInfoBefore, err := os.Stat(starSibling)
+	if err != nil {
+		t.Fatalf("stat starSibling: %v", err)
+	}
+
+	mgr := NewManager(stateDir)
+	tree1, err := mgr.Capture(ctx, ws)
+	if err != nil {
+		t.Fatalf("Capture 1: %v", err)
+	}
+
+	// Modify only the literal glob-char filenames; leave glob-matching siblings untouched.
+	mustWriteFile(t, globFile, "glob-v2\n")
+	mustWriteFile(t, starFile, "star-v2\n")
+
+	tree2, err := mgr.Capture(ctx, ws)
+	if err != nil {
+		t.Fatalf("Capture 2: %v", err)
+	}
+
+	if _, err := mgr.Restore(ctx, ws, tree1, tree2); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	if got := mustReadFile(t, globFile); got != "glob-v1\n" {
+		t.Fatalf("foo[1].txt = %q, want glob-v1", got)
+	}
+	if got := mustReadFile(t, starFile); got != "star-v1\n" {
+		t.Fatalf("a*b.txt = %q, want star-v1", got)
+	}
+
+	// Sibling files that would match foo[1].txt or a*b.txt as globs must keep their mtimes.
+	sibInfoAfter, err := os.Stat(sibling)
+	if err != nil {
+		t.Fatalf("stat sibling after: %v", err)
+	}
+	if !sibInfoAfter.ModTime().Equal(sibInfoBefore.ModTime()) {
+		t.Fatalf("foo1.txt mtime was clobbered by glob pathspec: before=%v after=%v",
+			sibInfoBefore.ModTime(), sibInfoAfter.ModTime())
+	}
+	starSibInfoAfter, err := os.Stat(starSibling)
+	if err != nil {
+		t.Fatalf("stat starSibling after: %v", err)
+	}
+	if !starSibInfoAfter.ModTime().Equal(starSibInfoBefore.ModTime()) {
+		t.Fatalf("axb.txt mtime was clobbered by glob pathspec: before=%v after=%v",
+			starSibInfoBefore.ModTime(), starSibInfoAfter.ModTime())
+	}
+}
+
 func TestCheckpointStore_RingPersistenceAndPrune(t *testing.T) {
 	stateDir := t.TempDir()
 	mgr := NewManager(stateDir)

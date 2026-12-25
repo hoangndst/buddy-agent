@@ -468,6 +468,7 @@ func (m *Manager) runGit(ctx context.Context, shadowDir, absWS string, args ...s
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_LFS_SKIP_SMUDGE=1",
+		"GIT_LITERAL_PATHSPECS=1",
 	)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
