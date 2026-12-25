@@ -53,6 +53,7 @@ func NativeToolsWithCleanup(p policy.Policy, workspace string, limit int, env []
 	if p.Sandbox != "read-only" && p.Approval != "never" {
 		reg.Register(tools.NewWriteFileTool(workspace))
 		reg.Register(tools.NewEditFileTool(workspace))
+		reg.Register(tools.NewNotebookEditTool(workspace))
 		reg.Register(tools.NewApplyPatchTool(workspace))
 		if workspace != "" {
 			reg.Register(tools.NewGitCommitTool(workspace))

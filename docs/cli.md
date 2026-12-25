@@ -239,7 +239,7 @@ buddy cron remove <id>
 ```
 
 ### `buddy mcp login <server>`
-Run an OAuth2 PKCE S256 loopback login flow for an HTTP MCP server and store credentials in `~/.buddy/mcp-oauth.json` (`0600`):
+Run an OAuth2 PKCE S256 loopback login flow (with RFC 8414 / OpenID metadata discovery when configured) for an HTTP MCP server and store credentials in `~/.buddy/mcp-oauth.json` (`0600`):
 ```bash
 buddy mcp login <server>
 ```

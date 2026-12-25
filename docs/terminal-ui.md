@@ -130,8 +130,10 @@ Press `1` to allow once, `2` to allow matching read-only tools or the exact same
 | `?` | Empty composer | Open the 2-column help modal. |
 | `s` | `/diff` | Toggle side-by-side diff view (auto-enabled at width ≥ 120). |
 | `Ctrl+G` | TUI | Open the workspace and conversation switcher picker (`/sessions`). |
+| `Ctrl+B` | TUI (width ≥ 120) | Toggle the collapsible right-hand workbench side panel (tasks, diff stats, subagents, BG jobs). |
 | `Ctrl+T` | TUI | Expand or collapse all `▸ Thinking…` reasoning blocks. |
 | `Ctrl+O` | TUI | Expand or collapse all tool activity groups. |
+| `c` | Side Chat / Transcript focus (`F6`) | Copy the latest Side Chat answer or focused transcript block to clipboard. |
 | `Esc` (single) | Working / Overlay | Interrupt active turn; close picker/completion list; return from approval editor or deny. |
 | `Esc` `Esc` (double, within 600ms) | Idle, empty composer | Open the `/rewind` checkpoint picker (`code` + `chat`). |
 | `Ctrl+C` | Any | Detach from the daemon-backed conversation; stop standalone execution. |
@@ -146,3 +148,9 @@ Press `1` to allow once, `2` to allow matching read-only tools or the exact same
 | `Esc` | Pager / `/diff` | Return to the activity or file list, then close the view. |
 
 Use `/interrupt` to stop the active turn. Use `/quit`, `/exit`, or `Ctrl+C` to leave the client; daemon execution continues after the client exits.
+
+Additional interactive commands:
+- `/btw <question>` and `/side [question]` — open the Side Chat drawer/split pane for non-transcript side questions and follow-ups.
+- `/config` — open the interactive runtime configuration picker (plan, accept-edits, vim, side panel, model, effort, theme, statusline).
+- `/skills`, `/worktree`, `/agents`, `/statusline` — browse loaded skills, git worktrees, active/recent subagents, and toggle footer telemetry badges.
+- `/mcp` — displays live daemon MCP server status when connected to the daemon (with standalone config fallback).

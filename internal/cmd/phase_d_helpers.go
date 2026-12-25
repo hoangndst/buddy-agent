@@ -7,7 +7,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,9 +17,11 @@ import (
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
 	"github.com/hoangndst/buddy-agent/internal/hooks"
 	"github.com/hoangndst/buddy-agent/internal/mcp"
+	"github.com/hoangndst/buddy-agent/internal/memory"
 	"github.com/hoangndst/buddy-agent/internal/policy"
 	"github.com/hoangndst/buddy-agent/internal/repomap"
 	"github.com/hoangndst/buddy-agent/internal/tui"
+	"github.com/hoangndst/buddy-agent/internal/worktree"
 )
 
 func (m *conversationTUI) modeLabel() string {
@@ -207,6 +211,29 @@ func (m *conversationTUI) applyModelChoice(target string) tea.Cmd {
 }
 
 func (m *conversationTUI) openMCPPicker() tea.Cmd {
+	if statusClient, ok := m.client.(mcpDaemonClient); ok && !m.standalone {
+		if res, err := statusClient.MCPStatus(); err == nil && res != nil && len(res.Servers) > 0 {
+			choices := make([]tui.Choice, 0, len(res.Servers))
+			for _, srv := range res.Servers {
+				state := srv.Status
+				if state == "" {
+					state = "unknown"
+				}
+				detail := fmt.Sprintf("%d tools · %d prompts", srv.DiscoveredTools, srv.PromptCount)
+				if srv.LastError != "" {
+					detail = srv.LastError
+				}
+				choices = append(choices, tui.Choice{ID: srv.Name, Label: srv.Name, Detail: detail, State: state})
+			}
+			_, _ = m.ui.Update(tui.Event{
+				Kind:             tui.EventPickerSnapshot,
+				PickerKind:       tui.PickerMCP,
+				PickerGeneration: m.nextPickerGeneration(),
+				Choices:          choices,
+			})
+			return nil
+		}
+	}
 	if m.loadWorkspaceMCPConfig == nil {
 		m.noticeText = "MCP configuration is not available in this mode."
 		return nil
@@ -399,11 +426,30 @@ func (m *conversationTUI) toggleHookTrust() tea.Cmd {
 }
 
 func (m *conversationTUI) reconnectMCP(serverName string) tea.Cmd {
+	ws := m.workspace
+	if mc, ok := m.client.(mcpDaemonClient); ok && !m.standalone {
+		return func() tea.Msg {
+			res, err := mc.MCPReconnect(protocol.MCPReconnectParams{WorkspaceDir: ws})
+			if err != nil {
+				return mcpReconnectedMsg{server: serverName, err: err}
+			}
+			var errs []string
+			if res != nil {
+				for srv, msg := range res.Errors {
+					errs = append(errs, srv+": "+msg)
+				}
+			}
+			if len(errs) > 0 {
+				sort.Strings(errs)
+				return mcpReconnectedMsg{server: serverName, err: fmt.Errorf("%s", strings.Join(errs, "; "))}
+			}
+			return mcpReconnectedMsg{server: serverName}
+		}
+	}
 	if m.loadWorkspaceMCPConfig == nil {
 		m.noticeText = "MCP configuration is not available in this mode."
 		return nil
 	}
-	ws := m.workspace
 	ctx := m.ctx
 	if ctx == nil {
 		ctx = context.Background()
@@ -440,8 +486,8 @@ func (m *conversationTUI) loadWorkspaceSymbols() tea.Cmd {
 		defer func() { _ = root.Close() }()
 		seen := make(map[string]struct{}, 256)
 		var syms []string
-		const maxSymbols = 500
-		const maxFiles = 200
+		const maxSymbols = 2000
+		const maxFiles = 1000
 		scanned := 0
 		_ = fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
@@ -562,4 +608,397 @@ func (m *conversationTUI) startFreshConversation() tea.Cmd {
 	m.ui.Todos = nil
 	m.ui.ResetStreaming()
 	return nil
+}
+
+type sidePanelDiffStatsMsg struct {
+	workspace string
+	stats     tui.DiffStats
+}
+
+type sidePanelBGJobsMsg struct {
+	conversationID string
+	jobs           []tui.Choice
+}
+
+type symbolRefreshTickMsg struct {
+	gen uint64
+}
+
+var (
+	shortStatFilesRe = regexp.MustCompile(`(\d+)\s+file(?:s)?\s+changed`)
+	shortStatAddRe   = regexp.MustCompile(`(\d+)\s+insertion(?:s)?\(\+\)`)
+	shortStatDelRe   = regexp.MustCompile(`(\d+)\s+deletion(?:s)?\(-\)`)
+)
+
+func (m *conversationTUI) scheduleSymbolRefresh() tea.Cmd {
+	m.symbolRefreshGen++
+	gen := m.symbolRefreshGen
+	return tea.Tick(500*time.Millisecond, func(time.Time) tea.Msg {
+		return symbolRefreshTickMsg{gen: gen}
+	})
+}
+
+func (m *conversationTUI) refreshSidePanelData() tea.Cmd {
+	var cmds []tea.Cmd
+	ws := m.workspace
+	if strings.TrimSpace(ws) != "" {
+		cmds = append(cmds, func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			out, err := exec.CommandContext(ctx, "git", "-C", ws, "diff", "--shortstat").Output()
+			if err != nil {
+				return sidePanelDiffStatsMsg{workspace: ws}
+			}
+			s := string(out)
+			var stats tui.DiffStats
+			if match := shortStatFilesRe.FindStringSubmatch(s); len(match) == 2 {
+				stats.FilesChanged, _ = strconv.Atoi(match[1])
+			}
+			if match := shortStatAddRe.FindStringSubmatch(s); len(match) == 2 {
+				stats.Additions, _ = strconv.Atoi(match[1])
+			}
+			if match := shortStatDelRe.FindStringSubmatch(s); len(match) == 2 {
+				stats.Deletions, _ = strconv.Atoi(match[1])
+			}
+			return sidePanelDiffStatsMsg{workspace: ws, stats: stats}
+		})
+	}
+	if m.conversation != "" {
+		if lister, ok := m.client.(bgShellClient); ok {
+			convID := m.conversation
+			cmds = append(cmds, func() tea.Msg {
+				res, err := lister.ListBGShells(protocol.BGShellListParams{ConversationID: convID})
+				if err != nil || res == nil {
+					return sidePanelBGJobsMsg{conversationID: convID}
+				}
+				jobs := make([]tui.Choice, 0, len(res.Jobs))
+				for _, j := range res.Jobs {
+					jobs = append(jobs, tui.Choice{ID: j.ID, Label: j.ID + " " + j.Command, State: j.Status})
+				}
+				return sidePanelBGJobsMsg{conversationID: convID, jobs: jobs}
+			})
+		}
+	}
+	if len(cmds) == 0 {
+		return nil
+	}
+	return tea.Batch(cmds...)
+}
+
+func (m *conversationTUI) openConfigPicker() tea.Cmd {
+	planState := "off"
+	if m.planMode {
+		planState = "on"
+	}
+	acceptState := "off"
+	if m.acceptEdits {
+		acceptState = "on"
+	}
+	vimState := "off"
+	if m.ui.Composer != nil && m.ui.Composer.VimMode() {
+		vimState = "on"
+	}
+	panelState := "off"
+	if m.ui.SidePanelOpen() {
+		panelState = "on"
+	}
+	modelLabel := m.startParams.Model
+	if modelLabel == "" {
+		modelLabel = "default"
+	}
+	effortLabel := m.reasoningEffort
+	if effortLabel == "" {
+		effortLabel = "default"
+	}
+	choices := []tui.Choice{
+		{ID: "plan", Label: "Plan mode", Detail: "Read-only exploration & planning", State: planState},
+		{ID: "accept-edits", Label: "Accept edits", Detail: "Auto-approve workspace file edits", State: acceptState},
+		{ID: "vim", Label: "Vim keybindings", Detail: "Modal editing in composer", State: vimState},
+		{ID: "sidepanel", Label: "Workbench side panel", Detail: "Split tasks, diff, subagents & BG jobs (Ctrl+B)", State: panelState},
+		{ID: "model", Label: "Model", Detail: modelLabel, State: "open"},
+		{ID: "effort", Label: "Reasoning effort", Detail: effortLabel, State: "cycle"},
+		{ID: "theme", Label: "Theme", Detail: tui.ActiveTheme(), State: "open"},
+		{ID: "statusline", Label: "Statusline badges", Detail: "Configure footer telemetry badges", State: "open"},
+	}
+	_, _ = m.ui.Update(tui.Event{
+		Kind:             tui.EventPickerSnapshot,
+		PickerKind:       tui.PickerConfig,
+		PickerGeneration: m.nextPickerGeneration(),
+		Choices:          choices,
+	})
+	return nil
+}
+
+func (m *conversationTUI) applyConfigChoice(id string) tea.Cmd {
+	switch id {
+	case "plan":
+		return m.togglePlanMode()
+	case "accept-edits":
+		return m.toggleAcceptEdits()
+	case "vim":
+		if m.ui.Composer != nil {
+			next := !m.ui.Composer.VimMode()
+			m.ui.Composer.SetVimMode(next)
+			if next {
+				m.noticeText = "Vim mode enabled."
+			} else {
+				m.noticeText = "Vim mode disabled."
+			}
+		}
+		return m.openConfigPicker()
+	case "sidepanel":
+		m.ui.ToggleSidePanel()
+		if m.ui.SidePanelOpen() {
+			return m.refreshSidePanelData()
+		}
+		return nil
+	case "model":
+		return m.openModelPicker()
+	case "effort":
+		return m.cycleReasoningEffort()
+	case "theme":
+		return m.openThemePicker()
+	case "statusline":
+		return m.openStatuslinePicker()
+	default:
+		return nil
+	}
+}
+
+func (m *conversationTUI) togglePlanMode() tea.Cmd {
+	next := !m.planMode
+	m.planMode = next
+	if next {
+		m.acceptEdits = false
+		m.noticeText = "Mode: plan (read-only)"
+	} else {
+		m.noticeText = "Mode: normal"
+	}
+	if m.conversation != "" {
+		if setter, ok := m.client.(conversationConfigSetter); ok {
+			convID := m.conversation
+			plan := next
+			accept := m.acceptEdits
+			return func() tea.Msg {
+				res, err := setter.SetConversationConfig(protocol.ConversationSetConfigParams{
+					ConversationID: convID,
+					PlanMode:       &plan,
+					AcceptEdits:    &accept,
+				})
+				return conversationConfigUpdatedMsg{result: res, kind: "plan", err: err}
+			}
+		}
+	}
+	return nil
+}
+
+func (m *conversationTUI) toggleAcceptEdits() tea.Cmd {
+	next := !m.acceptEdits
+	m.acceptEdits = next
+	if next {
+		m.planMode = false
+		m.noticeText = "Mode: accept-edits"
+	} else {
+		m.noticeText = "Mode: normal"
+	}
+	if m.conversation != "" {
+		if setter, ok := m.client.(conversationConfigSetter); ok {
+			convID := m.conversation
+			plan := m.planMode
+			accept := next
+			return func() tea.Msg {
+				res, err := setter.SetConversationConfig(protocol.ConversationSetConfigParams{
+					ConversationID: convID,
+					PlanMode:       &plan,
+					AcceptEdits:    &accept,
+				})
+				return conversationConfigUpdatedMsg{result: res, kind: "mode", err: err}
+			}
+		}
+	}
+	return nil
+}
+
+func (m *conversationTUI) cycleReasoningEffort() tea.Cmd {
+	order := []string{"", "low", "medium", "high"}
+	idx := 0
+	for i, v := range order {
+		if v == m.reasoningEffort {
+			idx = (i + 1) % len(order)
+			break
+		}
+	}
+	next := order[idx]
+	m.reasoningEffort = next
+	label := next
+	if label == "" {
+		label = "default"
+	}
+	m.noticeText = "Reasoning effort: " + label
+	if m.conversation != "" {
+		if setter, ok := m.client.(conversationConfigSetter); ok {
+			convID := m.conversation
+			eff := next
+			return func() tea.Msg {
+				res, err := setter.SetConversationConfig(protocol.ConversationSetConfigParams{
+					ConversationID:  convID,
+					ReasoningEffort: &eff,
+				})
+				return conversationConfigUpdatedMsg{result: res, kind: "effort", err: err}
+			}
+		}
+	}
+	return m.openConfigPicker()
+}
+
+func (m *conversationTUI) openSkillsPicker() tea.Cmd {
+	mm := memory.NewManager(m.workspace)
+	skills, err := mm.ListSkills()
+	if err != nil {
+		m.errorText = "List skills failed: " + err.Error()
+		return nil
+	}
+	if len(skills) == 0 {
+		m.noticeText = "No skills found."
+		return nil
+	}
+	choices := make([]tui.Choice, 0, len(skills))
+	for _, s := range skills {
+		choices = append(choices, tui.Choice{ID: s.Name, Label: s.Name, Detail: s.Description, State: "skill"})
+	}
+	_, _ = m.ui.Update(tui.Event{
+		Kind:             tui.EventPickerSnapshot,
+		PickerKind:       tui.PickerSkills,
+		PickerGeneration: m.nextPickerGeneration(),
+		Choices:          choices,
+	})
+	return nil
+}
+
+func (m *conversationTUI) openWorktreePicker() tea.Cmd {
+	ctx := m.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	wts, err := worktree.List(ctx, m.workspace)
+	if err != nil {
+		m.errorText = "List worktrees failed: " + err.Error()
+		return nil
+	}
+	if len(wts) == 0 {
+		m.noticeText = "No git worktrees found."
+		return nil
+	}
+	choices := make([]tui.Choice, 0, len(wts))
+	for _, wt := range wts {
+		state := ""
+		if filepath.Clean(wt.Path) == filepath.Clean(m.workspace) {
+			state = "active"
+		}
+		detail := wt.Branch
+		if wt.Path != "" {
+			if detail != "" {
+				detail += " · " + wt.Path
+			} else {
+				detail = wt.Path
+			}
+		}
+		choices = append(choices, tui.Choice{ID: wt.Path, Label: wt.Name, Detail: detail, State: state})
+	}
+	_, _ = m.ui.Update(tui.Event{
+		Kind:             tui.EventPickerSnapshot,
+		PickerKind:       tui.PickerWorktrees,
+		PickerGeneration: m.nextPickerGeneration(),
+		Choices:          choices,
+	})
+	return nil
+}
+
+func (m *conversationTUI) openAgentsPicker() tea.Cmd {
+	var choices []tui.Choice
+	seen := make(map[string]bool)
+	for i := len(m.ui.Transcript.Blocks) - 1; i >= 0; i-- {
+		b := m.ui.Transcript.Blocks[i]
+		if b.Activity == nil || b.Activity.Tool != "invoke_subagent" {
+			continue
+		}
+		id := b.Activity.Identity
+		if id == "" {
+			id = b.ID
+		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		label := b.Activity.AgentName
+		if label == "" {
+			label = b.Activity.Summary
+		}
+		if label == "" {
+			label = "subagent"
+		}
+		state := "running"
+		if b.Completed {
+			state = "done"
+			if b.Activity.ExitCode != nil && *b.Activity.ExitCode != 0 {
+				state = "failed"
+			}
+		}
+		choices = append(choices, tui.Choice{ID: id, Label: label, Detail: b.Activity.Summary, State: state})
+	}
+	if len(choices) == 0 {
+		m.noticeText = "No subagents in this conversation yet."
+		return nil
+	}
+	_, _ = m.ui.Update(tui.Event{
+		Kind:             tui.EventPickerSnapshot,
+		PickerKind:       tui.PickerAgents,
+		PickerGeneration: m.nextPickerGeneration(),
+		Choices:          choices,
+	})
+	return nil
+}
+
+func (m *conversationTUI) openStatuslinePicker() tea.Cmd {
+	badgeState := func(hidden bool) string {
+		if hidden {
+			return "hidden"
+		}
+		return "shown"
+	}
+	c := m.statuslineConfig
+	choices := []tui.Choice{
+		{ID: "tps", Label: "Tokens/sec", Detail: "Live streaming throughput badge", State: badgeState(c.HideTokensPerSec)},
+		{ID: "cost", Label: "Estimated cost", Detail: "Session dollar cost badge", State: badgeState(c.HideCost)},
+		{ID: "effort", Label: "Reasoning effort", Detail: "Active reasoning effort badge", State: badgeState(c.HideEffort)},
+		{ID: "vim", Label: "Vim mode", Detail: "NORMAL/INSERT mode indicator", State: badgeState(c.HideVim)},
+		{ID: "context", Label: "Context usage", Detail: "Context window percentage badge", State: badgeState(c.HideContext)},
+		{ID: "plan", Label: "Plan/Accept-Edits", Detail: "Execution mode indicator badge", State: badgeState(c.HidePlan)},
+	}
+	_, _ = m.ui.Update(tui.Event{
+		Kind:             tui.EventPickerSnapshot,
+		PickerKind:       tui.PickerStatusline,
+		PickerGeneration: m.nextPickerGeneration(),
+		Choices:          choices,
+	})
+	return nil
+}
+
+func (m *conversationTUI) applyStatuslineChoice(id string) tea.Cmd {
+	switch id {
+	case "tps":
+		m.statuslineConfig.HideTokensPerSec = !m.statuslineConfig.HideTokensPerSec
+	case "cost":
+		m.statuslineConfig.HideCost = !m.statuslineConfig.HideCost
+	case "effort":
+		m.statuslineConfig.HideEffort = !m.statuslineConfig.HideEffort
+	case "vim":
+		m.statuslineConfig.HideVim = !m.statuslineConfig.HideVim
+	case "context":
+		m.statuslineConfig.HideContext = !m.statuslineConfig.HideContext
+	case "plan":
+		m.statuslineConfig.HidePlan = !m.statuslineConfig.HidePlan
+	}
+	m.noticeText = "Updated statusline badge: " + id
+	return m.openStatuslinePicker()
 }

@@ -35,7 +35,6 @@ import (
 	"github.com/hoangndst/buddy-agent/internal/persistence"
 	"github.com/hoangndst/buddy-agent/internal/policy"
 	"github.com/hoangndst/buddy-agent/internal/tui"
-	"github.com/hoangndst/buddy-agent/internal/worktree"
 	"golang.org/x/term"
 )
 
@@ -60,6 +59,8 @@ type conversationTUI struct {
 	pendingAskUser          *protocol.AskUserRequestNotification
 	pastedImages            []protocol.ImageAttachment
 	mcpPrompts              map[string]mcp.PromptInfo
+	statuslineConfig        tui.StatuslineConfig
+	symbolRefreshGen        uint64
 	approvalGeneration      uint64
 	pickerGeneration        uint64
 	resumeGeneration        uint64
@@ -230,6 +231,11 @@ type conversationLifecycleClient interface {
 	DeleteConversation(protocol.ConversationDeleteParams) (*protocol.ConversationDeleteResult, error)
 }
 
+type mcpDaemonClient interface {
+	MCPStatus() (*protocol.MCPStatusResult, error)
+	MCPReconnect(protocol.MCPReconnectParams) (*protocol.MCPReconnectResult, error)
+}
+
 type bgShellClient interface {
 	ListBGShells(protocol.BGShellListParams) (*protocol.BGShellListResult, error)
 	KillBGShell(protocol.BGShellKillParams) (*protocol.BGShellKillResult, error)
@@ -330,6 +336,8 @@ type conversationSubmittedMsg struct {
 	prompt       string
 	mode         persistence.SubmissionMode
 	pendingStart bool
+	pastedImages []protocol.ImageAttachment
+	pastedNames  []string
 	err          error
 }
 type pendingStartSubmission struct {
@@ -516,7 +524,11 @@ func runConversationTUIWithAPI(ctx context.Context, f *cmdutil.Factory, api conv
 		{Name: "/hooks", Description: "Inspect configured lifecycle hooks"},
 		{Name: "/rename", Description: "Rename the active conversation title", ArgsHint: "<title>"},
 		{Name: "/recap", Description: "Summarize conversation status, turns, and cost"},
-		{Name: "/btw", Description: "Ask a quick side question", ArgsHint: "<question>"},
+		{Name: "/btw", Description: "Ask a quick side question in Side Chat drawer", ArgsHint: "<question>"},
+		{Name: "/side", Description: "Open or ask a follow-up in the Side Chat drawer", ArgsHint: "[question]"},
+		{Name: "/config", Description: "Open interactive runtime configuration picker"},
+		{Name: "/agents", Description: "Inspect active and recent subagents"},
+		{Name: "/statusline", Description: "Toggle visible footer statusline badges"},
 		{Name: "/loop", Description: "Repeat a prompt on an interval", ArgsHint: "<interval> <prompt>|stop"},
 		{Name: "/skills", Description: "List loaded workspace and global skills"},
 		{Name: "/worktree", Description: "List git worktrees for this repository"},
@@ -903,6 +915,21 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.ui.Composer.SetSymbols(msg.symbols)
 		}
 		return m, nil
+	case symbolRefreshTickMsg:
+		if msg.gen == m.symbolRefreshGen {
+			return m, m.loadWorkspaceSymbols()
+		}
+		return m, nil
+	case sidePanelDiffStatsMsg:
+		if msg.workspace == m.workspace {
+			m.ui.SetDiffStats(msg.stats)
+		}
+		return m, nil
+	case sidePanelBGJobsMsg:
+		if msg.conversationID == m.conversation {
+			m.ui.SetBGJobs(msg.jobs)
+		}
+		return m, nil
 	case clipboardImagePastedMsg:
 		if msg.err != nil {
 			m.errorText = "Paste image failed: " + msg.err.Error()
@@ -973,7 +1000,10 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case conversationSideQuestionMsg:
+		m.ui.OpenSideChat()
 		if msg.err != nil {
+			m.ui.AddSideChatMessage("assistant", "Error: "+msg.err.Error())
+			m.ui.SetSideChatLoading(false)
 			m.errorText = "Side question failed: " + msg.err.Error()
 			return m, nil
 		}
@@ -981,14 +1011,8 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.result != nil {
 			answer = msg.result.Answer
 		}
-		m.appendBlock(TranscriptBlock{
-			ID:        newConversationID("block"),
-			Kind:      BlockSystemStatus,
-			Role:      "system",
-			Header:    "BTW: " + msg.question,
-			Body:      answer,
-			CreatedAt: time.Now(),
-		})
+		m.ui.AddSideChatMessage("assistant", answer)
+		m.ui.SetSideChatLoading(false)
 		return m, nil
 	case conversationArchivedMsg:
 		if msg.err != nil {
@@ -1467,6 +1491,26 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				_, _ = m.ui.Update(tui.Event{Kind: tui.EventPickerClosed})
 				m.noticeText = "MCP server: " + msg.Action.ChoiceID
 				return m, nil
+			case tui.PickerConfig:
+				return m, m.applyConfigChoice(msg.Action.ChoiceID)
+			case tui.PickerSkills:
+				_, _ = m.ui.Update(tui.Event{Kind: tui.EventPickerClosed})
+				m.noticeText = "Skill: " + msg.Action.ChoiceID + " (use /" + msg.Action.ChoiceID + " or ask the agent to load it)"
+				return m, nil
+			case tui.PickerWorktrees:
+				_, _ = m.ui.Update(tui.Event{Kind: tui.EventPickerClosed})
+				if msg.Action.ChoiceID != "" && msg.Action.ChoiceID != m.workspace {
+					m.noticeText = "Worktree path: " + msg.Action.ChoiceID
+				} else {
+					m.noticeText = "Active worktree: " + msg.Action.ChoiceID
+				}
+				return m, nil
+			case tui.PickerAgents:
+				_, _ = m.ui.Update(tui.Event{Kind: tui.EventPickerClosed})
+				m.noticeText = "Subagent: " + msg.Action.ChoiceID
+				return m, nil
+			case tui.PickerStatusline:
+				return m, m.applyStatuslineChoice(msg.Action.ChoiceID)
 			case tui.PickerPermissions:
 				_, _ = m.ui.Update(tui.Event{Kind: tui.EventPickerClosed})
 				m.noticeText = "Permission rule: " + msg.Action.ChoiceID
@@ -1533,7 +1577,7 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				TurnID:          req.TurnID,
 				Answer:          msg.Action.Prompt,
 				SelectedOptions: msg.Action.SelectedOptions,
-				Canceled:        msg.Action.Prompt == "" && len(msg.Action.SelectedOptions) == 0,
+				Canceled:        msg.Action.Canceled || (msg.Action.Prompt == "" && len(msg.Action.SelectedOptions) == 0),
 			}
 			return m, func() tea.Msg {
 				return askUserRespondedMsg{err: asker.RespondAskUser(resp)}
@@ -1558,6 +1602,47 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case tui.ActionKillBGJob:
 			if msg.Action.PickerKind == tui.PickerBGJobs {
 				return m, m.killBGJob(msg.Action.ChoiceID)
+			}
+			return m, nil
+		case tui.ActionToggleSidePanel:
+			m.ui.ToggleSidePanel()
+			if m.ui.SidePanelOpen() {
+				m.noticeText = "Workbench side panel opened (Ctrl+B to close)."
+				return m, m.refreshSidePanelData()
+			}
+			m.noticeText = "Workbench side panel closed."
+			return m, nil
+		case tui.ActionSendSideChat:
+			q := strings.TrimSpace(msg.Action.Prompt)
+			if q == "" {
+				return m, nil
+			}
+			m.ui.OpenSideChat()
+			m.ui.SetSideChatLoading(true)
+			if m.conversation != "" {
+				if sq, ok := m.client.(conversationSideQuestioner); ok {
+					convID := m.conversation
+					return m, func() tea.Msg {
+						res, err := sq.SideQuestion(protocol.ConversationSideQuestionParams{ConversationID: convID, Question: q})
+						return conversationSideQuestionMsg{question: q, result: res, err: err}
+					}
+				}
+			}
+			m.ui.AddSideChatMessage("assistant", "Side chat requires an active daemon conversation.")
+			m.ui.SetSideChatLoading(false)
+			return m, nil
+		case tui.ActionCopyFocusedBlock:
+			if text := msg.Action.Prompt; text != "" {
+				m.noticeText = "Copied to clipboard."
+				return m, tea.SetClipboard(text)
+			}
+			return m, nil
+		case tui.ActionRemoveImageChip:
+			if len(m.pastedImages) > 0 {
+				m.pastedImages = m.pastedImages[:len(m.pastedImages)-1]
+			}
+			if m.ui.Composer != nil && len(m.ui.Composer.AttachedImages) > 0 {
+				m.ui.Composer.RemoveImage(len(m.ui.Composer.AttachedImages) - 1)
 			}
 			return m, nil
 		}
@@ -1619,6 +1704,12 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.errorText = msg.err.Error()
 			m.state = "idle"
+			if len(msg.pastedImages) > 0 {
+				m.pastedImages = append(msg.pastedImages, m.pastedImages...)
+				for _, name := range msg.pastedNames {
+					m.ui.Composer.AddImage(name)
+				}
+			}
 			if msg.pendingStart {
 				return m, nil
 			}
@@ -1694,6 +1785,12 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if event.Kind == tui.EventAssistantDelta {
 			return m, tea.Batch(renderCmd, m.watchEvent())
 		}
+		if event.Kind == tui.EventActivityCompleted && event.Activity != nil {
+			switch event.Activity.Tool {
+			case "write_file", "edit_file", "notebook_edit", "apply_patch":
+				return m, tea.Batch(m.scheduleSymbolRefresh(), m.watchEvent())
+			}
+		}
 		return m, m.watchEvent()
 	case permissionRequestMsg:
 		if msg.ConversationID == m.conversation && msg.TurnID != "" && msg.RequestID != "" {
@@ -1758,7 +1855,16 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		choices := make([]tui.Choice, len(msg.conversations))
 		for i, conversation := range msg.conversations {
-			choices[i] = tui.Choice{ID: conversation.ConversationID, Label: conversation.Task + "  ·  " + conversation.ConversationID}
+			label := conversation.Task
+			if strings.TrimSpace(conversation.Title) != "" {
+				label = conversation.Title
+			}
+			if strings.TrimSpace(label) == "" {
+				label = conversation.ConversationID
+			} else {
+				label += "  ·  " + conversation.ConversationID
+			}
+			choices[i] = tui.Choice{ID: conversation.ConversationID, Label: label, State: conversation.State}
 		}
 		_, _ = m.ui.Update(tui.Event{Kind: tui.EventPickerSnapshot, PickerKind: tui.PickerConversation, PickerGeneration: msg.generation, Choices: choices})
 	case conversationResumedMsg:
@@ -2269,24 +2375,49 @@ func (m *conversationTUI) handlePromptInput(input string) tea.Cmd {
 		m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Recap", Body: body, CreatedAt: time.Now()})
 		return nil
 	}
-	if text == "/btw" || strings.HasPrefix(text, "/btw ") {
-		q := strings.TrimSpace(strings.TrimPrefix(text, "/btw"))
+	if text == "/side" || strings.HasPrefix(text, "/side ") || text == "/btw" || strings.HasPrefix(text, "/btw ") {
+		q := ""
+		if strings.HasPrefix(text, "/side") {
+			q = strings.TrimSpace(strings.TrimPrefix(text, "/side"))
+		} else {
+			q = strings.TrimSpace(strings.TrimPrefix(text, "/btw"))
+		}
 		if q == "" {
-			m.errorText = "Usage: /btw <question>"
+			if strings.HasPrefix(text, "/side") {
+				if m.ui.HasSideChat() {
+					m.ui.CloseSideChat()
+				} else {
+					m.ui.OpenSideChat()
+				}
+				return nil
+			}
+			m.ui.OpenSideChat()
 			return nil
 		}
+		m.ui.OpenSideChat()
+		m.ui.AddSideChatMessage("user", q)
+		m.ui.SetSideChatLoading(true)
 		if m.conversation != "" {
 			if sq, ok := m.client.(conversationSideQuestioner); ok {
 				convID := m.conversation
-				m.noticeText = "Asking side question…"
 				return func() tea.Msg {
 					res, err := sq.SideQuestion(protocol.ConversationSideQuestionParams{ConversationID: convID, Question: q})
 					return conversationSideQuestionMsg{question: q, result: res, err: err}
 				}
 			}
 		}
-		m.noticeText = "Sending side question…"
-		return m.submit("[Side question — answer briefly without altering the current plan] "+q, persistence.SubmissionQueue)
+		m.ui.AddSideChatMessage("assistant", "Side chat requires an active daemon conversation.")
+		m.ui.SetSideChatLoading(false)
+		return nil
+	}
+	if text == "/config" {
+		return m.openConfigPicker()
+	}
+	if text == "/agents" {
+		return m.openAgentsPicker()
+	}
+	if text == "/statusline" {
+		return m.openStatuslinePicker()
 	}
 	if text == "/loop" || strings.HasPrefix(text, "/loop ") {
 		args := strings.TrimSpace(strings.TrimPrefix(text, "/loop"))
@@ -2324,43 +2455,10 @@ func (m *conversationTUI) handlePromptInput(input string) tea.Cmd {
 		})
 	}
 	if text == "/skills" {
-		mm := memory.NewManager(m.workspace)
-		skills, err := mm.ListSkills()
-		if err != nil {
-			m.errorText = "List skills failed: " + err.Error()
-			return nil
-		}
-		if len(skills) == 0 {
-			m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Skills", Body: "No skills found.", CreatedAt: time.Now()})
-			return nil
-		}
-		var b strings.Builder
-		for _, s := range skills {
-			fmt.Fprintf(&b, "- %s: %s\n", s.Name, s.Description)
-		}
-		m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Skills", Body: strings.TrimSpace(b.String()), CreatedAt: time.Now()})
-		return nil
+		return m.openSkillsPicker()
 	}
 	if text == "/worktree" {
-		ctx := m.ctx
-		if ctx == nil {
-			ctx = context.Background()
-		}
-		wts, err := worktree.List(ctx, m.workspace)
-		if err != nil {
-			m.errorText = "List worktrees failed: " + err.Error()
-			return nil
-		}
-		if len(wts) == 0 {
-			m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Worktrees", Body: "No git worktrees found.", CreatedAt: time.Now()})
-			return nil
-		}
-		var b strings.Builder
-		for _, wt := range wts {
-			fmt.Fprintf(&b, "- %s (%s) %s\n", wt.Name, wt.Branch, wt.Path)
-		}
-		m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Worktrees", Body: strings.TrimSpace(b.String()), CreatedAt: time.Now()})
-		return nil
+		return m.openWorktreePicker()
 	}
 	if text == "/doctor" {
 		if custom, ok := m.customCommands["/doctor"]; ok {
@@ -2709,7 +2807,7 @@ func (m *conversationTUI) renderBottom(emergency, standard bool) []string {
 		State: m.state, StatusText: terminalText(m.errorText), Model: terminalText(m.startParams.Model), Workspace: terminalText(m.workspace),
 		ContextTokensUsed: m.estimatedContextTokens(), ContextTokensLimit: m.startParams.MaxContextTokens, PlanMode: m.planMode,
 		ReasoningEffort: m.reasoningEffort, CostUSD: m.estimatedCostUSD, TokensPerSec: m.tokensPerSec,
-		Todos: m.ui.Todos,
+		Todos: m.ui.Todos, Statusline: &m.statuslineConfig,
 	})
 }
 
@@ -3026,6 +3124,8 @@ func (m *conversationTUI) submit(prompt string, mode persistence.SubmissionMode)
 		m.pendingStart = append(m.pendingStart, pendingStartSubmission{prompt: prompt, mode: mode})
 		return m.submitNextPendingStart()
 	}
+	pastedCopy := append([]protocol.ImageAttachment(nil), m.pastedImages...)
+	pastedNames := append([]string(nil), m.ui.Composer.AttachedImages...)
 	images, attachedNames := m.collectSubmitImages(prompt)
 	if len(attachedNames) > 0 {
 		m.noticeText = "Attached image: " + strings.Join(attachedNames, ", ")
@@ -3044,7 +3144,14 @@ func (m *conversationTUI) submit(prompt string, mode persistence.SubmissionMode)
 	}
 	return func() tea.Msg {
 		result, err := m.client.SubmitConversation(params)
-		return conversationSubmittedMsg{result: result, prompt: prompt, mode: mode, err: err}
+		return conversationSubmittedMsg{
+			result:       result,
+			prompt:       prompt,
+			mode:         mode,
+			pastedImages: pastedCopy,
+			pastedNames:  pastedNames,
+			err:          err,
+		}
 	}
 }
 
@@ -3378,6 +3485,11 @@ func (m *conversationTUI) loadSync(result *protocol.ConversationSyncResult) {
 		m.errorText = ""
 	}
 	m.setPendingApprovals(result.PendingApprovals)
+	if len(result.PendingAskUsers) > 0 && m.pendingAskUser == nil {
+		req := result.PendingAskUsers[0]
+		m.pendingAskUser = &req
+		m.ui.OpenAskUserModal(req.Question, req.Options, req.MultiSelect)
+	}
 	m.lastSequence = result.EventWatermark
 	restoredBlocks := make([]TranscriptBlock, 0, len(result.Transcript))
 	m.queued, m.steers = nil, nil
@@ -3622,7 +3734,7 @@ func (m *conversationTUI) viewportOverhead() int {
 			return 1
 		}
 		modalHeight := min(max(2, height/2), max(2, height))
-		return lipgloss.Height(m.ui.ApprovalView(modalHeight))
+		return min(height, lipgloss.Height(m.ui.ApprovalView(modalHeight))+footerHeight)
 	}
 	overhead += composerHeight
 	if len(m.ui.Todos) > 0 && !emergency && height >= 5 && width >= 20 {
@@ -3636,9 +3748,6 @@ func (m *conversationTUI) viewportOverhead() int {
 		overhead++
 	}
 	if len(m.queued)+len(m.steers)+len(m.pendingStart) > 0 {
-		overhead++
-	}
-	if m.errorText != "" {
 		overhead++
 	}
 	return overhead
@@ -3724,6 +3833,8 @@ func tuiEventFromProtocol(msg protocol.SessionEventNotification) (tui.Event, boo
 		event.Kind, event.Text = tui.EventAssistantDelta, msg.Content
 	case string(agent.EventToolCall):
 		event.Kind, event.Activity = tui.EventActivityStarted, activityFromEvent(msg.Data, msg.TurnID)
+	case string(agent.EventToolArgDelta):
+		event.Kind, event.Activity, event.Text = tui.EventToolArgDelta, activityFromEvent(msg.Data, msg.TurnID), msg.Content
 	case string(agent.EventToolResult):
 		event.Kind, event.Activity, event.Text = tui.EventActivityCompleted, activityFromEvent(msg.Data, msg.TurnID), msg.Content
 		if msg.Data != nil {

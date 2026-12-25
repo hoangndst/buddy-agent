@@ -178,6 +178,9 @@ func createEventNotification(sessionID string, eventID uint64, evt agent.Event, 
 	toolName := truncateForEvent(evt.ToolName, maxNotificationFieldBytes)
 	toolCallID := truncateForEvent(evt.ToolCallID, maxNotificationFieldBytes)
 	content := evt.Content
+	if content == "" && evt.Type == agent.EventToolArgDelta && evt.ToolArgs != "" {
+		content = evt.ToolArgs
+	}
 	if content == "" && evt.ToolResult != "" {
 		if len(evt.ToolResult) > 1024 {
 			content = evt.ToolResult[:utf8SafePrefix(evt.ToolResult, 1024)] + "..."

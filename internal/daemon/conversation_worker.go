@@ -1937,7 +1937,11 @@ func (w *ConversationWorker) SetConfig(params protocol.ConversationSetConfigPara
 				newProv = p
 				swappedProvider = true
 			}
-			engine.SetModelProvider(newProv, model)
+			if swappedProvider {
+				engine.SetModelProviderWithConfig(newProv, model, targetAPI, baseURL)
+			} else {
+				engine.SetModelProvider(newProv, model)
+			}
 			if store != nil {
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 				defer cancel()
