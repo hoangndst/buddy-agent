@@ -36,6 +36,11 @@ type Footer struct {
 	CostUSD                    float64
 	TokensPerSec               float64
 	Todos                      []TodoItem
+	SearchBar                  string
+	ReverseSearchBar           string
+	ImageChips                 string
+	ScrollPill                 string
+	VimMode                    string
 }
 
 // RenderFooter lays out status, approvals, completions, and the composer.
@@ -53,6 +58,9 @@ func RenderFooter(f Footer) []string {
 			rows = append(rows, f.Error)
 		}
 		return fitFooterRows(rows, f.Height)
+	}
+	if f.ScrollPill != "" {
+		rows = append(rows, renderScrollPill(f.ScrollPill, f.Width))
 	}
 	if f.Queued+f.Steering > 0 {
 		queueStatus := fmt.Sprintf("%d queued · %d steering", f.Queued, f.Steering)
@@ -90,11 +98,21 @@ func RenderFooter(f Footer) []string {
 		case "completed":
 			status = "◆ " + toolSucceeded.Render("Done")
 		default:
-			status = f.StatusText
+			if f.Error == "" || f.StatusText != f.Error {
+				status = f.StatusText
+			}
 		}
 		if status != "" {
 			rows = append(rows, ansi.Truncate(status, f.Width, "…"), "")
 		}
+	}
+	if f.ImageChips != "" {
+		rows = append(rows, ansi.Truncate(f.ImageChips, max(1, f.Width), "…"))
+	}
+	if f.SearchBar != "" {
+		rows = append(rows, ansi.Truncate(f.SearchBar, max(1, f.Width), "…"))
+	} else if f.ReverseSearchBar != "" {
+		rows = append(rows, ansi.Truncate(f.ReverseSearchBar, max(1, f.Width), "…"))
 	}
 	input := f.Composer
 	if f.Width >= 4 {
@@ -147,6 +165,14 @@ func statusLine(f Footer) string {
 	sep := mutedStyle.Render(" · ")
 	var extras []string
 	extraWidth := 0
+	if vm := strings.TrimSpace(f.VimMode); vm != "" {
+		vmColor := pairColor(t.Info)
+		if vm == "NORMAL" {
+			vmColor = pairColor(t.ToolRunning)
+		}
+		extras = append(extras, lipgloss.NewStyle().Bold(true).Foreground(vmColor).Render(vm))
+		extraWidth += 3 + ansi.StringWidth(vm)
+	}
 	if f.PlanMode {
 		extras = append(extras, lipgloss.NewStyle().Bold(true).Foreground(pairColor(t.DiffHunk)).Render("plan"))
 		extraWidth += 3 + ansi.StringWidth("plan")
@@ -238,6 +264,23 @@ func renderCompactTodos(items []TodoItem, width int) []string {
 		rows = append(rows, mutedStyle.Render(ansi.Truncate(fmt.Sprintf("  … +%d more", len(items)-maxVisible), width, "…")))
 	}
 	return rows
+}
+
+// ScrollPillText is the floating scroll-to-bottom indicator label.
+const ScrollPillText = "↓ New output · End to jump"
+
+func renderScrollPill(text string, width int) string {
+	t := currentTheme()
+	if os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
+		return ansi.Truncate(text, max(1, width), "…")
+	}
+	pill := lipgloss.NewStyle().
+		Bold(true).
+		Foreground(pairColor(t.AccentText)).
+		Background(pairColor(t.Accent)).
+		Padding(0, 1).
+		Render(text)
+	return ansi.Truncate(pill, max(1, width), "…")
 }
 
 // renderShimmer adds a small moving highlight to the active status label.

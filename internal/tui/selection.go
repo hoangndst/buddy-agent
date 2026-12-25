@@ -213,7 +213,7 @@ func (m *Model) transcriptBodyRow(screenRow int) (int, bool) {
 }
 
 func (m *Model) transcriptBody() (int, int, []string) {
-	if m.HasPicker() || m.HasPendingApproval() {
+	if m.HasPicker() || m.HasPendingApproval() || m.HasHelpModal() || m.HasAskUserModal() {
 		return 0, 0, nil
 	}
 	if m.HasInspection() {

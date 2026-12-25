@@ -49,6 +49,64 @@ type Model struct {
 	priorTheme             string
 	pendingChord           string
 	selection              transcriptSelection
+	hasUnreadBelow         bool
+	keybindings            map[string]string
+}
+
+// SetKeybindings installs custom keybinding overrides keyed by action name.
+func (m *Model) SetKeybindings(bindings map[string]string) {
+	if len(bindings) == 0 {
+		m.keybindings = nil
+		return
+	}
+	copied := make(map[string]string, len(bindings))
+	for k, v := range bindings {
+		name := strings.ToLower(strings.TrimSpace(k))
+		key := strings.ToLower(strings.TrimSpace(v))
+		if name != "" && key != "" {
+			copied[name] = key
+		}
+	}
+	m.keybindings = copied
+}
+
+func (m *Model) bindingFor(action, defaultKey string) string {
+	if m.keybindings != nil {
+		if v, ok := m.keybindings[action]; ok && v != "" {
+			return v
+		}
+	}
+	return defaultKey
+}
+
+func (m *Model) keyMatches(msg tea.KeyPressMsg, action, defaultKey string) bool {
+	return strings.ToLower(msg.String()) == m.bindingFor(action, defaultKey)
+}
+
+// IsTranscriptSearching reports whether the in-transcript search bar is active.
+func (m *Model) IsTranscriptSearching() bool { return m.SearchActive }
+
+// HasActiveOverlay reports whether a modal or search overlay currently owns Esc/focus.
+func (m *Model) HasActiveOverlay() bool {
+	return m.HasHelpModal() ||
+		m.HasAskUserModal() ||
+		m.IsTranscriptSearching() ||
+		(m.Composer != nil && m.Composer.ReverseSearchActive)
+}
+
+// HasUnreadBelow reports whether new output arrived while scrolled up.
+func (m *Model) HasUnreadBelow() bool { return m.hasUnreadBelow }
+
+func (m *Model) markUnreadIfScrolled() {
+	if m.Transcript.ScrollOffset > 0 {
+		m.hasUnreadBelow = true
+	}
+}
+
+func (m *Model) clearUnreadIfAtBottom() {
+	if m.Transcript.ScrollOffset == 0 {
+		m.hasUnreadBelow = false
+	}
 }
 
 // NewModel creates conversation presentation state for one terminal session.
@@ -113,6 +171,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.Transcript.ScrollOffset += 3
 		case tea.MouseWheelDown:
 			m.Transcript.ScrollOffset = max(0, m.Transcript.ScrollOffset-3)
+			m.clearUnreadIfAtBottom()
 		}
 	case FlushMsg:
 		m.clearTranscriptSelectionIfIdle()
@@ -149,6 +208,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.HasPicker() {
 			filtered := filterChoices(m.Choices, m.PickerFilter)
+			emitPickerAction := func(kind ActionKind) tea.Cmd {
+				if len(filtered) == 0 {
+					return nil
+				}
+				idx := min(max(0, m.PickerCursor), len(filtered)-1)
+				return EmitAction(Action{Kind: kind, PickerKind: m.Picker, PickerGeneration: m.PickerGen, ChoiceID: filtered[idx].ID})
+			}
 			switch msg.String() {
 			case "up":
 				m.PickerCursor = max(0, m.PickerCursor-1)
@@ -158,6 +224,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.previewThemeChoice(filtered)
 			case "k":
 				if m.PickerFilter == "" {
+					if m.Picker == PickerBGJobs {
+						return m, emitPickerAction(ActionKillBGJob)
+					}
 					m.PickerCursor = max(0, m.PickerCursor-1)
 					m.previewThemeChoice(filtered)
 					return m, nil
@@ -174,7 +243,43 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.PickerFilter += "j"
 				m.PickerCursor = 0
 				m.previewThemeChoice(filterChoices(m.Choices, m.PickerFilter))
+			case "x":
+				if m.PickerFilter == "" {
+					switch m.Picker {
+					case PickerBGJobs:
+						return m, emitPickerAction(ActionKillBGJob)
+					case PickerPermissions:
+						return m, emitPickerAction(ActionDeletePermissionRule)
+					}
+				}
+				m.PickerFilter += "x"
+				m.PickerCursor = 0
+				m.previewThemeChoice(filterChoices(m.Choices, m.PickerFilter))
+			case "d":
+				if m.PickerFilter == "" && m.Picker == PickerPermissions {
+					return m, emitPickerAction(ActionDeletePermissionRule)
+				}
+				m.PickerFilter += "d"
+				m.PickerCursor = 0
+				m.previewThemeChoice(filterChoices(m.Choices, m.PickerFilter))
+			case "t":
+				if m.PickerFilter == "" && m.Picker == PickerHooks {
+					return m, emitPickerAction(ActionToggleHookTrust)
+				}
+				m.PickerFilter += "t"
+				m.PickerCursor = 0
+				m.previewThemeChoice(filterChoices(m.Choices, m.PickerFilter))
+			case "r":
+				if m.PickerFilter == "" && m.Picker == PickerMCP {
+					return m, emitPickerAction(ActionReconnectMCP)
+				}
+				m.PickerFilter += "r"
+				m.PickerCursor = 0
+				m.previewThemeChoice(filterChoices(m.Choices, m.PickerFilter))
 			case "backspace":
+				if m.PickerFilter == "" && m.Picker == PickerPermissions {
+					return m, emitPickerAction(ActionDeletePermissionRule)
+				}
 				if r := []rune(m.PickerFilter); len(r) > 0 {
 					m.PickerFilter = string(r[:len(r)-1])
 					m.PickerCursor = 0
@@ -199,7 +304,16 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					picker := m.Picker
 					generation := m.PickerGen
 					m.priorTheme = ""
-					return m, EmitAction(Action{Kind: ActionSelectChoice, PickerKind: picker, PickerGeneration: generation, ChoiceID: choiceID})
+					kind := ActionSelectChoice
+					switch picker {
+					case PickerBGJobs:
+						kind = ActionKillBGJob
+					case PickerHooks:
+						kind = ActionToggleHookTrust
+					case PickerMCP:
+						kind = ActionReconnectMCP
+					}
+					return m, EmitAction(Action{Kind: kind, PickerKind: picker, PickerGeneration: generation, ChoiceID: choiceID})
 				}
 			default:
 				if msg.Text != "" && msg.Mod == 0 {
@@ -220,22 +334,28 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.Composer.HandleReverseSearchKey(msg, m.Width, m.Height)
 			return m, nil
 		}
-		if msg.String() == "shift+tab" {
+		if m.keyMatches(msg, "cycle_mode", "shift+tab") {
 			return m, EmitAction(Action{Kind: ActionCycleMode})
+		}
+		if editorBind := m.bindingFor("open_editor", "ctrl+x ctrl+e"); editorBind != "ctrl+x ctrl+e" && strings.ToLower(msg.String()) == editorBind {
+			return m, EmitAction(Action{Kind: ActionOpenEditor})
 		}
 		if msg.String() == "ctrl+x" {
 			m.pendingChord = "ctrl+x"
 			return m, nil
 		}
-		if msg.String() == "ctrl+f" {
+		if m.keyMatches(msg, "transcript_search", "ctrl+f") {
 			m.SearchActive = true
 			m.SearchQuery = ""
 			m.SearchMatchIndex = 0
 			return m, nil
 		}
-		if msg.String() == "ctrl+r" && m.Composer != nil {
+		if m.keyMatches(msg, "reverse_search", "ctrl+r") && m.Composer != nil {
 			m.Composer.StartReverseSearch()
 			return m, nil
+		}
+		if m.keyMatches(msg, "paste_image", "ctrl+v") {
+			return m, EmitAction(Action{Kind: ActionPasteImage})
 		}
 		if msg.String() == "alt+up" {
 			m.Transcript.JumpToTurn(-1, m.transcriptViewportHeight(), m.Width)
@@ -243,23 +363,24 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.String() == "alt+down" {
 			m.Transcript.JumpToTurn(1, m.transcriptViewportHeight(), m.Width)
+			m.clearUnreadIfAtBottom()
 			return m, nil
 		}
-		if (msg.String() == "alt+q" || (msg.String() == "ctrl+e" && m.Composer.Editor.Value() == "")) && m.HasQueuedPrompts {
+		if (m.keyMatches(msg, "open_queued", "alt+q") || (msg.String() == "ctrl+e" && m.Composer.Editor.Value() == "")) && m.HasQueuedPrompts {
 			return m, EmitAction(Action{Kind: ActionOpenQueuedPicker})
 		}
-		if msg.String() == "ctrl+g" {
+		if m.keyMatches(msg, "open_sessions", "ctrl+g") {
 			return m, EmitAction(Action{Kind: ActionOpenSessions})
 		}
-		if msg.String() == "ctrl+t" {
+		if m.keyMatches(msg, "toggle_reasoning", "ctrl+t") {
 			m.toggleReasoningBlocks()
 			return m, nil
 		}
-		if msg.String() == "ctrl+o" {
+		if m.keyMatches(msg, "toggle_activity", "ctrl+o") {
 			m.toggleActivityGroups()
 			return m, nil
 		}
-		if msg.String() == "?" && m.Composer != nil && m.Composer.Editor.Value() == "" && !m.TranscriptFocused {
+		if m.keyMatches(msg, "open_help", "?") && m.Composer != nil && m.Composer.Editor.Value() == "" && !m.TranscriptFocused && m.Composer.VimInsertMode() {
 			m.OpenHelpModal()
 			return m, nil
 		}
@@ -296,9 +417,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.Transcript.ScrollOffset += max(1, m.Height/2)
 			case "pgdown":
 				m.Transcript.ScrollOffset = max(0, m.Transcript.ScrollOffset-max(1, m.Height/2))
+				m.clearUnreadIfAtBottom()
 			case "end":
 				m.Transcript.ScrollOffset = 0
+				m.hasUnreadBelow = false
 			}
+			return m, nil
+		}
+		if m.Composer != nil && m.Composer.VimMode() && m.Composer.handleVimKey(msg, m.Width, m.Height) {
 			return m, nil
 		}
 		if m.Composer.CompletionKind() != "" {
@@ -353,25 +479,26 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 		}
-		switch msg.String() {
-		case "tab":
-			if (m.IsRunning || m.State == "running") && m.Composer.CompletionKind() == "" {
-				prompt := m.Composer.Submit()
-				m.Composer.Resize(m.Width, m.Height)
-				if prompt != "" {
-					return m, EmitAction(Action{Kind: ActionQueuePrompt, Prompt: prompt})
-				}
-				return m, nil
+		if m.keyMatches(msg, "queue_prompt", "tab") && (m.IsRunning || m.State == "running") && m.Composer.CompletionKind() == "" {
+			prompt := m.Composer.Submit()
+			m.Composer.Resize(m.Width, m.Height)
+			if prompt != "" {
+				return m, EmitAction(Action{Kind: ActionQueuePrompt, Prompt: prompt})
 			}
+			return m, nil
+		}
+		switch msg.String() {
 		case "pgup":
 			m.Transcript.ScrollOffset += max(1, m.Height/2)
 			return m, nil
 		case "pgdown":
 			m.Transcript.ScrollOffset = max(0, m.Transcript.ScrollOffset-max(1, m.Height/2))
+			m.clearUnreadIfAtBottom()
 			return m, nil
 		case "end":
 			if m.Composer.Editor.Value() == "" {
 				m.Transcript.ScrollOffset = 0
+				m.hasUnreadBelow = false
 				return m, nil
 			}
 		case "enter":
@@ -423,6 +550,26 @@ func (m *Model) View() tea.View {
 				body = m.renderTranscriptSelection(m.InspectionView(available))
 			}
 		} else if content.Body == nil {
+			var extras []string
+			if m.hasUnreadBelow && m.Transcript.ScrollOffset > 0 {
+				extras = append(extras, renderScrollPill(ScrollPillText, m.Width))
+			}
+			if m.Composer != nil {
+				if chips := m.Composer.ImageChipsView(); chips != "" {
+					extras = append(extras, chips)
+				}
+			}
+			if m.SearchActive {
+				extras = append(extras, m.TranscriptSearchView())
+			} else if m.Composer != nil && m.Composer.ReverseSearchActive {
+				extras = append(extras, m.Composer.ReverseSearchView())
+			}
+			if len(extras) > 0 {
+				combined := make([]string, 0, len(extras)+len(footer))
+				combined = append(combined, extras...)
+				combined = append(combined, footer...)
+				footer = combined
+			}
 			available := max(0, m.Height-len(content.Header)-len(footer))
 			if len(m.Transcript.Blocks) == 0 && m.streamingText == "" {
 				if m.State != "running" {
@@ -454,12 +601,17 @@ func (m *Model) View() tea.View {
 	}
 	body := m.renderTranscriptSelection(m.transcriptLines(max(0, m.Height-2)))
 	var footer []string
+	if m.hasUnreadBelow && m.Transcript.ScrollOffset > 0 {
+		footer = append(footer, renderScrollPill(ScrollPillText, m.Width))
+	}
 	if m.SearchActive {
-		footer = []string{m.TranscriptSearchView()}
+		footer = append(footer, m.TranscriptSearchView())
 	} else if m.Composer != nil && m.Composer.ReverseSearchActive {
-		footer = []string{m.Composer.ReverseSearchView()}
-	} else if chips := m.Composer.ImageChipsView(); chips != "" {
-		footer = []string{chips}
+		footer = append(footer, m.Composer.ReverseSearchView())
+	} else if m.Composer != nil {
+		if chips := m.Composer.ImageChipsView(); chips != "" {
+			footer = append(footer, chips)
+		}
 	}
 	return RenderScreen(Screen{
 		Width: m.Width, Height: m.Height,
@@ -496,7 +648,7 @@ func (m *Model) HasInspection() bool { return m.inspection.Kind != InspectionNon
 
 // HyperlinkAt resolves a screen coordinate to a visible Markdown link.
 func (m *Model) HyperlinkAt(row, column int) string {
-	if m.HasPicker() || m.HasInspection() || m.HasPendingApproval() || m.screenContent == nil || m.screenContent.Body != nil {
+	if m.HasPicker() || m.HasInspection() || m.HasPendingApproval() || m.HasHelpModal() || m.HasAskUserModal() || m.screenContent == nil || m.screenContent.Body != nil {
 		return ""
 	}
 	headerRows, footerRows := len(m.screenContent.Header), len(m.screenContent.Footer)
@@ -721,6 +873,8 @@ func (m *Model) PickerView(height int) []string {
 		label = "Hooks"
 	case PickerRewindMode:
 		label = "Rewind mode"
+	case PickerBGJobs:
+		label = "Background jobs"
 	}
 	filtered := filterChoices(m.Choices, m.PickerFilter)
 	return RenderChoiceList(ChoiceList{
@@ -843,6 +997,7 @@ func (m *Model) reduce(event Event) tea.Cmd {
 			}
 		}
 		m.Transcript.Replace(mergeLiveGroups(event.Blocks))
+		m.hasUnreadBelow = false
 	case EventApprovalSnapshot:
 		m.setApprovals(event.Approvals)
 	case EventApprovalPending:
@@ -920,6 +1075,7 @@ func (m *Model) reduce(event Event) tea.Cmd {
 			m.Transcript.Append(block, m.Width)
 			m.activeBlockID = block.ID
 		}
+		m.markUnreadIfScrolled()
 		if !m.tickerActive {
 			m.tickerActive = true
 			return tea.Tick(33*time.Millisecond, func(time.Time) tea.Msg { return FlushMsg{} })
@@ -943,6 +1099,7 @@ func (m *Model) reduce(event Event) tea.Cmd {
 		} else if content != "" {
 			m.Transcript.Append(TranscriptBlock{ID: m.newBlockID(), TurnID: event.TurnID, Kind: BlockAssistantMessage, Role: "assistant", Header: "Buddy", Body: content, CreatedAt: at, Activity: event.Activity}, m.Width)
 		}
+		m.markUnreadIfScrolled()
 	case EventReasoningDelta:
 		if event.Text == "" {
 			return nil
@@ -962,6 +1119,7 @@ func (m *Model) reduce(event Event) tea.Cmd {
 			m.Transcript.Append(block, m.Width)
 			m.activeReasoningBlockID = block.ID
 		}
+		m.markUnreadIfScrolled()
 		if !m.tickerActive {
 			m.tickerActive = true
 			return tea.Tick(33*time.Millisecond, func(time.Time) tea.Msg { return FlushMsg{} })
@@ -1044,6 +1202,7 @@ func (m *Model) reduce(event Event) tea.Cmd {
 			}
 		}
 		m.Transcript.Append(block, m.Width)
+		m.markUnreadIfScrolled()
 	case EventActivityCompleted:
 		if event.Activity == nil {
 			return nil
@@ -1111,6 +1270,7 @@ func (m *Model) reduce(event Event) tea.Cmd {
 		m.foldFinishedTurn(event.TurnID, at, true)
 	case EventCompactionStatus:
 		m.Transcript.Append(TranscriptBlock{ID: m.newBlockID(), TurnID: event.TurnID, Kind: BlockSystemStatus, Role: "system", Header: "System", Body: event.Text, CreatedAt: at}, m.Width)
+		m.markUnreadIfScrolled()
 	}
 	return nil
 }

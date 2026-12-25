@@ -46,6 +46,10 @@ type Composer struct {
 	completionCursor int
 	completionStart  int
 	completionEnd    int
+
+	vimMode    bool
+	vimInsert  bool
+	vimPending string
 }
 
 // NewComposer creates a focused composer with the supplied history store.
