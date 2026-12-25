@@ -18,10 +18,11 @@ import (
 // ClientManager coordinates MCP server lifecycles, startup handshakes,
 // thread-safe tool execution, and dual-phase process group termination.
 type ClientManager struct {
-	mu            sync.RWMutex
-	cfg           *Config
-	baseEnv       []string
-	client        *mcp.Client
+	mu             sync.RWMutex
+	cfg            *Config
+	baseEnv        []string
+	oauthTokenPath string
+	client         *mcp.Client
 	sessions      map[string]*mcp.ClientSession
 	states        map[string]ServerState
 	supervisors   map[string]subprocess.Supervisor
@@ -57,6 +58,26 @@ func NewClientManager(cfg *Config, baseEnv ...[]string) *ClientManager {
 		stderrBuffers: make(map[string]*RollingBuffer),
 		tools:         make([]tools.Tool, 0),
 	}
+}
+
+// SetOAuthTokenPath overrides the path used to load and persist MCP OAuth tokens.
+func (m *ClientManager) SetOAuthTokenPath(path string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.oauthTokenPath = path
+}
+
+func (m *ClientManager) effectiveOAuthTokenPath() string {
+	m.mu.RLock()
+	p := m.oauthTokenPath
+	m.mu.RUnlock()
+	if p != "" {
+		return p
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return OAuthTokenPath(home)
+	}
+	return ""
 }
 
 // BaseEnv returns a copy of the base environment configured for stdio MCP subprocesses.
@@ -188,7 +209,7 @@ func (m *ClientManager) StartAll(ctx context.Context) map[string]error {
 				sup = stdioTransport.Supervisor()
 				stderrBuf = stdioTransport.StderrBuffer()
 			} else {
-				transport, prepErr = newStreamableTransport(cfg)
+				transport, prepErr = newStreamableTransportWithOAuth(srvName, cfg, m.effectiveOAuthTokenPath())
 				if prepErr != nil {
 					errMu.Lock()
 					errMap[srvName] = prepErr
