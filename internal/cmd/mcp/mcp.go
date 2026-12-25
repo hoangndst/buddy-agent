@@ -22,6 +22,7 @@ operating via local stdio subprocesses or remote Server-Sent Events (SSE).`,
 	mcpCmd.AddCommand(NewCmdList(f))
 	mcpCmd.AddCommand(NewCmdAdd(f))
 	mcpCmd.AddCommand(NewCmdRemove(f))
+	mcpCmd.AddCommand(NewCmdLogin(f))
 	mcpCmd.AddCommand(newTrustCommand(f, true))
 	mcpCmd.AddCommand(newTrustCommand(f, false))
 

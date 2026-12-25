@@ -34,9 +34,12 @@ type Config struct {
 	DBPath           string
 	Debug            bool
 	IsLocal          bool
+	Profiles         map[string]ModelProfile
+	Keybindings      map[string]string
 }
 
 // Load loads configuration from environment variables, optionally reading from .env if present.
+// Precedence: env vars > project .buddy/config.json > global ~/.buddy/config.json > defaults.
 func Load() (*Config, error) {
 	_ = godotenv.Load()
 
@@ -44,6 +47,19 @@ func Load() (*Config, error) {
 	absWorkspace, err := filepath.Abs(workspace)
 	if err != nil {
 		absWorkspace = workspace
+	}
+
+	userHome, _ := os.UserHomeDir()
+	fileCfg, err := LoadFileConfig(absWorkspace, userHome)
+	if err != nil {
+		return nil, err
+	}
+	if profileName := strings.TrimSpace(os.Getenv("BUDDY_PROFILE")); profileName != "" {
+		fileCfg.ApplyProfile(profileName)
+	}
+	keybindings, err := LoadKeybindings(userHome)
+	if err != nil {
+		return nil, err
 	}
 
 	rawSteps := strings.TrimSpace(os.Getenv("BUDDY_MAX_STEPS"))
@@ -60,9 +76,17 @@ func Load() (*Config, error) {
 		maxOutputChars = 10000
 	}
 
-	model := getEnv("BUDDY_MODEL", "qwen2.5-coder:7b")
+	defaultModel := "qwen2.5-coder:7b"
+	if fileCfg.Model != "" {
+		defaultModel = fileCfg.Model
+	}
+	model := getEnv("BUDDY_MODEL", defaultModel)
 
-	apiType := strings.ToLower(strings.TrimSpace(getEnv("BUDDY_API_TYPE", "auto")))
+	defaultAPIType := "auto"
+	if fileCfg.APIType != "" {
+		defaultAPIType = fileCfg.APIType
+	}
+	apiType := strings.ToLower(strings.TrimSpace(getEnv("BUDDY_API_TYPE", defaultAPIType)))
 	switch apiType {
 	case "auto", "chat", "responses", "openai", "anthropic", "gemini":
 	default:
@@ -100,6 +124,9 @@ func Load() (*Config, error) {
 	case "gemini":
 		defaultBaseURL = "https://generativelanguage.googleapis.com"
 	}
+	if fileCfg.BaseURL != "" {
+		defaultBaseURL = fileCfg.BaseURL
+	}
 	baseURL := getEnv("BUDDY_BASE_URL", getEnv("OPENAI_BASE_URL", defaultBaseURL))
 
 	apiKey := explicitBuddyKey
@@ -107,7 +134,8 @@ func Load() (*Config, error) {
 		apiKey = defaultAPIKey
 	}
 
-	reasoningEffort := strings.ToLower(strings.TrimSpace(getEnv("BUDDY_REASONING_EFFORT", "")))
+	defaultEffort := fileCfg.ReasoningEffort
+	reasoningEffort := strings.ToLower(strings.TrimSpace(getEnv("BUDDY_REASONING_EFFORT", defaultEffort)))
 	switch reasoningEffort {
 	case "none", "low", "medium", "high":
 	default:
@@ -115,6 +143,9 @@ func Load() (*Config, error) {
 	}
 
 	maxContextTokens := resolveContextCeiling(os.Getenv("BUDDY_MAX_CONTEXT_TOKENS"), baseURL)
+	if strings.TrimSpace(os.Getenv("BUDDY_MAX_CONTEXT_TOKENS")) == "" && fileCfg.MaxContextTokens > 0 {
+		maxContextTokens = fileCfg.MaxContextTokens
+	}
 
 	workingTailSize, err := strconv.Atoi(getEnv("BUDDY_WORKING_TAIL_SIZE", "5"))
 	if err != nil || workingTailSize <= 0 {
@@ -140,6 +171,8 @@ func Load() (*Config, error) {
 		DBPath:           dbPath,
 		Debug:            debug,
 		IsLocal:          isLocal,
+		Profiles:         fileCfg.Profiles,
+		Keybindings:      keybindings,
 	}, nil
 }
 
