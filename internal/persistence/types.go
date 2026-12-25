@@ -289,6 +289,27 @@ type Store interface {
 	SaveSnapshot(ctx context.Context, snapshot *SnapshotRecord) error
 	GetLatestSnapshot(ctx context.Context, sessionID string) (*SnapshotRecord, error)
 	GetSnapshotThroughRevision(ctx context.Context, conversationID string, revision int64) (*SnapshotRecord, error)
+
+	// Search
+	SearchTurns(ctx context.Context, query string, limit int) ([]SearchResult, error)
+}
+
+// SearchResult captures a single FTS5 match across recorded turns.
+type SearchResult struct {
+	SessionID      string    `json:"session_id"`
+	ConversationID string    `json:"conversation_id,omitempty"`
+	StepNumber     int       `json:"step_number"`
+	Role           string    `json:"role"`
+	Snippet        string    `json:"snippet"`
+	CreatedAt      time.Time `json:"created_at"`
+	Rank           float64   `json:"rank"`
+}
+
+// CrossWorkspaceSearchResult wraps a SearchResult with its originating workspace metadata.
+type CrossWorkspaceSearchResult struct {
+	SearchResult
+	WorkspacePath string `json:"workspace_path"`
+	DatabasePath  string `json:"database_path"`
 }
 
 // AmbiguousIDError provides detailed candidate matches when a prefix query collides.

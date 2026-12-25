@@ -397,6 +397,72 @@ func (s *SQLiteStore) Migrate(ctx context.Context) error {
 		}
 	}
 
+	if currentVersion < 7 {
+		migration007 := `
+		CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(
+			session_id UNINDEXED,
+			conversation_id UNINDEXED,
+			role UNINDEXED,
+			content,
+			tokenize='unicode61'
+		);
+
+		CREATE TRIGGER IF NOT EXISTS trg_turns_fts_insert
+		AFTER INSERT ON turns
+		BEGIN
+			INSERT INTO turns_fts(rowid, session_id, conversation_id, role, content)
+			VALUES (
+				NEW.rowid,
+				NEW.session_id,
+				COALESCE((SELECT id FROM sessions WHERE id = NEW.session_id AND interaction_kind = 'conversation'), ''),
+				NEW.role,
+				NEW.content
+			);
+		END;
+
+		CREATE TRIGGER IF NOT EXISTS trg_turns_fts_delete
+		AFTER DELETE ON turns
+		BEGIN
+			DELETE FROM turns_fts WHERE rowid = OLD.rowid;
+		END;
+
+		CREATE TRIGGER IF NOT EXISTS trg_turns_fts_update
+		AFTER UPDATE ON turns
+		BEGIN
+			DELETE FROM turns_fts WHERE rowid = OLD.rowid;
+			INSERT INTO turns_fts(rowid, session_id, conversation_id, role, content)
+			VALUES (
+				NEW.rowid,
+				NEW.session_id,
+				COALESCE((SELECT id FROM sessions WHERE id = NEW.session_id AND interaction_kind = 'conversation'), ''),
+				NEW.role,
+				NEW.content
+			);
+		END;
+
+		DELETE FROM turns_fts;
+		INSERT INTO turns_fts(rowid, session_id, conversation_id, role, content)
+		SELECT t.rowid, t.session_id, COALESCE(s.id, ''), t.role, t.content
+		FROM turns t
+		LEFT JOIN sessions s ON s.id = t.session_id AND s.interaction_kind = 'conversation';
+		`
+
+		tx, err := s.writerDB.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin migration 007: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		if _, err := tx.ExecContext(ctx, migration007); err != nil {
+			return fmt.Errorf("apply migration 007: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit migration 007: %w", err)
+		}
+		if _, err := s.writerDB.ExecContext(ctx, "PRAGMA user_version = 7;"); err != nil {
+			return fmt.Errorf("bump PRAGMA user_version to 7: %w", err)
+		}
+	}
+
 	return nil
 }
 
@@ -1995,4 +2061,111 @@ func derefString(s *string) string {
 		return ""
 	}
 	return *s
+}
+
+const (
+	defaultSearchLimit = 20
+	maxSearchLimit     = 100
+)
+
+// SearchTurns performs an FTS5 full-text search over recorded turns ordered by BM25 rank.
+// Invalid FTS5 query syntax gracefully falls back to a quoted literal search rather than
+// returning a SQL error.
+func (s *SQLiteStore) SearchTurns(ctx context.Context, query string, limit int) ([]SearchResult, error) {
+	return searchTurnsWithQuery(ctx, s.readerDB, query, limit)
+}
+
+func searchTurnsWithQuery(ctx context.Context, db *sql.DB, query string, limit int) ([]SearchResult, error) {
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = defaultSearchLimit
+	}
+	if limit > maxSearchLimit {
+		limit = maxSearchLimit
+	}
+
+	results, err := runFTSQuery(ctx, db, trimmed, limit)
+	if err == nil {
+		return results, nil
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+
+	quoted := quoteFTS5Query(trimmed)
+	if quoted == "" {
+		return nil, nil
+	}
+	results, err = runFTSQuery(ctx, db, quoted, limit)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		// Gracefully return empty results if the query still cannot be parsed by FTS5.
+		return nil, nil
+	}
+	return results, nil
+}
+
+func runFTSQuery(ctx context.Context, db *sql.DB, ftsQuery string, limit int) ([]SearchResult, error) {
+	const sqlQuery = `
+	SELECT t.session_id,
+	       turns_fts.conversation_id,
+	       t.step_number,
+	       t.role,
+	       snippet(turns_fts, 3, '[', ']', '...', 24),
+	       t.created_at,
+	       bm25(turns_fts)
+	FROM turns_fts
+	JOIN turns t ON t.rowid = turns_fts.rowid
+	WHERE turns_fts MATCH ?
+	ORDER BY bm25(turns_fts) ASC, t.created_at DESC
+	LIMIT ?;
+	`
+	rows, err := db.QueryContext(ctx, sqlQuery, ftsQuery, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var results []SearchResult
+	for rows.Next() {
+		var r SearchResult
+		if err := rows.Scan(
+			&r.SessionID,
+			&r.ConversationID,
+			&r.StepNumber,
+			&r.Role,
+			&r.Snippet,
+			&r.CreatedAt,
+			&r.Rank,
+		); err != nil {
+			return nil, err
+		}
+		results = append(results, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+func quoteFTS5Query(raw string) string {
+	fields := strings.Fields(raw)
+	if len(fields) == 0 {
+		return ""
+	}
+	quoted := make([]string, 0, len(fields))
+	for _, f := range fields {
+		cleaned := strings.ReplaceAll(f, `"`, "")
+		cleaned = strings.TrimSpace(cleaned)
+		if cleaned == "" {
+			continue
+		}
+		quoted = append(quoted, `"`+cleaned+`"`)
+	}
+	return strings.Join(quoted, " ")
 }
