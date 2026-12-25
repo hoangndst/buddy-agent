@@ -18,17 +18,26 @@ import (
 // Never resolve the isolation boundary through the caller's PATH.
 const bubblewrap = "/usr/bin/bwrap"
 
-// SandboxInstalled reports whether the restricted shell launcher is present.
-func SandboxInstalled() bool {
+func bwrapInstalled() bool {
 	info, err := os.Stat(bubblewrap)
 	return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0111 != 0
 }
 
-// sandboxCommand never starts a host shell. An unavailable namespace, filter,
-// mount or launcher results in an error or a nonzero launcher exit.
+// SandboxInstalled reports whether the restricted shell launcher is present
+// (bubblewrap or Linux Landlock fallback).
+func SandboxInstalled() bool {
+	return bwrapInstalled() || LandlockABI() > 0
+}
+
+// sandboxCommand never starts an unconfined host shell. Bubblewrap is preferred
+// when installed; otherwise Linux Landlock filesystem confinement is used when
+// supported by the kernel.
 func sandboxCommand(ctx context.Context, opts ExecutionOptions) (*exec.Cmd, error) {
-	if !SandboxInstalled() {
-		return nil, fmt.Errorf("sandbox unavailable: %s is required", bubblewrap)
+	if !bwrapInstalled() {
+		if LandlockABI() > 0 {
+			return landlockCommand(ctx, opts)
+		}
+		return nil, fmt.Errorf("sandbox unavailable: %s or Linux Landlock is required", bubblewrap)
 	}
 	if opts.Dir == "" {
 		return nil, fmt.Errorf("sandbox workspace is required")
