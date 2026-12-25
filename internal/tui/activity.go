@@ -45,8 +45,18 @@ func RenderBlock(block TranscriptBlock, blocks []TranscriptBlock, width int, str
 	case BlockToolActivity:
 		icon, elapsed := activityPresentation(block)
 		header := activitySummary(block.Header)
+		pathHint, metric := activityMetric(block)
+		summary := ""
 		if block.Activity != nil && block.Activity.Summary != "" {
-			header += " · " + cleanText(block.Activity.Summary)
+			summary = cleanText(block.Activity.Summary)
+		} else if pathHint != "" && !strings.Contains(header, pathHint) {
+			summary = cleanText(pathHint)
+		}
+		if summary != "" {
+			header += " · " + summary
+		}
+		if metric != "" && !strings.Contains(summary, metric) {
+			header += " · " + metric
 		}
 		statusStyle := toolRunning
 		if block.Completed {
@@ -59,18 +69,7 @@ func RenderBlock(block TranscriptBlock, blocks []TranscriptBlock, width int, str
 		if block.Collapsed || block.Body == "" {
 			content = label
 		} else {
-			body := cleanText(block.Body)
-			isDiff := (block.Activity != nil && isDiffTool(block.Activity.Tool)) || looksLikeUnifiedDiff(body)
-			if isDiff {
-				rawLines := strings.Split(body, "\n")
-				styled := make([]string, len(rawLines))
-				for i, line := range rawLines {
-					styled[i] = styleDiffLine(line, line)
-				}
-				content = label + "\n" + strings.Join(styled, "\n")
-			} else {
-				content = label + "\n" + mutedStyle.Render(body)
-			}
+			content = label + "\n" + renderToolBody(block)
 		}
 		children := childActivities(block.ID, blocks)
 		if len(children) > 0 {
@@ -290,7 +289,12 @@ func activitySummary(header string) string {
 	if header == "bash" {
 		return "shell command"
 	}
-	return strings.Replace(header, "read_file", "read file", 1)
+	replacer := strings.NewReplacer(
+		"read_file", "read file",
+		"list_directory", "list directory",
+		"search_files", "search files",
+	)
+	return replacer.Replace(header)
 }
 
 func childActivities(parentID string, blocks []TranscriptBlock) []TranscriptBlock {

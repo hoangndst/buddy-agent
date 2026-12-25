@@ -268,6 +268,8 @@ var (
 	toolRunning           lipgloss.Style
 	toolSucceeded         lipgloss.Style
 	toolFailed            lipgloss.Style
+	toolDirStyle          lipgloss.Style
+	toolGutterStyle       lipgloss.Style
 	selectedActivityStyle lipgloss.Style
 	thoughtStyle          lipgloss.Style
 )
@@ -291,6 +293,8 @@ func refreshThemeStyles() {
 	toolRunning = lipgloss.NewStyle().Bold(true).Foreground(pairColor(t.ToolRunning))
 	toolSucceeded = lipgloss.NewStyle().Bold(true).Foreground(pairColor(t.ToolSucceeded))
 	toolFailed = lipgloss.NewStyle().Bold(true).Foreground(pairColor(t.ToolFailed))
+	toolDirStyle = lipgloss.NewStyle().Bold(true).Foreground(pairColor(t.Dir))
+	toolGutterStyle = lipgloss.NewStyle().Foreground(pairColor(t.Muted))
 	selectedActivityStyle = lipgloss.NewStyle().Background(pairColor(t.SelectedBg))
 	thoughtStyle = lipgloss.NewStyle().Foreground(pairColor(t.Thought)).Italic(true)
 	inspectionErrorStyle = lipgloss.NewStyle().Foreground(pairColor(t.InspectionErr))

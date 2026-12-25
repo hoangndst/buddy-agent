@@ -826,7 +826,7 @@ func (m *Model) reduce(event Event) tea.Cmd {
 				if activity.ParentIdentity == "" {
 					groupID = m.activityGroup(event.TurnID, activity.Step, at)
 				}
-				block := TranscriptBlock{ID: m.newBlockID(), TurnID: event.TurnID, GroupID: groupID, Step: activity.Step, Kind: kind, Role: "tool", Header: mark + " " + tool, Body: event.Text, CreatedAt: at, Collapsed: len(event.Text) > 500 || activity.OutputRef != "", Completed: true, Activity: &activity}
+				block := TranscriptBlock{ID: m.newBlockID(), TurnID: event.TurnID, GroupID: groupID, Step: activity.Step, Kind: kind, Role: "tool", Header: mark + " " + tool, Body: event.Text, CreatedAt: at, Collapsed: defaultActivityCollapsed(activity, event.Text), Completed: true, Activity: &activity}
 				if kind == BlockSubagentActivity {
 					if parent := m.activityBlock(activity.ParentIdentity); parent >= 0 {
 						block.ParentID = m.Transcript.Blocks[parent].ID
@@ -955,7 +955,7 @@ func (m *Model) completeActivity(index int, output string, activity Activity) {
 		activity.Step = m.Transcript.Blocks[index].Step
 	}
 	m.Transcript.Update(index, func(block *TranscriptBlock) {
-		block.Body, block.Activity, block.Completed, block.Collapsed = output, &activity, true, true
+		block.Body, block.Activity, block.Completed, block.Collapsed = output, &activity, true, defaultActivityCollapsed(activity, output)
 		name, mark := activity.Tool, "Done"
 		if activity.ExitCode != nil && *activity.ExitCode != 0 {
 			mark = "Failed"
