@@ -144,6 +144,27 @@ func TestLoadCustom_APITypeAndReasoningEffort(t *testing.T) {
 			expectedAPIType: "auto",
 			expectedEffort:  "none",
 		},
+		{
+			name:            "Native anthropic protocol",
+			envAPIType:      "anthropic",
+			envEffort:       "medium",
+			expectedAPIType: "anthropic",
+			expectedEffort:  "medium",
+		},
+		{
+			name:            "Native gemini protocol",
+			envAPIType:      "GEMINI",
+			envEffort:       "high",
+			expectedAPIType: "gemini",
+			expectedEffort:  "high",
+		},
+		{
+			name:            "Explicit openai protocol",
+			envAPIType:      "openai",
+			envEffort:       "low",
+			expectedAPIType: "openai",
+			expectedEffort:  "low",
+		},
 	}
 
 	for _, tt := range tests {
