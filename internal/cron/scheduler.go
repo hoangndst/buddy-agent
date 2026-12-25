@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -179,7 +180,9 @@ func (s *Scheduler) Due(now time.Time) []Job {
 		dirty = true
 	}
 	if dirty {
-		_ = SaveJobs(s.storePath, s.jobs)
+		if err := SaveJobs(s.storePath, s.jobs); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: failed to persist updated cron jobs to %s: %v\n", s.storePath, err)
+		}
 	}
 	return due
 }

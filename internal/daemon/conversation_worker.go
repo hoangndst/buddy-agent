@@ -140,6 +140,7 @@ type ConversationWorker struct {
 	pendingAskUser      *pendingAskUserRequest
 	approvalTimeout     time.Duration
 	detachedTimeout     time.Duration
+	askUserDetachWait   time.Duration
 	sessionToolAllow    map[string]struct{}
 	sessionBashAllow    map[string]struct{}
 	currentTerminalSent bool
@@ -176,6 +177,7 @@ type pendingConversationApproval struct {
 type pendingAskUserRequest struct {
 	request   protocol.AskUserRequestNotification
 	result    chan protocol.AskUserRespondParams
+	attached  chan struct{}
 	responded bool
 }
 
@@ -203,7 +205,7 @@ func NewConversationWorker(parent context.Context, id string, engine *agent.Engi
 		ctx: ctx, cancel: cancel, pending: make(map[string]struct{}), attachedSteers: make(map[string][]string), queueWake: make(chan struct{}, 1),
 		done: make(chan struct{}), controller: controller, subscribers: make(map[ClientConn]struct{}), replaying: make(map[ClientConn][]sequencedEvent),
 		ring: NewEventRingBuffer(DefaultRingBufferCapacity), pendingBroadcasts: make(map[uint64]sequencedEvent), nextBroadcast: 1, workerEpoch: generateWorkerID("epoch"), cleanup: cleanup,
-		approvalTimeout: 15 * time.Minute, detachedTimeout: 5 * time.Minute,
+		approvalTimeout: 15 * time.Minute, detachedTimeout: 5 * time.Minute, askUserDetachWait: 30 * time.Second,
 		sessionToolAllow: make(map[string]struct{}), sessionBashAllow: make(map[string]struct{}),
 		workspaceDir: engine.WorkspaceDir(), outputStore: newOutputStore(), todoStore: tools.NewTodoStore(),
 	}
@@ -680,6 +682,12 @@ func (w *ConversationWorker) Attach(c ClientConn, epoch string, after uint64, ta
 	if takeControl || w.controller == nil {
 		w.controller = c
 		role = "controller"
+		if w.pendingAskUser != nil && w.pendingAskUser.attached != nil {
+			select {
+			case w.pendingAskUser.attached <- struct{}{}:
+			default:
+			}
+		}
 	}
 	gap := epoch != "" && epoch != w.workerEpoch
 	var replay []sequencedEvent
@@ -749,6 +757,12 @@ func (w *ConversationWorker) Sync(ctx context.Context, params protocol.Conversat
 	if conn != nil {
 		if w.controller == nil {
 			w.controller = conn
+			if w.pendingAskUser != nil && w.pendingAskUser.attached != nil {
+				select {
+				case w.pendingAskUser.attached <- struct{}{}:
+				default:
+				}
+			}
 		}
 		if w.controller == conn {
 			role = "controller"
@@ -764,8 +778,14 @@ func (w *ConversationWorker) Sync(ctx context.Context, params protocol.Conversat
 	lastDurableSequence := w.lastDurableSequence
 	executionBlocked := w.executionBlocked
 	var pendingApprovals []protocol.PermissionRequestNotification
-	if conn != nil && w.controller == conn && w.pendingApproval != nil && !w.pendingApproval.responded {
-		pendingApprovals = []protocol.PermissionRequestNotification{boundedPermissionRequest(w.pendingApproval.request)}
+	var pendingAskUsers []protocol.AskUserRequestNotification
+	if conn != nil && w.controller == conn {
+		if w.pendingApproval != nil && !w.pendingApproval.responded {
+			pendingApprovals = []protocol.PermissionRequestNotification{boundedPermissionRequest(w.pendingApproval.request)}
+		}
+		if w.pendingAskUser != nil && !w.pendingAskUser.responded {
+			pendingAskUsers = []protocol.AskUserRequestNotification{w.pendingAskUser.request}
+		}
 	}
 	w.mu.Unlock()
 	revision := params.HistoryRevision
@@ -871,7 +891,7 @@ func (w *ConversationWorker) Sync(ctx context.Context, params protocol.Conversat
 		return &protocol.ConversationSyncResult{
 			ConversationID: w.conversationID, Role: role, WorkerEpoch: epoch, EventWatermark: watermark,
 			HistoryRevision: revision, State: state, ActiveTurnID: turnID, Transcript: transcript, Turns: turnStates, NextPageToken: next,
-			PendingApprovals: pendingApprovals, OutputIncomplete: incomplete, ExecutionBlocked: executionBlocked,
+			PendingApprovals: pendingApprovals, PendingAskUsers: pendingAskUsers, OutputIncomplete: incomplete, ExecutionBlocked: executionBlocked,
 			TargetSubmission: targetSubmission, TargetTurn: targetTurn, OmitTurns: params.OmitTurns,
 		}
 	}
@@ -1880,6 +1900,10 @@ func (w *ConversationWorker) SetConfig(params protocol.ConversationSetConfigPara
 		w.mu.Unlock()
 		return nil, errors.New("conversation worker is closed")
 	}
+	if params.Model != nil && strings.TrimSpace(*params.Model) != "" && w.active {
+		w.mu.Unlock()
+		return nil, errors.New("cannot change model while a turn is running")
+	}
 	engine := w.engine
 	store := w.store
 	w.mu.Unlock()
@@ -1895,20 +1919,59 @@ func (w *ConversationWorker) SetConfig(params protocol.ConversationSetConfigPara
 	if params.Model != nil {
 		if model := strings.TrimSpace(*params.Model); model != "" {
 			var newProv provider.ModelProvider
-			if targetAPI, apiKey, baseURL := resolveProviderForModel(model); targetAPI != "" && targetAPI != strings.ToLower(strings.TrimSpace(engine.ProviderAPIType())) && apiKey != "" {
-				if p, err := provider.NewProvider(provider.FactoryConfig{
+			swappedProvider := false
+			currentAPI := strings.ToLower(strings.TrimSpace(engine.ProviderAPIType()))
+			targetAPI, apiKey, baseURL := resolveProviderForModel(model)
+			if targetAPI != "" && !isSameProviderFamily(currentAPI, targetAPI) {
+				if apiKey == "" {
+					return nil, fmt.Errorf("missing API key for provider %q to switch to model %q", targetAPI, model)
+				}
+				p, err := provider.NewProvider(provider.FactoryConfig{
 					APIType: targetAPI,
 					BaseURL: baseURL,
 					APIKey:  apiKey,
-				}); err == nil {
-					newProv = p
+				})
+				if err != nil {
+					return nil, fmt.Errorf("create provider %q for model %q: %w", targetAPI, model, err)
 				}
+				newProv = p
+				swappedProvider = true
 			}
 			engine.SetModelProvider(newProv, model)
 			if store != nil {
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-				_ = store.UpdateConversationModel(ctx, w.conversationID, model)
-				cancel()
+				defer cancel()
+				if err := store.UpdateConversationModel(ctx, w.conversationID, model); err != nil {
+					return nil, fmt.Errorf("persist updated conversation model: %w", err)
+				}
+				profile, err := store.GetConversationProviderProfile(ctx, w.conversationID)
+				if err != nil {
+					return nil, fmt.Errorf("load conversation provider profile: %w", err)
+				}
+				if profile == nil {
+					profile = &persistence.ConversationProviderProfile{
+						Policy:           engine.ExecutionPolicy(),
+						BaseURL:          engine.ProviderBaseURL(),
+						APIType:          engine.ProviderAPIType(),
+						Model:            model,
+						ReasoningEffort:  engine.ReasoningEffort(),
+						MaxSteps:         engine.MaxSteps(),
+						MaxContextTokens: engine.MaxContextTokens(),
+						MaxOutputChars:   engine.MaxOutputChars(),
+						WorkingTailSize:  engine.WorkingTailSize(),
+						CredentialSource: persistence.ConversationCredentialDaemonDefault,
+					}
+				} else {
+					profile.Model = model
+					if swappedProvider {
+						profile.APIType = engine.ProviderAPIType()
+						profile.BaseURL = engine.ProviderBaseURL()
+						profile.CredentialSource = persistence.ConversationCredentialDaemonDefault
+					}
+				}
+				if err := store.SaveConversationProviderProfile(ctx, w.conversationID, profile); err != nil {
+					return nil, fmt.Errorf("persist updated conversation provider profile: %w", err)
+				}
 			}
 		}
 	}
@@ -1924,6 +1987,19 @@ func (w *ConversationWorker) SetConfig(params protocol.ConversationSetConfigPara
 		Model:           engine.ModelName(),
 		ReasoningEffort: engine.ReasoningEffort(),
 	}, nil
+}
+
+func isSameProviderFamily(currentAPI, targetAPI string) bool {
+	if currentAPI == targetAPI {
+		return true
+	}
+	if targetAPI == "auto" {
+		switch currentAPI {
+		case "", "auto", "openai", "chat", "responses":
+			return true
+		}
+	}
+	return false
 }
 
 func resolveProviderForModel(model string) (apiType, apiKey, baseURL string) {
@@ -1971,6 +2047,10 @@ func (w *ConversationWorker) handleAskUser(ctx context.Context, req tools.AskUse
 	if timeout <= 0 {
 		timeout = 15 * time.Minute
 	}
+	detachWait := w.askUserDetachWait
+	if detachWait <= 0 {
+		detachWait = 30 * time.Second
+	}
 	notif := protocol.AskUserRequestNotification{
 		RequestID:      generateWorkerID("ask"),
 		ConversationID: w.conversationID,
@@ -1980,8 +2060,9 @@ func (w *ConversationWorker) handleAskUser(ctx context.Context, req tools.AskUse
 		MultiSelect:    req.MultiSelect,
 	}
 	pending := &pendingAskUserRequest{
-		request: notif,
-		result:  make(chan protocol.AskUserRespondParams, 1),
+		request:  notif,
+		result:   make(chan protocol.AskUserRespondParams, 1),
+		attached: make(chan struct{}, 1),
 	}
 	w.pendingAskUser = pending
 	w.mu.Unlock()
@@ -1995,7 +2076,23 @@ func (w *ConversationWorker) handleAskUser(ctx context.Context, req tools.AskUse
 	}()
 
 	if controller == nil {
-		return "", errors.New("no interactive controller attached to answer ask_user_question")
+		waitTimer := time.NewTimer(detachWait)
+		defer waitTimer.Stop()
+		select {
+		case <-pending.attached:
+			w.mu.Lock()
+			controller = w.controller
+			w.mu.Unlock()
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-w.ctx.Done():
+			return "", w.ctx.Err()
+		case <-waitTimer.C:
+			return "", errors.New("no interactive controller attached to answer ask_user_question")
+		}
+		if controller == nil {
+			return "", errors.New("no interactive controller attached to answer ask_user_question")
+		}
 	}
 	if err := sendAskUserRequest(controller, notif); err != nil {
 		return "", fmt.Errorf("send ask_user_question request: %w", err)

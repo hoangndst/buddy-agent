@@ -38,6 +38,8 @@ type SessionWorker struct {
 	pending     *sessionApproval
 	cleanup     func()
 	onComplete  func()
+	done        chan struct{}
+	doneOnce    sync.Once
 }
 
 // NewSessionWorker constructs a new SessionWorker bound to a ReAct engine.
@@ -60,7 +62,8 @@ func NewSessionWorker(
 		controller:  controller,
 		subscribers: make(map[ClientConn]struct{}),
 
-		cleanup: cleanup,
+		cleanup:     cleanup,
+		done:        make(chan struct{}),
 	}
 	if controller != nil {
 		w.subscribers[controller] = struct{}{}
@@ -97,6 +100,11 @@ func (w *SessionWorker) Result() (string, error) {
 	return w.result, w.err
 }
 
+// Done returns a channel that is closed when the session worker finishes execution.
+func (w *SessionWorker) Done() <-chan struct{} {
+	return w.done
+}
+
 // Start launches the headless ReAct loop in a dedicated goroutine.
 func (w *SessionWorker) Start() {
 	w.mu.Lock()
@@ -114,6 +122,7 @@ func (w *SessionWorker) Start() {
 			if w.onComplete != nil {
 				w.onComplete()
 			}
+			w.doneOnce.Do(func() { close(w.done) })
 		}()
 
 		res, err := w.engine.Run(w.ctx, w.task)

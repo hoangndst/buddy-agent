@@ -19,6 +19,7 @@ import (
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
 	"github.com/hoangndst/buddy-agent/internal/hooks"
 	"github.com/hoangndst/buddy-agent/internal/lsp"
+	"github.com/hoangndst/buddy-agent/internal/mcp"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
 	"github.com/hoangndst/buddy-agent/internal/policy"
 	"github.com/hoangndst/buddy-agent/internal/tools"
@@ -235,6 +236,7 @@ type SessionManager struct {
 	storePool             *StorePool
 	workspaceCatalog      *persistence.WorkspaceCatalog
 	lspMgr                *lsp.Manager
+	mcpMgr                *mcp.ClientManager
 	checkpointMgr         *checkpoint.Manager
 }
 
@@ -297,6 +299,98 @@ func (sm *SessionManager) SetLSPManager(mgr *lsp.Manager) {
 	}
 }
 
+// MCPManager returns the daemon-shared MCP client manager.
+func (sm *SessionManager) MCPManager() *mcp.ClientManager {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	return sm.mcpMgr
+}
+
+// SetMCPManager replaces the daemon-shared MCP client manager, closing any previous instance.
+func (sm *SessionManager) SetMCPManager(mgr *mcp.ClientManager) {
+	sm.mu.Lock()
+	prev := sm.mcpMgr
+	sm.mcpMgr = mgr
+	sm.mu.Unlock()
+	if prev != nil && prev != mgr {
+		_ = prev.Close()
+	}
+}
+
+func mcpServerStatusesFromManager(ctx context.Context, mgr *mcp.ClientManager) []protocol.MCPServerStatus {
+	if mgr == nil {
+		return []protocol.MCPServerStatus{}
+	}
+	states := mgr.ServerStates()
+	promptCounts := make(map[string]int)
+	promptCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	if prompts, err := mgr.ListPrompts(promptCtx); err == nil {
+		for _, p := range prompts {
+			promptCounts[p.Server]++
+		}
+	}
+	cancel()
+	out := make([]protocol.MCPServerStatus, 0, len(states))
+	for _, st := range states {
+		out = append(out, protocol.MCPServerStatus{
+			Name:            st.Name,
+			Transport:       string(st.Transport),
+			Source:          st.Source,
+			Status:          string(st.Status),
+			DiscoveredTools: st.DiscoveredTools,
+			PromptCount:     promptCounts[st.Name],
+			LastError:       st.LastError,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// MCPStatus returns live connection statuses and tool/prompt counts for the daemon's MCP servers.
+func (sm *SessionManager) MCPStatus(ctx context.Context) (*protocol.MCPStatusResult, error) {
+	mgr := sm.MCPManager()
+	return &protocol.MCPStatusResult{
+		Servers: mcpServerStatusesFromManager(ctx, mgr),
+	}, nil
+}
+
+// MCPReconnect reloads MCP configuration and cleanly reconnects the daemon's MCP client manager.
+func (sm *SessionManager) MCPReconnect(ctx context.Context, params protocol.MCPReconnectParams) (*protocol.MCPReconnectResult, error) {
+	ws := params.WorkspaceDir
+	if ws == "" {
+		if cwd, err := os.Getwd(); err == nil {
+			ws = cwd
+		}
+	} else {
+		var err error
+		ws, err = canonicalWorkspace(ws)
+		if err != nil {
+			return nil, err
+		}
+	}
+	home, _ := os.UserHomeDir()
+	cfg, err := mcp.LoadConfig(ws, home)
+	if err != nil {
+		return nil, fmt.Errorf("load MCP config: %w", err)
+	}
+	newMgr := mcp.NewClientManager(cfg)
+	errMap := newMgr.StartAll(ctx)
+	sm.SetMCPManager(newMgr)
+	var errStrings map[string]string
+	if len(errMap) > 0 {
+		errStrings = make(map[string]string, len(errMap))
+		for name, connErr := range errMap {
+			if connErr != nil {
+				errStrings[name] = connErr.Error()
+			}
+		}
+	}
+	return &protocol.MCPReconnectResult{
+		Servers: mcpServerStatusesFromManager(ctx, newMgr),
+		Errors:  errStrings,
+	}, nil
+}
+
 func (sm *SessionManager) attachEngineServices(engine *agent.Engine, workspace string) {
 	if engine == nil {
 		return
@@ -344,7 +438,11 @@ func (sm *SessionManager) closeStores() {
 		pool := sm.storePool
 		catalog := sm.workspaceCatalog
 		lspMgr := sm.lspMgr
+		mcpMgr := sm.mcpMgr
 		sm.mu.RUnlock()
+		if mcpMgr != nil {
+			_ = mcpMgr.Close()
+		}
 		if lspMgr != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			_ = lspMgr.Shutdown(ctx)
@@ -686,6 +784,16 @@ func (sm *SessionManager) StartConversation(ctx context.Context, params protocol
 
 // ResumeConversation restores an explicit root conversation or the latest one
 // in the canonical workspace. Task sessions and child sessions are excluded.
+func openPooledSQLiteStore(dbPath string) func() (persistence.Store, func(), error) {
+	return func() (persistence.Store, func(), error) {
+		st, err := persistence.NewSQLiteStore(dbPath)
+		if err != nil {
+			return nil, nil, err
+		}
+		return st, func() { _ = st.Close() }, nil
+	}
+}
+
 // ForkConversation atomically clones an existing conversation under a new ID.
 func (sm *SessionManager) ForkConversation(ctx context.Context, params protocol.ConversationForkParams) (*protocol.ConversationForkResult, error) {
 	if params.ConversationID == "" {
@@ -695,64 +803,91 @@ func (sm *SessionManager) ForkConversation(ctx context.Context, params protocol.
 	if newID == "" {
 		newID = generateWorkerID("conversation")
 	}
-	worker, ok := sm.GetConversation(params.ConversationID)
-	if !ok {
-		return nil, persistence.ErrSessionNotFound
-	}
-	if _, err := worker.store.ForkConversation(ctx, params.ConversationID, newID); err != nil {
-		return nil, err
-	}
-	return &protocol.ConversationForkResult{
-		SourceConversationID: params.ConversationID,
-		ConversationID:       newID,
-	}, nil
-}
-
-// ArchiveConversation marks a conversation as archived in persistence.
-func (sm *SessionManager) ArchiveConversation(ctx context.Context, conversationID string) error {
-	if conversationID == "" {
-		return errors.New("conversation_id is required")
-	}
-	worker, ok := sm.GetConversation(conversationID)
-	if ok {
-		return worker.store.ArchiveConversation(ctx, conversationID)
+	if worker, ok := sm.GetConversation(params.ConversationID); ok {
+		if _, err := worker.store.ForkConversation(ctx, params.ConversationID, newID); err != nil {
+			return nil, err
+		}
+		return &protocol.ConversationForkResult{
+			SourceConversationID: params.ConversationID,
+			ConversationID:       newID,
+		}, nil
 	}
 	sm.mu.RLock()
 	catalog := sm.workspaceCatalog
 	pool := sm.storePool
 	sm.mu.RUnlock()
 	if catalog != nil && pool != nil {
-		if workspaces, err := catalog.List(ctx); err == nil {
-			for _, ws := range workspaces {
-				if store, release, openErr := pool.Get(ws.DatabasePath, nil); openErr == nil && store != nil {
-					err := store.ArchiveConversation(ctx, conversationID)
-					if release != nil {
-						release()
-					}
-					if err == nil {
-						return nil
-					}
+		workspaces, err := catalog.List(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var firstErr error
+		for _, ws := range workspaces {
+			store, release, openErr := pool.Get(ws.DatabasePath, openPooledSQLiteStore(ws.DatabasePath))
+			if openErr != nil {
+				if firstErr == nil {
+					firstErr = openErr
 				}
+				continue
+			}
+			if store == nil {
+				if release != nil {
+					release()
+				}
+				continue
+			}
+			_, forkErr := store.ForkConversation(ctx, params.ConversationID, newID)
+			if release != nil {
+				release()
+			}
+			if forkErr == nil {
+				return &protocol.ConversationForkResult{
+					SourceConversationID: params.ConversationID,
+					ConversationID:       newID,
+				}, nil
+			}
+			if !errors.Is(forkErr, persistence.ErrSessionNotFound) {
+				return nil, forkErr
 			}
 		}
+		if firstErr != nil {
+			return nil, firstErr
+		}
 	}
-	return persistence.ErrSessionNotFound
+	return nil, persistence.ErrSessionNotFound
 }
 
-// DeleteConversation permanently deletes a conversation and stops its resident worker if any.
-func (sm *SessionManager) DeleteConversation(ctx context.Context, conversationID string) error {
+func (sm *SessionManager) removeConversationBindingsLocked(conversationID string) {
+	for k, v := range sm.startBindings {
+		if v == conversationID {
+			delete(sm.startBindings, k)
+		}
+	}
+	if len(sm.idleConversationOrder) > 0 {
+		filtered := sm.idleConversationOrder[:0]
+		for _, id := range sm.idleConversationOrder {
+			if id != conversationID {
+				filtered = append(filtered, id)
+			}
+		}
+		sm.idleConversationOrder = filtered
+	}
+}
+
+// ArchiveConversation marks a conversation as archived in persistence and evicts any resident worker.
+func (sm *SessionManager) ArchiveConversation(ctx context.Context, conversationID string) error {
 	if conversationID == "" {
 		return errors.New("conversation_id is required")
 	}
-	worker, ok := sm.GetConversation(conversationID)
-	if ok {
-		if err := worker.store.DeleteConversation(ctx, conversationID); err != nil {
+	if worker, ok := sm.GetConversation(conversationID); ok {
+		if err := worker.store.ArchiveConversation(ctx, conversationID); err != nil {
 			return err
 		}
 		sm.mu.Lock()
 		delete(sm.conversations, conversationID)
+		sm.removeConversationBindingsLocked(conversationID)
 		sm.mu.Unlock()
-		worker.Evict()
+		worker.Stop()
 		return nil
 	}
 	sm.mu.RLock()
@@ -760,18 +895,109 @@ func (sm *SessionManager) DeleteConversation(ctx context.Context, conversationID
 	pool := sm.storePool
 	sm.mu.RUnlock()
 	if catalog != nil && pool != nil {
-		if workspaces, err := catalog.List(ctx); err == nil {
-			for _, ws := range workspaces {
-				if store, release, openErr := pool.Get(ws.DatabasePath, nil); openErr == nil && store != nil {
-					err := store.DeleteConversation(ctx, conversationID)
-					if release != nil {
-						release()
-					}
-					if err == nil {
-						return nil
-					}
+		workspaces, err := catalog.List(ctx)
+		if err != nil {
+			return err
+		}
+		var firstErr error
+		for _, ws := range workspaces {
+			store, release, openErr := pool.Get(ws.DatabasePath, openPooledSQLiteStore(ws.DatabasePath))
+			if openErr != nil {
+				if firstErr == nil {
+					firstErr = openErr
 				}
+				continue
 			}
+			if store == nil {
+				if release != nil {
+					release()
+				}
+				continue
+			}
+			archErr := store.ArchiveConversation(ctx, conversationID)
+			if release != nil {
+				release()
+			}
+			if archErr == nil {
+				return nil
+			}
+			if !errors.Is(archErr, persistence.ErrSessionNotFound) {
+				return archErr
+			}
+		}
+		if firstErr != nil {
+			return firstErr
+		}
+	}
+	return persistence.ErrSessionNotFound
+}
+
+// DeleteConversation permanently deletes a conversation, its checkpoints, bindings, and stops its resident worker if any.
+func (sm *SessionManager) DeleteConversation(ctx context.Context, conversationID string) error {
+	if conversationID == "" {
+		return errors.New("conversation_id is required")
+	}
+	var cpErr error
+	deleteCheckpoints := func() {
+		if mgr := sm.CheckpointManager(); mgr != nil {
+			if err := mgr.DeleteCheckpoints(conversationID); err != nil {
+				cpErr = err
+			}
+		}
+	}
+	if worker, ok := sm.GetConversation(conversationID); ok {
+		if err := worker.store.DeleteConversation(ctx, conversationID); err != nil {
+			return err
+		}
+		sm.mu.Lock()
+		delete(sm.conversations, conversationID)
+		sm.removeConversationBindingsLocked(conversationID)
+		sm.mu.Unlock()
+		deleteCheckpoints()
+		worker.Stop()
+		return cpErr
+	}
+	sm.mu.RLock()
+	catalog := sm.workspaceCatalog
+	pool := sm.storePool
+	sm.mu.RUnlock()
+	if catalog != nil && pool != nil {
+		workspaces, err := catalog.List(ctx)
+		if err != nil {
+			return err
+		}
+		var firstErr error
+		for _, ws := range workspaces {
+			store, release, openErr := pool.Get(ws.DatabasePath, openPooledSQLiteStore(ws.DatabasePath))
+			if openErr != nil {
+				if firstErr == nil {
+					firstErr = openErr
+				}
+				continue
+			}
+			if store == nil {
+				if release != nil {
+					release()
+				}
+				continue
+			}
+			delErr := store.DeleteConversation(ctx, conversationID)
+			if release != nil {
+				release()
+			}
+			if delErr == nil {
+				sm.mu.Lock()
+				sm.removeConversationBindingsLocked(conversationID)
+				sm.mu.Unlock()
+				deleteCheckpoints()
+				return cpErr
+			}
+			if !errors.Is(delErr, persistence.ErrSessionNotFound) {
+				return delErr
+			}
+		}
+		if firstErr != nil {
+			return firstErr
 		}
 	}
 	return persistence.ErrSessionNotFound
@@ -1058,7 +1284,7 @@ func (sm *SessionManager) ListConversations(ctx context.Context, workspace strin
 						state = worker.State()
 					}
 					conversations = append(conversations, protocol.ConversationSummary{
-						ConversationID: record.ID, DBPath: entry.DatabasePath, Task: record.Task, State: state,
+						ConversationID: record.ID, DBPath: entry.DatabasePath, Title: record.Title, Task: record.Task, State: state,
 						CreatedAt: record.CreatedAt.UTC().Format(time.RFC3339Nano), UpdatedAt: record.UpdatedAt.UTC().Format(time.RFC3339Nano),
 						HistoryRevision: recordHistoryRevision(ctx, store, record.ID),
 					})

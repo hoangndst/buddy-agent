@@ -672,6 +672,45 @@ func (c *Client) KillBGShell(params protocol.BGShellKillParams) (*protocol.BGShe
 	return &result, nil
 }
 
+// CronStatus returns the daemon's cron scheduler jobs and latest run outcomes.
+func (c *Client) CronStatus() (*protocol.CronStatusResult, error) {
+	resp, err := c.call(protocol.MethodCronStatus, nil)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.CronStatusResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal cron.status result: %w", err)
+	}
+	return &result, nil
+}
+
+// MCPStatus returns live connection statuses and tool/prompt counts for MCP servers.
+func (c *Client) MCPStatus() (*protocol.MCPStatusResult, error) {
+	resp, err := c.call(protocol.MethodMCPStatus, nil)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.MCPStatusResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal mcp.status result: %w", err)
+	}
+	return &result, nil
+}
+
+// MCPReconnect reloads MCP configuration and reconnects the daemon's MCP manager.
+func (c *Client) MCPReconnect(params protocol.MCPReconnectParams) (*protocol.MCPReconnectResult, error) {
+	resp, err := c.call(protocol.MethodMCPReconnect, params)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.MCPReconnectResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal mcp.reconnect result: %w", err)
+	}
+	return &result, nil
+}
+
 // RespondAskUser delivers the user's answer to a pending ask_user_question request.
 func (c *Client) RespondAskUser(params protocol.AskUserRespondParams) error {
 	_, err := c.call(protocol.MethodAskUserRespond, params)

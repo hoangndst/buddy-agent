@@ -1322,7 +1322,7 @@ func (s *SQLiteStore) ListConversations(ctx context.Context, workingDir string, 
 		SELECT id, created_at, updated_at, status, task, title, model, working_dir, max_steps, total_steps,
 		       prompt_tokens, completion_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, total_tokens, error_message,
 		       parent_session_id, role, depth, interaction_kind
-		FROM sessions WHERE working_dir = ? AND depth = 0 AND interaction_kind = ?
+		FROM sessions WHERE working_dir = ? AND depth = 0 AND interaction_kind = ? AND status != 'archived'
 		ORDER BY updated_at DESC LIMIT ?;
 	`, workingDir, string(InteractionConversation), limit)
 	if err != nil {
@@ -1607,7 +1607,7 @@ func (s *SQLiteStore) ListSessions(ctx context.Context, workingDir string, limit
 	       prompt_tokens, completion_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, total_tokens, error_message,
 	       parent_session_id, role, depth, interaction_kind
 	FROM sessions
-	WHERE working_dir = ? AND depth = 0
+	WHERE working_dir = ? AND depth = 0 AND status != 'archived'
 	ORDER BY updated_at DESC
 	LIMIT ?;
 	`
@@ -1857,24 +1857,62 @@ func (s *SQLiteStore) DeleteConversation(ctx context.Context, id string) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// Collect the target conversation and any descendant subagent sessions so
+	// all associated records are cleaned up atomically within this transaction.
+	descRows, err := tx.QueryContext(ctx, `
+		WITH RECURSIVE descendants(id) AS (
+			SELECT id FROM sessions WHERE id = ?
+			UNION ALL
+			SELECT s.id FROM sessions s JOIN descendants d ON s.parent_session_id = d.id
+		)
+		SELECT id FROM descendants;
+	`, trimmedID)
+	if err != nil {
+		return fmt.Errorf("failed to find descendant sessions for %s: %w", trimmedID, err)
+	}
+	var ids []string
+	for descRows.Next() {
+		var descID string
+		if scanErr := descRows.Scan(&descID); scanErr != nil {
+			_ = descRows.Close()
+			return fmt.Errorf("failed to scan descendant session for %s: %w", trimmedID, scanErr)
+		}
+		ids = append(ids, descID)
+	}
+	if err := descRows.Err(); err != nil {
+		_ = descRows.Close()
+		return fmt.Errorf("failed to iterate descendant sessions for %s: %w", trimmedID, err)
+	}
+	_ = descRows.Close()
+
+	if len(ids) == 0 {
+		return ErrSessionNotFound
+	}
+
+	placeholders := sqlPlaceholders(len(ids))
+	args := make([]any, len(ids))
+	for i, descID := range ids {
+		args[i] = descID
+	}
+
 	stmts := []struct {
 		query string
 		label string
 	}{
-		{query: `DELETE FROM turns WHERE session_id = ?;`, label: "turns"},
-		{query: `DELETE FROM conversation_turns WHERE conversation_id = ?;`, label: "conversation_turns"},
-		{query: `DELETE FROM conversation_submissions WHERE conversation_id = ?;`, label: "conversation_submissions"},
-		{query: `DELETE FROM episodic_snapshots WHERE session_id = ?;`, label: "episodic_snapshots"},
-		{query: `DELETE FROM conversation_provider_profiles WHERE conversation_id = ?;`, label: "conversation_provider_profiles"},
-		{query: `DELETE FROM conversation_starts WHERE conversation_id = ?;`, label: "conversation_starts"},
+		{query: `DELETE FROM turns WHERE session_id IN (` + placeholders + `);`, label: "turns"},
+		{query: `DELETE FROM conversation_turns WHERE conversation_id IN (` + placeholders + `);`, label: "conversation_turns"},
+		{query: `DELETE FROM conversation_submissions WHERE conversation_id IN (` + placeholders + `);`, label: "conversation_submissions"},
+		{query: `DELETE FROM episodic_snapshots WHERE session_id IN (` + placeholders + `);`, label: "episodic_snapshots"},
+		{query: `DELETE FROM conversation_provider_profiles WHERE conversation_id IN (` + placeholders + `);`, label: "conversation_provider_profiles"},
+		{query: `DELETE FROM conversation_starts WHERE conversation_id IN (` + placeholders + `);`, label: "conversation_starts"},
 	}
 	for _, stmt := range stmts {
-		if _, err := tx.ExecContext(ctx, stmt.query, trimmedID); err != nil {
+		if _, err := tx.ExecContext(ctx, stmt.query, args...); err != nil {
 			return fmt.Errorf("failed to delete %s for %s: %w", stmt.label, trimmedID, err)
 		}
 	}
 
-	res, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?;`, trimmedID)
+	res, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE id IN (`+placeholders+`);`, args...)
 	if err != nil {
 		return fmt.Errorf("failed to delete session %s: %w", trimmedID, err)
 	}
