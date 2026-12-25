@@ -22,7 +22,12 @@ type AskUserModalState struct {
 	Cursor      int
 	Scroll      int
 	Selected    map[int]bool
+	OtherActive bool
+	OtherInput  string
+	lastAvail   int
 }
+
+const askUserOtherLabel = "Other (type custom answer)"
 
 // OpenHelpModal opens the keybinding and slash-command cheatsheet modal.
 func (m *Model) OpenHelpModal() {
@@ -166,20 +171,31 @@ func (m *Model) AskUserModalView(width, height int) []string {
 	width = max(1, width)
 	header := []string{titleStyle.Render(cleanText(a.Question)), ""}
 	var body []string
-	for i, opt := range a.Options {
+	totalOpts := len(a.Options) + 1
+	for i := 0; i < totalOpts; i++ {
 		marker := "  "
 		if i == a.Cursor {
 			marker = "› "
 		}
-		prefix := ""
-		if a.MultiSelect {
-			if a.Selected[i] {
-				prefix = "[x] "
+		var row string
+		if i == len(a.Options) {
+			if a.OtherActive {
+				row = marker + "Other: " + cleanText(a.OtherInput) + "▌"
 			} else {
-				prefix = "[ ] "
+				row = marker + askUserOtherLabel
 			}
+		} else {
+			opt := a.Options[i]
+			prefix := ""
+			if a.MultiSelect {
+				if a.Selected[i] {
+					prefix = "[x] "
+				} else {
+					prefix = "[ ] "
+				}
+			}
+			row = marker + prefix + cleanText(opt)
 		}
-		row := marker + prefix + cleanText(opt)
 		if width > 0 {
 			row = ansi.Truncate(row, width, "…")
 		}
@@ -192,7 +208,9 @@ func (m *Model) AskUserModalView(width, height int) []string {
 		body = append(body, row)
 	}
 	hint := "↑/↓ select · PgUp/PgDn scroll · Enter confirm · Esc cancel"
-	if a.MultiSelect {
+	if a.OtherActive {
+		hint = "Type custom answer · Enter confirm · Esc back"
+	} else if a.MultiSelect {
 		hint = "↑/↓ select · Space toggle · PgUp/PgDn scroll · Enter confirm · Esc cancel"
 	}
 	footer := []string{"", mutedStyle.Render(hint)}
@@ -203,6 +221,7 @@ func (m *Model) AskUserModalView(width, height int) []string {
 		return append(header, footer[len(footer)-1])[:height]
 	}
 	avail := height - len(header) - len(footer)
+	a.lastAvail = avail
 	maxScroll := max(0, len(body)-avail)
 	if a.Cursor < a.Scroll {
 		a.Scroll = a.Cursor
@@ -237,30 +256,70 @@ func (m *Model) updateHelpModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 func (m *Model) updateAskUserModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	a := &m.askUserModal
+	if a.OtherActive {
+		switch msg.String() {
+		case "esc":
+			a.OtherActive = false
+			return m, nil
+		case "backspace":
+			if r := []rune(a.OtherInput); len(r) > 0 {
+				a.OtherInput = string(r[:len(r)-1])
+			}
+			return m, nil
+		case "enter":
+			custom := strings.TrimSpace(a.OtherInput)
+			question := a.Question
+			var chosen []string
+			if custom != "" {
+				chosen = []string{custom}
+			}
+			m.CloseAskUserModal()
+			return m, EmitAction(Action{
+				Kind:            ActionRespondAskUser,
+				Prompt:          custom,
+				Ref:             question,
+				SelectedOptions: chosen,
+				Canceled:        false,
+			})
+		case "space", " ":
+			a.OtherInput += " "
+			return m, nil
+		default:
+			if msg.Text != "" && msg.Mod == 0 {
+				a.OtherInput += msg.Text
+			}
+			return m, nil
+		}
+	}
+	totalOpts := len(a.Options) + 1
+	availStep := a.lastAvail
+	if availStep <= 0 {
+		availStep = max(1, m.Height-len(m.screenContentHeader())-4)
+	}
 	switch msg.String() {
 	case "up", "k":
 		if a.Cursor > 0 {
 			a.Cursor--
 		}
 	case "down", "j":
-		if a.Cursor+1 < len(a.Options) {
+		if a.Cursor+1 < totalOpts {
 			a.Cursor++
 		}
 	case "pgup":
-		step := max(1, m.Height/2)
-		a.Cursor = max(0, a.Cursor-step)
-		a.Scroll = max(0, a.Scroll-step)
+		a.Cursor = max(0, a.Cursor-availStep)
+		a.Scroll = max(0, a.Scroll-availStep)
 	case "pgdown":
-		step := max(1, m.Height/2)
-		if len(a.Options) > 0 {
-			a.Cursor = min(len(a.Options)-1, a.Cursor+step)
-		}
-		a.Scroll += step
+		a.Cursor = min(totalOpts-1, a.Cursor+availStep)
+		a.Scroll += availStep
 	case "space", " ":
 		if a.MultiSelect && a.Cursor >= 0 && a.Cursor < len(a.Options) {
 			a.Selected[a.Cursor] = !a.Selected[a.Cursor]
 		}
 	case "enter":
+		if a.Cursor == len(a.Options) {
+			a.OtherActive = true
+			return m, nil
+		}
 		var chosen []string
 		if a.MultiSelect {
 			for i, opt := range a.Options {
@@ -278,13 +337,15 @@ func (m *Model) updateAskUserModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) 
 			Prompt:          strings.Join(chosen, ", "),
 			Ref:             question,
 			SelectedOptions: chosen,
+			Canceled:        false,
 		})
 	case "esc":
 		question := a.Question
 		m.CloseAskUserModal()
 		return m, EmitAction(Action{
-			Kind: ActionRespondAskUser,
-			Ref:  question,
+			Kind:     ActionRespondAskUser,
+			Ref:      question,
+			Canceled: true,
 		})
 	}
 	return m, nil

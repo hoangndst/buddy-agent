@@ -38,6 +38,11 @@ type Model struct {
 	approvalModal          *ApprovalModal
 	helpModal              HelpModalState
 	askUserModal           AskUserModalState
+	sideChat               SideChatState
+	sidePanelOpen          bool
+	diffStats              *DiffStats
+	bgJobs                 []Choice
+	statusline             StatuslineConfig
 	inspection             inspectionState
 	screenContent          *ScreenContent
 	TranscriptFocused      bool
@@ -86,10 +91,17 @@ func (m *Model) keyMatches(msg tea.KeyPressMsg, action, defaultKey string) bool 
 // IsTranscriptSearching reports whether the in-transcript search bar is active.
 func (m *Model) IsTranscriptSearching() bool { return m.SearchActive }
 
-// HasActiveOverlay reports whether a modal or search overlay currently owns Esc/focus.
+// SetStatuslineConfig updates which optional footer statusline badges are shown.
+func (m *Model) SetStatuslineConfig(cfg StatuslineConfig) { m.statusline = cfg }
+
+// StatuslineConfig returns the active statusline badge visibility config.
+func (m *Model) StatuslineConfig() StatuslineConfig { return m.statusline }
+
+// HasActiveOverlay reports whether a modal, side chat, or search overlay currently owns Esc/focus.
 func (m *Model) HasActiveOverlay() bool {
 	return m.HasHelpModal() ||
 		m.HasAskUserModal() ||
+		m.HasSideChat() ||
 		m.IsTranscriptSearching() ||
 		(m.Composer != nil && m.Composer.ReverseSearchActive)
 }
@@ -205,6 +217,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.HasHelpModal() {
 			return m.updateHelpModalKey(msg)
+		}
+		if m.HasSideChat() {
+			return m.updateSideChatKey(msg)
 		}
 		if m.HasPicker() {
 			filtered := filterChoices(m.Choices, m.PickerFilter)
@@ -357,11 +372,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.keyMatches(msg, "paste_image", "ctrl+v") {
 			return m, EmitAction(Action{Kind: ActionPasteImage})
 		}
-		if msg.String() == "alt+up" {
+		if m.keyMatches(msg, "jump_prev_turn", "alt+up") {
 			m.Transcript.JumpToTurn(-1, m.transcriptViewportHeight(), m.Width)
 			return m, nil
 		}
-		if msg.String() == "alt+down" {
+		if m.keyMatches(msg, "jump_next_turn", "alt+down") {
 			m.Transcript.JumpToTurn(1, m.transcriptViewportHeight(), m.Width)
 			m.clearUnreadIfAtBottom()
 			return m, nil
@@ -371,6 +386,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.keyMatches(msg, "open_sessions", "ctrl+g") {
 			return m, EmitAction(Action{Kind: ActionOpenSessions})
+		}
+		if m.keyMatches(msg, "toggle_side_panel", "ctrl+b") {
+			m.ToggleSidePanel()
+			return m, EmitAction(Action{Kind: ActionToggleSidePanel})
 		}
 		if m.keyMatches(msg, "toggle_reasoning", "ctrl+t") {
 			m.toggleReasoningBlocks()
@@ -385,16 +404,16 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.SearchQuery != "" && !m.SearchActive && (m.TranscriptFocused || (m.Composer != nil && m.Composer.Editor.Value() == "")) {
-			if msg.String() == "n" {
+			if m.keyMatches(msg, "search_next", "n") {
 				m.jumpSearchMatch(1)
 				return m, nil
 			}
-			if msg.String() == "N" {
+			if m.keyMatches(msg, "search_prev", "N") {
 				m.jumpSearchMatch(-1)
 				return m, nil
 			}
 		}
-		if msg.String() == "f6" {
+		if m.keyMatches(msg, "focus_activity", "f6") {
 			m.TranscriptFocused = !m.TranscriptFocused
 			if m.TranscriptFocused {
 				m.Composer.Editor.Blur()
@@ -406,6 +425,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.TranscriptFocused {
+			if m.keyMatches(msg, "copy_block", "c") {
+				if text := m.focusedBlockText(); text != "" {
+					return m, EmitAction(Action{Kind: ActionCopyFocusedBlock, Prompt: text})
+				}
+				return m, nil
+			}
 			switch msg.String() {
 			case "up":
 				m.selectActivity(-1)
@@ -423,6 +448,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.hasUnreadBelow = false
 			}
 			return m, nil
+		}
+		if msg.String() == "alt+backspace" && m.Composer != nil && m.Composer.Editor.Value() == "" && len(m.Composer.AttachedImages) > 0 {
+			m.Composer.RemoveImage(len(m.Composer.AttachedImages) - 1)
+			return m, EmitAction(Action{Kind: ActionRemoveImageChip})
 		}
 		if m.Composer != nil && m.Composer.VimMode() && m.Composer.handleVimKey(msg, m.Width, m.Height) {
 			return m, nil
@@ -516,6 +545,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.HasPicker() || m.HasInspection() || m.HasHelpModal() || m.HasAskUserModal() {
 			return m, nil
 		}
+		if m.HasSideChat() {
+			m.sideChat.Input += msg.Content
+			return m, nil
+		}
 		if m.Composer != nil && m.Composer.HandlePaste(msg.Content, m.Width, m.Height) {
 			return m, nil
 		}
@@ -582,6 +615,11 @@ func (m *Model) View() tea.View {
 			} else {
 				body = m.renderTranscriptSelection(m.transcriptLines(available))
 			}
+			if m.HasSideChat() && !m.HasPendingApproval() {
+				body = m.composeSideChatLayout(body, m.Width, available)
+			} else if m.sidePanelOpen && m.Width >= 120 && !m.HasPendingApproval() {
+				body = m.composeSidePanelLayout(body, m.Width, available)
+			}
 		}
 		return RenderScreen(Screen{Width: m.Width, Height: m.Height, Header: content.Header, Body: body, Footer: footer})
 	}
@@ -599,7 +637,13 @@ func (m *Model) View() tea.View {
 			Body:   m.HelpModalView(m.Width, max(0, m.Height-2)),
 		})
 	}
-	body := m.renderTranscriptSelection(m.transcriptLines(max(0, m.Height-2)))
+	bodyHeight := max(0, m.Height-2)
+	body := m.renderTranscriptSelection(m.transcriptLines(bodyHeight))
+	if m.HasSideChat() && !m.HasPendingApproval() {
+		body = m.composeSideChatLayout(body, m.Width, bodyHeight)
+	} else if m.sidePanelOpen && m.Width >= 120 && !m.HasPendingApproval() {
+		body = m.composeSidePanelLayout(body, m.Width, bodyHeight)
+	}
 	var footer []string
 	if m.hasUnreadBelow && m.Transcript.ScrollOffset > 0 {
 		footer = append(footer, renderScrollPill(ScrollPillText, m.Width))
@@ -648,7 +692,7 @@ func (m *Model) HasInspection() bool { return m.inspection.Kind != InspectionNon
 
 // HyperlinkAt resolves a screen coordinate to a visible Markdown link.
 func (m *Model) HyperlinkAt(row, column int) string {
-	if m.HasPicker() || m.HasInspection() || m.HasPendingApproval() || m.HasHelpModal() || m.HasAskUserModal() || m.screenContent == nil || m.screenContent.Body != nil {
+	if m.HasPicker() || m.HasInspection() || m.HasPendingApproval() || m.HasHelpModal() || m.HasAskUserModal() || m.HasSideChat() || m.screenContent == nil || m.screenContent.Body != nil {
 		return ""
 	}
 	headerRows, footerRows := len(m.screenContent.Header), len(m.screenContent.Footer)
@@ -875,16 +919,39 @@ func (m *Model) PickerView(height int) []string {
 		label = "Rewind mode"
 	case PickerBGJobs:
 		label = "Background jobs"
+	case PickerConfig:
+		label = "Configuration"
+	case PickerSkills:
+		label = "Skills"
+	case PickerWorktrees:
+		label = "Git worktrees"
+	case PickerAgents:
+		label = "Agents"
+	case PickerStatusline:
+		label = "Statusline badges"
 	}
 	filtered := filterChoices(m.Choices, m.PickerFilter)
-	return RenderChoiceList(ChoiceList{
+	listHeight := height
+	var preview []string
+	if m.Picker == PickerSkills && len(filtered) > 0 && height >= 8 {
+		idx := min(max(0, m.PickerCursor), len(filtered)-1)
+		if detail := strings.TrimSpace(filtered[idx].Detail); detail != "" {
+			preview = []string{"", mutedStyle.Render("Preview: " + cleanText(detail))}
+			listHeight = max(3, height-len(preview))
+		}
+	}
+	rows := RenderChoiceList(ChoiceList{
 		Label:       label,
 		Choices:     filtered,
 		Cursor:      m.PickerCursor,
-		Height:      height,
+		Height:      listHeight,
 		Width:       m.Width,
 		FilterQuery: m.PickerFilter,
 	})
+	if len(preview) > 0 {
+		rows = append(rows, preview...)
+	}
+	return rows
 }
 
 func (m *Model) previewThemeChoice(filtered []Choice) {
@@ -1056,6 +1123,10 @@ func (m *Model) reduce(event Event) tea.Cmd {
 			m.inspection.Loading, m.inspection.Error = false, ""
 			m.inspection.SelectedFile, m.inspection.FileOpen, m.inspection.Scroll, m.inspection.Column = 0, false, 0, 0
 		}
+		if event.DiffView != nil {
+			cp := event.DiffView.Stats
+			m.diffStats = &cp
+		}
 	case EventInspectionFailure:
 		if m.inspection.Generation == event.InspectionGeneration {
 			m.inspection.Loading, m.inspection.Error = false, event.InspectionError
@@ -1167,6 +1238,8 @@ func (m *Model) reduce(event Event) tea.Cmd {
 		}, m.Width)
 	case EventTodoUpdate:
 		m.Todos = append([]TodoItem(nil), event.Todos...)
+	case EventToolArgDelta:
+		m.applyToolArgDelta(event)
 	case EventActivityStarted:
 		m.finishReasoningStreaming()
 		if event.Activity == nil {
@@ -1463,4 +1536,128 @@ func mergeLiveGroups(blocks []TranscriptBlock) []TranscriptBlock {
 		out = append(out, b)
 	}
 	return out
+}
+
+func (m *Model) focusedBlockText() string {
+	if m.SelectedActivity == "" {
+		return ""
+	}
+	idx := m.Transcript.Index(m.SelectedActivity)
+	if idx < 0 {
+		return ""
+	}
+	b := m.Transcript.Blocks[idx]
+	if strings.TrimSpace(b.Body) != "" {
+		return b.Body
+	}
+	return b.Header
+}
+
+func (m *Model) applyToolArgDelta(event Event) {
+	id := ""
+	toolName := ""
+	if event.Activity != nil {
+		id = event.Activity.Identity
+		toolName = cleanText(event.Activity.Tool)
+	}
+	targetIdx := -1
+	if id != "" {
+		targetIdx = m.activityBlock(id)
+	}
+	if targetIdx < 0 {
+		for i := len(m.Transcript.Blocks) - 1; i >= 0; i-- {
+			b := m.Transcript.Blocks[i]
+			if b.Kind == BlockToolActivity && !b.Completed {
+				targetIdx = i
+				if toolName == "" && b.Activity != nil {
+					toolName = b.Activity.Tool
+				}
+				break
+			}
+		}
+	}
+	if targetIdx < 0 {
+		return
+	}
+	preview := toolArgPreview(toolName, event.Text)
+	if preview == "" {
+		return
+	}
+	m.Transcript.Update(targetIdx, func(b *TranscriptBlock) {
+		if b.Activity == nil {
+			b.Activity = &Activity{Identity: id, Tool: toolName}
+		}
+		b.Activity.Summary = preview
+	}, m.Width)
+}
+
+func toolArgPreview(toolName, rawDelta string) string {
+	s := strings.TrimSpace(cleanText(rawDelta))
+	if s == "" {
+		return ""
+	}
+	// Extract a partial path/command value if present in streamed JSON fragment.
+	hint := extractJSONStringHint(s, "path", "file_path", "file", "command", "query", "pattern")
+	if hint == "" {
+		hint = strings.Join(strings.Fields(s), " ")
+		if len(hint) > 48 {
+			hint = hint[:48] + "…"
+		}
+	}
+	verb := "Running"
+	switch toolName {
+	case "edit_file", "write_file", "apply_patch", "notebook_edit":
+		verb = "Editing"
+	case "read_file":
+		verb = "Reading"
+	case "search_files", "grep", "glob":
+		verb = "Searching"
+	case "list_directory":
+		verb = "Listing"
+	}
+	return verb + " " + hint + "…"
+}
+
+func extractJSONStringHint(s string, keys ...string) string {
+	for _, k := range keys {
+		needle := `"` + k + `"`
+		idx := strings.Index(s, needle)
+		if idx < 0 {
+			continue
+		}
+		rest := strings.TrimLeft(s[idx+len(needle):], " \t\n\r")
+		if !strings.HasPrefix(rest, ":") {
+			continue
+		}
+		rest = strings.TrimLeft(rest[1:], " \t\n\r")
+		if !strings.HasPrefix(rest, `"`) {
+			continue
+		}
+		rest = rest[1:]
+		var out strings.Builder
+		escaped := false
+		for i := 0; i < len(rest); i++ {
+			ch := rest[i]
+			if escaped {
+				out.WriteByte(ch)
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				break
+			}
+			out.WriteByte(ch)
+			if out.Len() >= 48 {
+				break
+			}
+		}
+		if val := strings.TrimSpace(out.String()); val != "" {
+			return val
+		}
+	}
+	return ""
 }

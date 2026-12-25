@@ -78,6 +78,7 @@ const (
 	EventTodoUpdate
 	EventActivityStarted
 	EventActivityCompleted
+	EventToolArgDelta
 	EventTurnFinished
 	EventFailure
 	EventCompactionStatus
@@ -173,6 +174,16 @@ const (
 	PickerRewindMode
 	// PickerBGJobs displays and manages background shell jobs (/ps).
 	PickerBGJobs
+	// PickerConfig displays and edits runtime configuration settings.
+	PickerConfig
+	// PickerSkills browses available skills with a detail preview.
+	PickerSkills
+	// PickerWorktrees lists and switches git worktrees.
+	PickerWorktrees
+	// PickerAgents lists active and recent subagents.
+	PickerAgents
+	// PickerStatusline toggles visible statusline footer badges.
+	PickerStatusline
 )
 
 // TodoItem is a protocol-neutral task checklist entry rendered in the TUI.
@@ -234,6 +245,10 @@ const (
 	ActionDeletePermissionRule
 	ActionToggleHookTrust
 	ActionReconnectMCP
+	ActionSendSideChat
+	ActionToggleSidePanel
+	ActionCopyFocusedBlock
+	ActionRemoveImageChip
 )
 
 // Action is a protocol-neutral runtime intent.
@@ -250,6 +265,7 @@ type Action struct {
 	InspectionGeneration uint64
 	PageDelta            int
 	SelectedOptions      []string
+	Canceled             bool
 }
 
 // ActionMsg carries a UI intent through Bubble Tea's message loop.

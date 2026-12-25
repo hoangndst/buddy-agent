@@ -186,7 +186,7 @@ func (m *Model) SelectLineAt(screenRow int) (string, bool) {
 
 // ActivateTranscriptAt toggles the activity block at a screen row, if present.
 func (m *Model) ActivateTranscriptAt(screenRow int) (bool, tea.Cmd) {
-	if m.HasInspection() {
+	if m.HasInspection() || m.HasSideChat() {
 		return false, nil
 	}
 	row, ok := m.transcriptBodyRow(screenRow)
@@ -213,7 +213,7 @@ func (m *Model) transcriptBodyRow(screenRow int) (int, bool) {
 }
 
 func (m *Model) transcriptBody() (int, int, []string) {
-	if m.HasPicker() || m.HasPendingApproval() || m.HasHelpModal() || m.HasAskUserModal() {
+	if m.HasPicker() || m.HasPendingApproval() || m.HasHelpModal() || m.HasAskUserModal() || m.HasSideChat() {
 		return 0, 0, nil
 	}
 	if m.HasInspection() {

@@ -274,11 +274,12 @@ func (m *ApprovalModal) View(request ApprovalRequest, width, height int) string 
 				maxLines--
 			}
 			limit := min(len(diffLines), maxLines)
+			diffFile := approvalDiffFilename(request.ArgumentsJSON, diffLines)
 			rows = append(rows, row(preview, panel))
 			for _, line := range diffLines[:limit] {
 				clean := safeLine(line)
-				visible := ansi.Truncate("  "+clean, width, "…")
-				rows = append(rows, styleDiffLine(clean, visible))
+				styled := "  " + styleDiffLineForFile(diffFile, clean, 0, max(1, width-2))
+				rows = append(rows, styled)
 				extra--
 			}
 			if truncated && extra > 0 {
@@ -404,3 +405,21 @@ func compactApprovalActions(request ApprovalRequest) string {
 }
 
 func approvalEditorWidth(width int) int { return max(1, min(68, width-8)) }
+
+func approvalDiffFilename(argumentsJSON string, diffLines []string) string {
+	var args map[string]any
+	if json.Unmarshal([]byte(argumentsJSON), &args) == nil && args != nil {
+		if path := firstStringArg(args, "path", "file_path", "file"); path != "" {
+			return path
+		}
+	}
+	for _, line := range diffLines {
+		if strings.HasPrefix(line, "+++ b/") {
+			return strings.TrimPrefix(line, "+++ b/")
+		}
+		if strings.HasPrefix(line, "--- a/") {
+			return strings.TrimPrefix(line, "--- a/")
+		}
+	}
+	return ""
+}

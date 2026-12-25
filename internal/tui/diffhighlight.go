@@ -1,7 +1,9 @@
 package tui
 
 import (
+	"image/color"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -42,15 +44,131 @@ func matchDiffLexer(filename string) chroma.Lexer {
 	return lex
 }
 
-func diffChromaStyle() *chroma.Style {
-	name := "monokai"
-	if isLightTerminal() {
-		name = "github"
+func hexIsLight(hex string) bool {
+	hex = strings.TrimPrefix(strings.TrimSpace(hex), "#")
+	if len(hex) != 6 {
+		return false
 	}
-	if s := styles.Get(name); s != nil {
-		return s
+	r, err1 := strconv.ParseUint(hex[0:2], 16, 8)
+	g, err2 := strconv.ParseUint(hex[2:4], 16, 8)
+	b, err3 := strconv.ParseUint(hex[4:6], 16, 8)
+	if err1 != nil || err2 != nil || err3 != nil {
+		return false
+	}
+	// Relative luminance approximation (BT.601).
+	lum := 0.299*float64(r) + 0.587*float64(g) + 0.114*float64(b)
+	return lum > 140
+}
+
+func activeThemeIsLight() bool {
+	t := currentTheme()
+	bgHex := t.ChatBg.dark
+	if isLightTerminal() {
+		bgHex = t.ChatBg.light
+	}
+	return hexIsLight(bgHex)
+}
+
+func diffChromaStyle() *chroma.Style {
+	t := currentTheme()
+	light := activeThemeIsLight()
+	var candidates []string
+	switch t.Name {
+	case "catppuccin":
+		if light {
+			candidates = []string{"catppuccin-latte", "github"}
+		} else {
+			candidates = []string{"catppuccin-mocha", "monokai"}
+		}
+	case "gruvbox":
+		if light {
+			candidates = []string{"gruvbox-light", "github"}
+		} else {
+			candidates = []string{"gruvbox", "monokai"}
+		}
+	case "tokyo-night":
+		if light {
+			candidates = []string{"github", "friendly"}
+		} else {
+			candidates = []string{"tokyonight-night", "dracula", "monokai"}
+		}
+	case "mono":
+		if light {
+			candidates = []string{"bw", "github"}
+		} else {
+			candidates = []string{"bw", "monokai"}
+		}
+	default:
+		if light {
+			candidates = []string{"github", "friendly"}
+		} else {
+			candidates = []string{"monokai", "dracula"}
+		}
+	}
+	for _, name := range candidates {
+		if s := styles.Get(name); s != nil && s != styles.Fallback {
+			return s
+		}
 	}
 	return styles.Fallback
+}
+
+func diffTintBgColor(kind string) (color.Color, bool) {
+	light := activeThemeIsLight()
+	switch kind {
+	case "+":
+		if light {
+			return lipgloss.Color("#E8F5E9"), true
+		}
+		return lipgloss.Color("#162B1E"), true
+	case "-":
+		if light {
+			return lipgloss.Color("#FDECEC"), true
+		}
+		return lipgloss.Color("#2E1719"), true
+	default:
+		return nil, false
+	}
+}
+
+func diffTintStyle(kind string) (lipgloss.Style, bool) {
+	bg, ok := diffTintBgColor(kind)
+	if !ok {
+		return lipgloss.NewStyle(), false
+	}
+	return lipgloss.NewStyle().Background(bg), true
+}
+
+func diffPrefixStyle(kind string) lipgloss.Style {
+	t := currentTheme()
+	st := lipgloss.NewStyle().Bold(true)
+	if bg, ok := diffTintStyle(kind); ok {
+		st = bg.Bold(true)
+	}
+	switch kind {
+	case "+":
+		return st.Foreground(pairColor(t.DiffAdd))
+	case "-":
+		return st.Foreground(pairColor(t.DiffDel))
+	default:
+		return st
+	}
+}
+
+func diffFallbackStyle(kind string) lipgloss.Style {
+	t := currentTheme()
+	st := lipgloss.NewStyle()
+	if bg, ok := diffTintStyle(kind); ok {
+		st = bg
+	}
+	switch kind {
+	case "+":
+		return st.Foreground(pairColor(t.DiffAdd))
+	case "-":
+		return st.Foreground(pairColor(t.DiffDel))
+	default:
+		return st
+	}
 }
 
 // highlightDiffCode applies Chroma syntax highlighting to a single line of code
@@ -61,21 +179,8 @@ func highlightDiffCode(filename, code, kind string) string {
 		return code
 	}
 	t := currentTheme()
-	var fallback lipgloss.Style
-	var bg lipgloss.Style
-	hasBg := false
-	switch kind {
-	case "+":
-		fallback = lipgloss.NewStyle().Foreground(pairColor(t.DiffAdd))
-		bg = lipgloss.NewStyle().Background(ThemeColor("#E8F5E9", "#162B1E"))
-		hasBg = true
-	case "-":
-		fallback = lipgloss.NewStyle().Foreground(pairColor(t.DiffDel))
-		bg = lipgloss.NewStyle().Background(ThemeColor("#FDECEC", "#2E1719"))
-		hasBg = true
-	default:
-		fallback = lipgloss.NewStyle()
-	}
+	fallback := diffFallbackStyle(kind)
+	bg, hasBg := diffTintStyle(kind)
 
 	lex := matchDiffLexer(filename)
 	if lex == nil || code == "" {
@@ -149,11 +254,11 @@ func styleDiffLineForFile(filename, fullLine string, col, width int) string {
 	case strings.HasPrefix(clean, "@@"):
 		return lipgloss.NewStyle().Foreground(pairColor(t.DiffHunk)).Render(ansi.Cut(clean, col, col+width))
 	case strings.HasPrefix(clean, "+"):
-		prefix := lipgloss.NewStyle().Bold(true).Foreground(pairColor(t.DiffAdd)).Render("+")
+		prefix := diffPrefixStyle("+").Render("+")
 		highlighted := prefix + highlightDiffCode(filename, clean[1:], "+")
 		return ansi.Cut(highlighted, col, col+width)
 	case strings.HasPrefix(clean, "-"):
-		prefix := lipgloss.NewStyle().Bold(true).Foreground(pairColor(t.DiffDel)).Render("-")
+		prefix := diffPrefixStyle("-").Render("-")
 		highlighted := prefix + highlightDiffCode(filename, clean[1:], "-")
 		return ansi.Cut(highlighted, col, col+width)
 	case strings.HasPrefix(clean, " "):
@@ -168,7 +273,6 @@ func renderSideBySideCell(filename, line string, colW int, kind string) string {
 	if diffColorDisabled() {
 		return padOrTruncate(line, colW)
 	}
-	t := currentTheme()
 	trimmed := padOrTruncate(line, colW)
 	if kind == "" && len(trimmed) > 0 {
 		return ansi.Cut(highlightDiffCode(filename, trimmed, " "), 0, colW)
@@ -178,15 +282,13 @@ func renderSideBySideCell(filename, line string, colW int, kind string) string {
 	}
 	prefixChar := trimmed[:1]
 	rest := trimmed[1:]
-	var prefixStyle lipgloss.Style
-	if kind == "+" {
-		prefixStyle = lipgloss.NewStyle().Bold(true).Foreground(pairColor(t.DiffAdd))
-	} else {
-		prefixStyle = lipgloss.NewStyle().Bold(true).Foreground(pairColor(t.DiffDel))
-	}
-	styled := prefixStyle.Render(prefixChar) + highlightDiffCode(filename, rest, kind)
+	styled := diffPrefixStyle(kind).Render(prefixChar) + highlightDiffCode(filename, rest, kind)
 	if pad := colW - ansi.StringWidth(styled); pad > 0 {
-		styled += strings.Repeat(" ", pad)
+		padStr := strings.Repeat(" ", pad)
+		if bg, ok := diffTintStyle(kind); ok {
+			padStr = bg.Render(padStr)
+		}
+		styled += padStr
 	}
 	return styled
 }

@@ -122,7 +122,12 @@ func RenderBlock(block TranscriptBlock, blocks []TranscriptBlock, width int, str
 			content += cleanText(block.Body)
 		}
 	case BlockSystemStatus:
-		content = mutedStyle.Render(cleanText(block.Body))
+		body := mutedStyle.Render(cleanText(block.Body))
+		if block.Header != "" {
+			content = titleStyle.Render(cleanText(block.Header)) + "\n" + body
+		} else {
+			content = body
+		}
 	case BlockActivityGroup:
 		if block.Work != nil && block.Collapsed {
 			content = toolStyle.Render(block.Work.label(true))

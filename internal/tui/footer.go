@@ -11,6 +11,16 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
+// StatuslineConfig controls which optional footer statusline badges are shown.
+type StatuslineConfig struct {
+	HideTokensPerSec bool
+	HideCost         bool
+	HideEffort       bool
+	HideVim          bool
+	HideContext      bool
+	HidePlan         bool
+}
+
 // Footer contains pre-rendered UI data for the transcript's bottom region.
 type Footer struct {
 	Policy                     PolicyView
@@ -41,6 +51,7 @@ type Footer struct {
 	ImageChips                 string
 	ScrollPill                 string
 	VimMode                    string
+	Statusline                 *StatuslineConfig
 }
 
 // RenderFooter lays out status, approvals, completions, and the composer.
@@ -163,38 +174,45 @@ func statusLine(f Footer) string {
 		color = pairColor(t.ToolRunning)
 	}
 	sep := mutedStyle.Render(" · ")
-	var extras []string
-	extraWidth := 0
-	if vm := strings.TrimSpace(f.VimMode); vm != "" {
-		vmColor := pairColor(t.Info)
-		if vm == "NORMAL" {
-			vmColor = pairColor(t.ToolRunning)
+	cfg := StatuslineConfig{}
+	if f.Statusline != nil {
+		cfg = *f.Statusline
+	}
+	type badge struct {
+		priority int // higher = kept longer; lower = shed first
+		rendered string
+		width    int
+	}
+	var badges []badge
+	if !cfg.HideVim {
+		if vm := strings.TrimSpace(f.VimMode); vm != "" {
+			vmColor := pairColor(t.Info)
+			if vm == "NORMAL" {
+				vmColor = pairColor(t.ToolRunning)
+			}
+			badges = append(badges, badge{priority: 4, rendered: lipgloss.NewStyle().Bold(true).Foreground(vmColor).Render(vm), width: 3 + ansi.StringWidth(vm)})
 		}
-		extras = append(extras, lipgloss.NewStyle().Bold(true).Foreground(vmColor).Render(vm))
-		extraWidth += 3 + ansi.StringWidth(vm)
 	}
-	if f.PlanMode {
-		extras = append(extras, lipgloss.NewStyle().Bold(true).Foreground(pairColor(t.DiffHunk)).Render("plan"))
-		extraWidth += 3 + ansi.StringWidth("plan")
+	if !cfg.HidePlan && f.PlanMode {
+		badges = append(badges, badge{priority: 6, rendered: lipgloss.NewStyle().Bold(true).Foreground(pairColor(t.DiffHunk)).Render("plan"), width: 3 + ansi.StringWidth("plan")})
 	}
-	if effort := strings.TrimSpace(f.ReasoningEffort); effort != "" {
-		extras = append(extras, mutedStyle.Render(effort))
-		extraWidth += 3 + ansi.StringWidth(effort)
+	if !cfg.HideEffort {
+		if effort := strings.TrimSpace(f.ReasoningEffort); effort != "" {
+			badges = append(badges, badge{priority: 3, rendered: mutedStyle.Render(effort), width: 3 + ansi.StringWidth(effort)})
+		}
 	}
-	if f.TokensPerSec > 0 {
+	if !cfg.HideTokensPerSec && f.TokensPerSec > 0 {
 		tpsLabel := fmt.Sprintf("%.0f t/s", f.TokensPerSec)
-		extras = append(extras, mutedStyle.Render(tpsLabel))
-		extraWidth += 3 + ansi.StringWidth(tpsLabel)
+		badges = append(badges, badge{priority: 1, rendered: mutedStyle.Render(tpsLabel), width: 3 + ansi.StringWidth(tpsLabel)})
 	}
-	if f.CostUSD > 0 {
+	if !cfg.HideCost && f.CostUSD > 0 {
 		costLabel := fmt.Sprintf("$%.4f", f.CostUSD)
 		if f.CostUSD >= 0.01 {
 			costLabel = fmt.Sprintf("$%.2f", f.CostUSD)
 		}
-		extras = append(extras, mutedStyle.Render(costLabel))
-		extraWidth += 3 + ansi.StringWidth(costLabel)
+		badges = append(badges, badge{priority: 2, rendered: mutedStyle.Render(costLabel), width: 3 + ansi.StringWidth(costLabel)})
 	}
-	if f.ContextTokensLimit > 0 {
+	if !cfg.HideContext && f.ContextTokensLimit > 0 {
 		pct := min(100, max(0, f.ContextTokensUsed*100/f.ContextTokensLimit))
 		ctxLabel := fmt.Sprintf("%d%% ctx", pct)
 		ctxStyle := mutedStyle
@@ -203,18 +221,44 @@ func statusLine(f Footer) string {
 		} else if pct >= 75 {
 			ctxStyle = toolRunning
 		}
-		extras = append(extras, ctxStyle.Render(ctxLabel))
-		extraWidth += 3 + ansi.StringWidth(ctxLabel)
+		badges = append(badges, badge{priority: 5, rendered: ctxStyle.Render(ctxLabel), width: 3 + ansi.StringWidth(ctxLabel)})
 	}
-	budget := max(1, f.Width-2-6-ansi.StringWidth(mode)-extraWidth)
-	if ansi.StringWidth(model)+ansi.StringWidth(dir) > budget {
-		dir = filepath.Base(dir)
+
+	const minReadable = 12
+	baseFixed := 2 + 6 + ansi.StringWidth(mode)
+	totalExtra := func() int {
+		sum := 0
+		for _, b := range badges {
+			sum += b.width
+		}
+		return sum
 	}
-	model = ansi.Truncate(model, max(1, budget-min(8, ansi.StringWidth(dir))), "…")
+	desiredDir := dir
+	shortDir := filepath.Base(dir)
+	minModelDir := min(minReadable, ansi.StringWidth(model)) + min(minReadable, ansi.StringWidth(shortDir))
+	// Shed lowest-priority badges progressively: t/s (1), $cost (2), effort (3), vim (4), ctx% (5), plan (6).
+	for shedLevel := 1; shedLevel <= 6; shedLevel++ {
+		if f.Width-baseFixed-totalExtra() >= minModelDir {
+			break
+		}
+		kept := badges[:0]
+		for _, b := range badges {
+			if b.priority > shedLevel {
+				kept = append(kept, b)
+			}
+		}
+		badges = kept
+	}
+	extraWidth := totalExtra()
+	budget := max(1, f.Width-baseFixed-extraWidth)
+	if ansi.StringWidth(model)+ansi.StringWidth(desiredDir) > budget {
+		dir = shortDir
+	}
+	model = ansi.Truncate(model, max(1, budget-min(minReadable, ansi.StringWidth(dir))), "…")
 	dir = ansi.Truncate(dir, max(1, budget-ansi.StringWidth(model)), "…")
 	line := lipgloss.NewStyle().Foreground(dot).Render("●") + " " + lipgloss.NewStyle().Bold(true).Foreground(pairColor(t.Model)).Render(model) + sep + lipgloss.NewStyle().Foreground(pairColor(t.Dir)).Render(dir) + sep + lipgloss.NewStyle().Bold(true).Foreground(color).Render(mode)
-	for _, extra := range extras {
-		line += sep + extra
+	for _, b := range badges {
+		line += sep + b.rendered
 	}
 	return line
 }

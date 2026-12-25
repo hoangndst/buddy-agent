@@ -47,9 +47,15 @@ type Composer struct {
 	completionStart  int
 	completionEnd    int
 
-	vimMode    bool
-	vimInsert  bool
-	vimPending string
+	vimMode         bool
+	vimInsert       bool
+	vimPending      string
+	vimCount        int
+	vimUndo         []string
+	vimVisual       bool
+	vimVisualStart  int
+	vimLastFind     rune
+	vimLastFindMode string
 }
 
 // NewComposer creates a focused composer with the supplied history store.
