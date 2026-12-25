@@ -1,6 +1,6 @@
 # CLI Reference
 
-`buddy-agent` provides a unified command-line interface with interactive conversation, one-shot task execution, background daemon management, and live session reattachment.
+`buddy-agent` provides a unified command-line interface with interactive conversation, one-shot and headless CI execution, git worktree isolation, usage telemetry, health diagnostics, background daemon management, and live session reattachment.
 
 ## Synopsis
 
@@ -12,12 +12,12 @@ buddy [command] [flags]
 ## Execution Modes
 
 ### 1. Interactive Conversation (Default)
-Running `buddy` without arguments in an interactive terminal starts the Bubble Tea terminal user interface:
+Running `buddy` without arguments in an interactive terminal starts the Bubble Tea v2 terminal user interface:
 ```bash
 buddy
 ```
 * Starts a new multi-turn conversation.
-* Communicates with the local background daemon over Unix domain socket.
+* Communicates with the local background daemon over a Unix domain socket.
 * Spawns the daemon automatically in the background if it is not already running.
 
 ### 2. Continue Previous Conversation
@@ -28,15 +28,38 @@ buddy --continue
 * Restores conversation transcript, turn history, and model profile from SQLite.
 * Exits with an informative message if no conversation exists in the current workspace.
 
-### 3. One-Shot Task Execution
-Submit a single task and stream events to stdout:
+### 3. One-Shot & Headless Execution (`-p`/`--print`, `--output-format`)
+Submit a single task without opening an interactive TUI:
 ```bash
 buddy "Inspect the repository and run all unit tests"
+buddy -p "Summarize recent changes" --output-format text
+buddy -p "List all failing tests" --output-format json
+buddy -p "Fix the build" --output-format stream-json
 ```
-* Submits task to the daemon or executes in-process if `--standalone` is passed.
-* Stream events render to stdout and exit upon completion.
+* `-p`, `--print <prompt>`: Run a single prompt non-interactively and print the result. Cannot be combined with positional task arguments or `--continue`.
+* `--output-format text|json|stream-json` (default: `text`):
+  * `text`: Streams human-readable output to stdout via the daemon (or in-process with `--standalone` or when `-i`/`--image` attachments are supplied).
+  * `json`: Runs in-process and emits a single final JSON object containing `type` (`"result"`), `session_id`, `text`, `usage` (`prompt_tokens`, `completion_tokens`, `reasoning_tokens`, `total_tokens`), `is_error`, and optional `error`.
+  * `stream-json`: Runs in-process and emits newline-delimited JSON (NDJSON) events for CI pipelines: `init`, `text_delta`, `reasoning_delta`, `tool_start`, `tool_result`, and final `result`.
 
-### 4. Standalone Mode
+### 4. Multimodal Image Attachments (`-i`/`--image`)
+Attach one or more workspace-relative image files (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, validated by magic bytes, capped at 10 MiB each) to a one-shot task:
+```bash
+buddy -i screenshot.png -p "Explain the layout bug shown here"
+```
+* Supplying `-i`/`--image` runs the task in-process so image payloads are attached directly to the model request.
+* In the interactive TUI, you can attach images inline with `@path/to/image.png`.
+
+### 5. Isolated Git Worktree Mode (`-w`/`--worktree`)
+Launch a session in an isolated git worktree under `.buddy/worktrees/<name>` on a new branch `buddy/<name>`:
+```bash
+buddy -w feature-x
+buddy --worktree
+```
+* When `<name>` is omitted, Buddy generates a timestamped name (for example `session-20261225-132400`).
+* If `<repoRoot>/.worktreeinclude` exists, matching relative regular files (such as `.env`) are copied into the new worktree using root-confined reads/writes (skipping symlinks, escapes, and `.git/`).
+
+### 6. Standalone Mode
 Execute entirely in-process without connecting to or spawning the background daemon:
 ```bash
 buddy --standalone [task...]
@@ -44,21 +67,21 @@ buddy --standalone [task...]
 * Uses an in-process conversation runtime and SQLite store.
 * Tool calls still require approval when running in-process.
 
-### Execution policy
+### Execution Policy
 
-Choose a policy on the command line. For a review that can automatically read workspace files, use
+Choose a policy on the command line. For a review that can automatically read workspace files, use:
 
 ```bash
 buddy --sandbox read-only --approval never --network disabled "Review the tests"
 ```
 
-To approve edits and run isolated shell commands without tool networking on supported Linux systems, use
+To approve edits and run isolated shell commands without tool networking on supported Linux or macOS systems, use:
 
 ```bash
 buddy --sandbox workspace-write --approval on-request --network disabled "Update the tests"
 ```
 
-`--yolo` selects full host filesystem and network access and runs tool calls without approval prompts. It cannot be combined with `--sandbox`, `--approval` or `--network`; it also cannot be used with `buddy resume`, which keeps the resumed session's existing policy. Project MCP configuration still requires its normal project trust approval.
+`--yolo` selects full host filesystem and network access and runs tool calls without approval prompts. It cannot be combined with `--sandbox`, `--approval`, or `--network`; it also cannot be used with `buddy resume`, which keeps the resumed session's existing policy. Project MCP configuration still requires its normal project trust approval.
 
 | Flag | Default | Behavior |
 |---|---|---|
@@ -68,33 +91,36 @@ buddy --sandbox workspace-write --approval on-request --network disabled "Update
 
 Delegated work requires approval and inherits the parent tool restrictions. Native file tools use workspace-rooted paths. Writes replace regular files and can change inode identity. Buddy continues writing its own history and runtime state.
 
-#### Restricted Bash on Linux
+#### Restricted Bash (Linux Bubblewrap & macOS Seatbelt)
 
-On Linux amd64 and arm64, restricted Bash requires `/usr/bin/bwrap`, user namespaces, seccomp, mount metadata and a compatible system layout. Restricted sessions omit Bash when the launcher is missing or unsupported. If sandbox setup fails, the command fails without retrying on the host. The `never` approval mode always omits Bash.
+On **Linux** (amd64 and arm64), restricted Bash requires `/usr/bin/bwrap`, user namespaces, seccomp, mount metadata, and a compatible system layout:
+- `read-only` mounts the project at `/workspace` without write access. `workspace-write` makes changes there visible to the host. With `full-access --network disabled`, Bash uses the writable workspace sandbox too.
+- Each command starts with a private temporary directory and home, a fixed search path, and selected read-only system tools and libraries.
+- Disabled networking uses a separate network namespace and denies new sockets.
+- Before each launch, Buddy rejects nested mounts, hard-linked regular files, and special files inside the workspace.
 
-- `read-only` mounts the project at `/workspace` without write access. `workspace-write` makes changes there visible to the host. Both allow approved shell calls. With `full-access --network disabled`, Bash uses the writable workspace sandbox too.
-- Each command starts with a private temporary directory and home, a fixed search path, and selected read-only system tools and libraries. Host credentials, user caches and custom toolchains may be unavailable. Files already inside the workspace, including secrets and repository metadata, remain accessible.
-- Disabled networking uses a separate network namespace and denies new sockets. Enabled networking permits IPv4 and IPv6 connections, including host services. Model-provider traffic is independent.
-- Before each launch Buddy checks the workspace for nested mounts, hard-linked regular files and special files. These cause rejection. The check assumes other host processes do not introduce new mounts or links during execution.
-- Restricted modes exclude MCP servers and dedicated memory and skill writers. Host-side integrations, resource limits and other processes are outside this shell boundary.
+On **macOS**, restricted Bash uses Seatbelt (`sandbox-exec`) with a generated SBPL profile:
+- `read-only` permits system library/binary reads and workspace reads while denying workspace and temp writes.
+- `workspace-write` adds read and write access to the workspace, `/private/tmp`, and `/private/var/folders` (for shell heredocs and temp-file readbacks).
+- `network disabled` emits `(deny network*)`.
 
-Use the same settings with `--continue` and when reopening a saved conversation. Buddy rejects a mismatch. One-shot `buddy resume` uses the flags supplied at resume time. An existing daemon must advertise policy support. Restart older daemons after their active work is safe to stop.
+On both platforms, if the sandbox launcher is missing or unsupported, restricted sessions omit Bash. If sandbox setup fails, the command fails without retrying on the host. The `never` approval mode always omits Bash. Restricted modes exclude MCP servers and dedicated memory and skill writers.
 
-### Interactive policy and approvals
+Use the same settings with `--continue` and when reopening a saved conversation. Buddy rejects a mismatch. One-shot `buddy resume` uses the flags supplied at resume time. An existing daemon must advertise policy support.
 
-The conversation footer shows the effective tool scope, approval mode and configured tool network setting when space permits. Use `/status` to see the workspace, model, runtime, Ctrl+C behavior, configured sandbox, tool restrictions and Bash and MCP availability. This local command does not send a model request. A detected Bubblewrap launcher still has to pass sandbox setup on each call.
+### Interactive Policy and Approvals
 
-Review the command or arguments before choosing `1` to allow once or `3` to deny. When offered, `2` allows the exact Bash command or the selected native read tool across paths for this session. Use `4` to inspect or edit the JSON, especially when the preview ends in an ellipsis. Enter approves the edited arguments once, Shift+Enter inserts a newline and Esc returns to the card. Below 20 columns or 12 rows, resize before allowing a request. Denial remains available outside the editor.
+The conversation footer shows the effective tool scope, approval mode, and configured tool network setting when space permits. Use `/status` to see the workspace, model, runtime, Ctrl+C behavior, configured sandbox, tool restrictions, and Bash/MCP availability.
 
-### Tool approval
+Review the command or arguments before choosing `1` to allow once or `3` to deny. When offered, `2` allows the exact Bash command or the selected native read tool across paths for this session. Use `4` to inspect or edit the JSON, especially when the preview ends in an ellipsis. Enter approves the edited arguments once, Shift+Enter inserts a newline, and Esc returns to the card.
 
-With the default policy, one-shot tasks, standalone execution, local fallback and attached one-shot sessions ask before each registered tool call, including reads and child-agent calls. Review the tool and arguments. Type `y` or `yes` and press Enter to allow one call. The default is denial.
+### Tool Approval
 
-Both input and output must be terminals for this prompt. Piped prompts, redirected output and line-mode conversations cannot grant tool approval. A model can continue after a denial, so completion alone does not establish that a requested command ran.
+With the default policy, one-shot tasks, standalone execution, local fallback, and attached one-shot sessions ask before each registered tool call, including reads and child-agent calls. Review the tool and arguments. Type `y` or `yes` and press Enter to allow one call. The default is denial.
+
+Both input and output must be terminals for this prompt. Piped prompts, redirected output, and line-mode conversations cannot grant tool approval.
 
 A one-shot daemon request expires after 15 minutes. Detaching or transferring control denies an outstanding request. New calls without a controller are denied. Interactive conversations retain their existing reconnect window and session approval options.
-
-This policy governs tool calls. MCP server startup follows [project approval](mcp.md#project-approval). With the default full-access and enabled network settings, approved commands run with the host user's filesystem and network access.
 
 ---
 
@@ -102,16 +128,50 @@ This policy governs tool calls. MCP server startup follows [project approval](mc
 
 | Flag | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `--config` | string | `""` | Path to custom configuration file (`buddy.yaml`). |
-| `--workspace` | string | `"."` | Target workspace directory path. |
-| `--socket` | string | `""` | Path to custom Unix domain socket (default: `~/.buddy/daemon.sock`). |
 | `--standalone` | bool | `false` | Run in-process without daemon connection or spawning. |
+| `--socket` | string | `""` | Path to custom Unix domain socket (default: platform default). |
 | `--continue` | bool | `false` | Resume the latest conversation in the active workspace. |
-| `-v`, `--verbose` | bool | `false` | Enable verbose debug logging to stderr. |
+| `-p`, `--print` | string | `""` | Run a single prompt non-interactively and print the result. |
+| `--output-format` | string | `text` | Headless output format: `text`, `json`, or `stream-json`. |
+| `-i`, `--image` | strings | `nil` | Attach workspace-relative image file(s) (`png`, `jpg`, `webp`, `gif`). |
+| `-w`, `--worktree` | string | `""` | Run in an isolated git worktree under `.buddy/worktrees/<name>`. |
+| `--sandbox` | string | `full-access` | Tool filesystem policy (`read-only`, `workspace-write`, `full-access`). |
+| `--approval` | string | `always` | Tool approval mode (`always`, `on-request`, `never`). |
+| `--network` | string | `enabled` | Tool network access (`disabled`, `enabled`). |
+| `--yolo` | bool | `false` | Full host access with no tool approval prompts. |
 
 ---
 
 ## Subcommands
+
+### `buddy stats`
+Show session token usage and estimated cost statistics from the SQLite trajectory store (read-only):
+
+```bash
+buddy stats [flags]
+```
+
+Flags:
+* `--days int` (default: `30`): Include sessions updated within the last N days (`0` for all time).
+* `--models`: Show per-model breakdown (`MODEL`, `SESSIONS`, `TURNS`, `INPUT`, `OUTPUT`, `EST. COST`).
+* `--all`: Aggregate statistics across all workspaces registered in `~/.buddy/workspaces.db`.
+
+### `buddy doctor`
+Run local environment health checks and print an aligned status checklist (`✓` ok, `!` warn, `✗` fail, `·` info):
+
+```bash
+buddy doctor
+```
+
+Checks:
+* Provider, API key, base URL, `BUDDY_API_TYPE`, and model configuration.
+* OS sandbox availability (Linux `bwrap`/seccomp or macOS `sandbox-exec`).
+* Local CLI tools (`git`, `rg`).
+* Language servers on `PATH` (`gopls`, `typescript-language-server`, `pyright-langserver`, `rust-analyzer`, `clangd`).
+* SQLite workspace database integrity (`PRAGMA quick_check(1)`).
+* Permission rules (`allow` / `ask` / `deny` counts from global and local policy files).
+* Project hooks and MCP config presence/trust status.
+* Custom commands and agents loaded from `.buddy/commands/*.md` and `.buddy/agents/*.md`.
 
 ### `buddy daemon start`
 Start the background daemon process.
@@ -145,18 +205,14 @@ buddy resume [session-id]
 * Rebuilds engine state and memory partitions from the latest durable snapshot.
 * Resumes execution at the next pending step.
 
-## Tool environment
+Other subcommand groups include `buddy mcp` (manage/trust MCP servers), `buddy session`, and `buddy doc`.
 
-Unrestricted Bash and stdio MCP servers inherit only these environment variables when present
-in the caller's environment.
+## Tool Environment
 
-- Command lookup and user directories use `PATH`, `HOME`, `USER`, `LOGNAME`, `USERPROFILE`, `USERNAME`, `SYSTEMROOT`, `WINDIR` and `PATHEXT`.
-- Locale and terminal settings include `LANG`, `LC_ALL`, `LC_CTYPE`, `TERM` and `TZ`.
-- Temporary directories use `TMPDIR`, `TMP` and `TEMP`.
+Unrestricted Bash and stdio MCP servers inherit only these environment variables when present in the caller's environment:
 
-Commands relying on exported API keys, proxy settings or custom variables may
-need adjustment. Explicit MCP server environment settings still apply after
-filtering. MCP configuration can expand variables from Buddy's environment.
-Review project MCP files before [approving them](mcp.md#project-approval) with `buddy mcp trust`. This filter
-does not restrict filesystem access, network access or access to credentials
-stored in files.
+- Command lookup and user directories: `PATH`, `HOME`, `USER`, `LOGNAME`, `USERPROFILE`, `USERNAME`, `SYSTEMROOT`, `WINDIR`, and `PATHEXT`.
+- Locale and terminal settings: `LANG`, `LC_ALL`, `LC_CTYPE`, `TERM`, and `TZ`.
+- Temporary directories: `TMPDIR`, `TMP`, and `TEMP`.
+
+Commands relying on exported API keys, proxy settings, or custom variables may need adjustment. Explicit MCP server environment settings still apply after filtering. Review project MCP files before [approving them](mcp.md#project-approval) with `buddy mcp trust`.
