@@ -69,3 +69,21 @@ func TestNativeToolsRegistersSkillsAndLSPWithPolicyGating(t *testing.T) {
 		t.Fatal("expected read-only NativeTools to omit manage_skill")
 	}
 }
+
+func TestNativeToolsWithCleanup_ReturnsIdempotentCleanup(t *testing.T) {
+	dir := t.TempDir()
+	mem := memory.NewManager(dir)
+	reg, cleanup, err := cmdutil.NativeToolsWithCleanup(
+		policy.Policy{Sandbox: "workspace-write", Approval: "on-request", Network: "enabled"},
+		dir, 10000, nil, mem,
+	)
+	if err != nil {
+		t.Fatalf("NativeToolsWithCleanup error: %v", err)
+	}
+	if reg == nil || cleanup == nil {
+		t.Fatalf("expected non-nil registry and cleanup, got reg_nil=%v cleanup_nil=%v", reg == nil, cleanup == nil)
+	}
+	// Cleanup must be safe to call multiple times.
+	cleanup()
+	cleanup()
+}

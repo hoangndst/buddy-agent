@@ -94,6 +94,7 @@ type anthropicContentBlock struct {
 	Type         string                 `json:"type"`
 	Text         string                 `json:"text,omitempty"`
 	Thinking     string                 `json:"thinking,omitempty"`
+	Signature    string                 `json:"signature,omitempty"`
 	Source       *anthropicImageSource  `json:"source,omitempty"`
 	ID           string                 `json:"id,omitempty"`
 	Name         string                 `json:"name,omitempty"`
@@ -173,7 +174,7 @@ func (p *AnthropicProvider) buildRequest(req GenerateRequest, stream bool) anthr
 		maxTokens = thinking.BudgetTokens + 4096
 	}
 
-	systemBlocks, messages := mapMessagesToAnthropic(attachImagesToLastUserMessage(req.Messages, req.PendingImages))
+	systemBlocks, messages := mapMessagesToAnthropicWithThinking(attachImagesToLastUserMessage(req.Messages, req.PendingImages), req.ThinkingBlocksByToolCall)
 
 	// Apply ephemeral prompt caching to the system boundary.
 	if len(systemBlocks) > 0 {
@@ -214,6 +215,10 @@ func (p *AnthropicProvider) buildRequest(req GenerateRequest, stream bool) anthr
 }
 
 func mapMessagesToAnthropic(msgs []openai.ChatCompletionMessageParamUnion) ([]anthropicSystemBlock, []anthropicMessage) {
+	return mapMessagesToAnthropicWithThinking(msgs, nil)
+}
+
+func mapMessagesToAnthropicWithThinking(msgs []openai.ChatCompletionMessageParamUnion, thinkingByToolCall map[string][]ThinkingBlock) ([]anthropicSystemBlock, []anthropicMessage) {
 	var systemBlocks []anthropicSystemBlock
 	var out []anthropicMessage
 
@@ -283,6 +288,22 @@ func mapMessagesToAnthropic(msgs []openai.ChatCompletionMessageParamUnion) ([]an
 		}
 		if msg.OfAssistant != nil {
 			var blocks []anthropicContentBlock
+			if len(thinkingByToolCall) > 0 && len(msg.OfAssistant.ToolCalls) > 0 {
+				for _, tc := range msg.OfAssistant.ToolCalls {
+					if tbs, ok := thinkingByToolCall[tc.ID]; ok && len(tbs) > 0 {
+						for _, tb := range tbs {
+							if tb.Signature != "" || tb.Thinking != "" {
+								blocks = append(blocks, anthropicContentBlock{
+									Type:      "thinking",
+									Thinking:  tb.Thinking,
+									Signature: tb.Signature,
+								})
+							}
+						}
+						break
+					}
+				}
+			}
 			if msg.OfAssistant.Content.OfString.Valid() && msg.OfAssistant.Content.OfString.Value != "" {
 				blocks = append(blocks, anthropicContentBlock{
 					Type: "text",
@@ -386,6 +407,7 @@ func (p *AnthropicProvider) Generate(ctx context.Context, req GenerateRequest) (
 
 	var textParts []string
 	var thinkingParts []string
+	var thinkingBlocks []ThinkingBlock
 	var toolCalls []ToolCall
 
 	for i, blk := range parsed.Content {
@@ -397,6 +419,12 @@ func (p *AnthropicProvider) Generate(ctx context.Context, req GenerateRequest) (
 		case "thinking":
 			if blk.Thinking != "" {
 				thinkingParts = append(thinkingParts, blk.Thinking)
+			}
+			if blk.Thinking != "" || blk.Signature != "" {
+				thinkingBlocks = append(thinkingBlocks, ThinkingBlock{
+					Thinking:  blk.Thinking,
+					Signature: blk.Signature,
+				})
 			}
 		case "tool_use":
 			id := blk.ID
@@ -427,6 +455,7 @@ func (p *AnthropicProvider) Generate(ctx context.Context, req GenerateRequest) (
 	return &GenerateResponse{
 		Content:          strings.Join(textParts, ""),
 		ReasoningContent: strings.Join(thinkingParts, "\n"),
+		ThinkingBlocks:   thinkingBlocks,
 		ToolCalls:        toolCalls,
 		Usage:            usage,
 		Protocol:         "anthropic",
@@ -453,12 +482,18 @@ func (p *AnthropicProvider) GenerateStreamWithCallbacks(ctx context.Context, req
 		name string
 		args strings.Builder
 	}
+	type activeThinkingBlock struct {
+		thinking  strings.Builder
+		signature strings.Builder
+	}
 
 	var (
 		textBuilder     strings.Builder
 		thinkingBuilder strings.Builder
 		activeTools     = make(map[int]*activeToolBlock)
 		toolOrder       []int
+		activeThinking  = make(map[int]*activeThinkingBlock)
+		thinkingOrder   []int
 		usage           TokenUsage
 		gotMessageStop  bool
 	)
@@ -491,17 +526,19 @@ func (p *AnthropicProvider) GenerateStreamWithCallbacks(ctx context.Context, req
 				Usage anthropicUsage `json:"usage"`
 			} `json:"message"`
 			ContentBlock struct {
-				Type     string          `json:"type"`
-				Text     string          `json:"text"`
-				Thinking string          `json:"thinking"`
-				ID       string          `json:"id"`
-				Name     string          `json:"name"`
-				Input    json.RawMessage `json:"input"`
+				Type      string          `json:"type"`
+				Text      string          `json:"text"`
+				Thinking  string          `json:"thinking"`
+				Signature string          `json:"signature"`
+				ID        string          `json:"id"`
+				Name      string          `json:"name"`
+				Input     json.RawMessage `json:"input"`
 			} `json:"content_block"`
 			Delta struct {
 				Type        string `json:"type"`
 				Text        string `json:"text"`
 				Thinking    string `json:"thinking"`
+				Signature   string `json:"signature"`
 				PartialJSON string `json:"partial_json"`
 			} `json:"delta"`
 			Usage anthropicUsage `json:"usage"`
@@ -536,7 +573,9 @@ func (p *AnthropicProvider) GenerateStreamWithCallbacks(ctx context.Context, req
 					}
 				}
 			case "thinking":
+				tb := &activeThinkingBlock{}
 				if ev.ContentBlock.Thinking != "" {
+					tb.thinking.WriteString(ev.ContentBlock.Thinking)
 					thinkingBuilder.WriteString(ev.ContentBlock.Thinking)
 					if cb.OnReasoningDelta != nil {
 						if err := cb.OnReasoningDelta(ev.ContentBlock.Thinking); err != nil {
@@ -544,6 +583,11 @@ func (p *AnthropicProvider) GenerateStreamWithCallbacks(ctx context.Context, req
 						}
 					}
 				}
+				if ev.ContentBlock.Signature != "" {
+					tb.signature.WriteString(ev.ContentBlock.Signature)
+				}
+				activeThinking[ev.Index] = tb
+				thinkingOrder = append(thinkingOrder, ev.Index)
 			case "tool_use":
 				tb := &activeToolBlock{
 					id:   ev.ContentBlock.ID,
@@ -568,12 +612,25 @@ func (p *AnthropicProvider) GenerateStreamWithCallbacks(ctx context.Context, req
 				}
 			case "thinking_delta":
 				if ev.Delta.Thinking != "" {
+					if tb, ok := activeThinking[ev.Index]; ok {
+						tb.thinking.WriteString(ev.Delta.Thinking)
+					}
 					thinkingBuilder.WriteString(ev.Delta.Thinking)
 					if cb.OnReasoningDelta != nil {
 						if err := cb.OnReasoningDelta(ev.Delta.Thinking); err != nil {
 							return err
 						}
 					}
+				}
+			case "signature_delta":
+				if ev.Delta.Signature != "" {
+					tb, ok := activeThinking[ev.Index]
+					if !ok {
+						tb = &activeThinkingBlock{}
+						activeThinking[ev.Index] = tb
+						thinkingOrder = append(thinkingOrder, ev.Index)
+					}
+					tb.signature.WriteString(ev.Delta.Signature)
 				}
 			case "input_json_delta":
 				if tb, ok := activeTools[ev.Index]; ok {
@@ -649,10 +706,25 @@ func (p *AnthropicProvider) GenerateStreamWithCallbacks(ctx context.Context, req
 		})
 	}
 
+	var thinkingBlocks []ThinkingBlock
+	if len(thinkingOrder) > 0 {
+		thinkingBlocks = make([]ThinkingBlock, 0, len(thinkingOrder))
+		for _, idx := range thinkingOrder {
+			tb := activeThinking[idx]
+			if tb.thinking.Len() > 0 || tb.signature.Len() > 0 {
+				thinkingBlocks = append(thinkingBlocks, ThinkingBlock{
+					Thinking:  tb.thinking.String(),
+					Signature: tb.signature.String(),
+				})
+			}
+		}
+	}
+
 	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	return &GenerateResponse{
 		Content:          textBuilder.String(),
 		ReasoningContent: thinkingBuilder.String(),
+		ThinkingBlocks:   thinkingBlocks,
 		ToolCalls:        toolCalls,
 		Usage:            usage,
 		Protocol:         "anthropic",

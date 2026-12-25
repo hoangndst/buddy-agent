@@ -32,6 +32,11 @@ func (t *RepoMapTool) ReadOnly() bool {
 	return true
 }
 
+// WorkspaceConfined reports that repo_map restricts traversal to its workspace.
+func (t *RepoMapTool) WorkspaceConfined() bool {
+	return true
+}
+
 // Description returns a concise description for LLM tool selection.
 func (t *RepoMapTool) Description() string {
 	return "Generate a compact structural repository map (types, structs, interfaces, functions, methods) ranked by Personalized PageRank to understand codebase architecture in a small token budget."

@@ -259,7 +259,11 @@ type Engine struct {
 	memoryMgr                *memory.Manager
 	eventHandler             EventHandler
 	policy                   policy.Policy
+	permissionRules          *policy.PermissionRules
+	rawToolInterceptor       ToolInterceptor
 	toolInterceptor          ToolInterceptor
+	thinkingBlocksByToolCall map[string][]provider.ThinkingBlock
+	thoughtSigsByToolCall    map[string]string
 	postEditDiagnostics      PostEditDiagnosticsFunc
 	hookRunner               *hooks.Runner
 	store                    persistence.Store
@@ -288,6 +292,9 @@ func (e *Engine) SetConversationBoundaryHook(hook func(context.Context, string, 
 
 // SetToolInterceptor installs the tool authorization callback on this engine and its subagent tool.
 func (e *Engine) SetToolInterceptor(interceptor ToolInterceptor) {
+	e.stateMu.Lock()
+	e.rawToolInterceptor = interceptor
+	e.stateMu.Unlock()
 	interceptor = e.authorize(interceptor)
 	e.toolInterceptor = interceptor
 	if e.registry != nil {
@@ -1019,12 +1026,9 @@ func (e *Engine) Resume(ctx context.Context, sessionID string, maxStepsOverride 
 	for i, tr := range turnRecords {
 		trailingBlocks[i] = mapTurnRecordToBlock(tr)
 		for _, tc := range tr.ToolCalls {
-			if tc.ExitCode == 0 && (tc.Name == "write_file" || tc.Name == "edit_file") {
-				var args struct{ Path string }
-				if json.Unmarshal([]byte(tc.Args), &args) == nil && args.Path != "" {
-					if path := normalizeWorkspacePath(e.workspaceDir, args.Path); path != "" {
-						tracker.RecordFileAccess(path, "modified")
-					}
+			if tc.ExitCode == 0 {
+				for _, path := range extractModifiedToolPaths(e.workspaceDir, tc.Name, json.RawMessage(tc.Args)) {
+					tracker.RecordFileAccess(path, "modified")
 				}
 			}
 			if tc.ExitCode != 0 {
@@ -1190,14 +1194,17 @@ func (e *Engine) executeLoop(
 				}
 			}
 			_, activeModel, activeCompClient := e.currentProviderAndModel()
+			thinkingBlocks, thoughtSigs := e.snapshotThinkingMetadata()
 			genReq := provider.GenerateRequest{
-				Model:           activeModel,
-				Messages:        session.CompileMessages(),
-				PendingImages:   turnImages,
-				Tools:           e.registry.Tools(),
-				ReasoningEffort: e.ReasoningEffort(),
-				IsLocal:         e.isLocal,
-				LocalNumCtx:     session.MaxContextTokens(),
+				Model:                       activeModel,
+				Messages:                    session.CompileMessages(),
+				PendingImages:               turnImages,
+				Tools:                       e.registry.Tools(),
+				ReasoningEffort:             e.ReasoningEffort(),
+				IsLocal:                     e.isLocal,
+				LocalNumCtx:                 session.MaxContextTokens(),
+				ThinkingBlocksByToolCall:    thinkingBlocks,
+				ThoughtSignaturesByToolCall: thoughtSigs,
 			}
 
 			startCall := time.Now()
@@ -1299,6 +1306,9 @@ func (e *Engine) executeLoop(
 				Usage:     genResp.Usage,
 			})
 		}
+
+		// Record provider thinking blocks and thought signatures for faithful multi-turn replay.
+		e.recordThinkingMetadata(genResp)
 
 		// If no tools called, task has concluded
 		if len(genResp.ToolCalls) == 0 {
@@ -1642,14 +1652,9 @@ func (e *Engine) executeLoop(
 			}
 			toolDuration := time.Since(startTool)
 			exitCode := parseToolExitCode(result)
-			if !blockedByPlanMode && denied == nil && !blockedByHook && exitCode == 0 && (tc.Name == "write_file" || tc.Name == "edit_file") {
-				var fileArgs struct {
-					Path string `json:"path"`
-				}
-				if json.Unmarshal(args, &fileArgs) == nil && fileArgs.Path != "" {
-					if path := normalizeWorkspacePath(e.workspaceDir, fileArgs.Path); path != "" {
-						session.RecordFileAccess(path, "modified")
-					}
+			if !blockedByPlanMode && denied == nil && !blockedByHook && exitCode == 0 {
+				for _, path := range extractModifiedToolPaths(e.workspaceDir, tc.Name, args) {
+					session.RecordFileAccess(path, "modified")
 				}
 			}
 			if !blockedByPlanMode && denied == nil && !blockedByHook && exitCode == 0 {
@@ -1661,8 +1666,9 @@ func (e *Engine) executeLoop(
 				session.RecordError(fmt.Sprintf("%s: %s", tc.Name, result))
 			}
 
-			// Invariant refresh: reload system anchor if durable notes were updated
-			if !blockedByPlanMode && denied == nil && tc.Name == "save_memory" {
+			// Invariant refresh: reload system anchor if durable notes or skills were updated
+			if !blockedByPlanMode && denied == nil && !blockedByHook && exitCode == 0 && e.memoryMgr != nil &&
+				(tc.Name == "save_memory" || tc.Name == "create_skill" || tc.Name == "manage_skill") {
 				if refreshedPrompt, err := e.memoryMgr.LoadSystemPrompt(); err == nil {
 					session.ReloadSystemAnchor(refreshedPrompt)
 				}
@@ -1962,6 +1968,63 @@ func (e *Engine) callProviderNonStreamingWithRetry(ctx context.Context, req prov
 	return resp, nil
 }
 
+func (e *Engine) recordThinkingMetadata(resp *provider.GenerateResponse) {
+	if resp == nil || len(resp.ToolCalls) == 0 {
+		return
+	}
+	hasThinking := len(resp.ThinkingBlocks) > 0
+	hasSig := false
+	for _, tc := range resp.ToolCalls {
+		if tc.ThoughtSignature != "" {
+			hasSig = true
+			break
+		}
+	}
+	if !hasThinking && !hasSig {
+		return
+	}
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
+	if hasThinking {
+		if e.thinkingBlocksByToolCall == nil {
+			e.thinkingBlocksByToolCall = make(map[string][]provider.ThinkingBlock)
+		}
+		cp := make([]provider.ThinkingBlock, len(resp.ThinkingBlocks))
+		copy(cp, resp.ThinkingBlocks)
+		e.thinkingBlocksByToolCall[resp.ToolCalls[0].ID] = cp
+	}
+	if hasSig {
+		if e.thoughtSigsByToolCall == nil {
+			e.thoughtSigsByToolCall = make(map[string]string)
+		}
+		for _, tc := range resp.ToolCalls {
+			if tc.ThoughtSignature != "" {
+				e.thoughtSigsByToolCall[tc.ID] = tc.ThoughtSignature
+			}
+		}
+	}
+}
+
+func (e *Engine) snapshotThinkingMetadata() (map[string][]provider.ThinkingBlock, map[string]string) {
+	e.stateMu.RLock()
+	defer e.stateMu.RUnlock()
+	var tbs map[string][]provider.ThinkingBlock
+	if len(e.thinkingBlocksByToolCall) > 0 {
+		tbs = make(map[string][]provider.ThinkingBlock, len(e.thinkingBlocksByToolCall))
+		for k, v := range e.thinkingBlocksByToolCall {
+			tbs[k] = v
+		}
+	}
+	var sigs map[string]string
+	if len(e.thoughtSigsByToolCall) > 0 {
+		sigs = make(map[string]string, len(e.thoughtSigsByToolCall))
+		for k, v := range e.thoughtSigsByToolCall {
+			sigs[k] = v
+		}
+	}
+	return tbs, sigs
+}
+
 // canRunConcurrently reports whether a tool call can safely run in parallel with
 // adjacent concurrent-safe calls without bypassing interactive approvals or mutating ordering.
 func (e *Engine) canRunConcurrently(tc provider.ToolCall) bool {
@@ -1973,6 +2036,12 @@ func (e *Engine) canRunConcurrently(tc provider.ToolCall) bool {
 		return false
 	}
 	if e.PlanMode() && !isPlanModeAllowedTool(tool) {
+		return false
+	}
+	// Permission rules (Deny / Ask) must always route through the sequential
+	// authorization path so parallel batches can never bypass them.
+	switch e.evaluatePermissionRuleMatch(tc.Name, json.RawMessage(tc.Arguments)) {
+	case ruleMatchDeny, ruleMatchAsk:
 		return false
 	}
 	if e.toolInterceptor == nil {

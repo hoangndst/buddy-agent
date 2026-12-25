@@ -69,6 +69,30 @@ func Load() (*Config, error) {
 		apiType = "auto"
 	}
 
+	explicitBuddyKey := getEnv("BUDDY_API_KEY", "")
+	openaiKey := getEnv("OPENAI_API_KEY", "")
+	anthropicKey := getEnv("ANTHROPIC_API_KEY", "")
+	geminiKey := getEnv("GEMINI_API_KEY", getEnv("GOOGLE_API_KEY", ""))
+
+	defaultAPIKey := openaiKey
+	switch apiType {
+	case "anthropic":
+		defaultAPIKey = anthropicKey
+	case "gemini":
+		defaultAPIKey = geminiKey
+	case "auto":
+		if explicitBuddyKey == "" && openaiKey == "" {
+			switch {
+			case anthropicKey != "":
+				apiType = "anthropic"
+				defaultAPIKey = anthropicKey
+			case geminiKey != "":
+				apiType = "gemini"
+				defaultAPIKey = geminiKey
+			}
+		}
+	}
+
 	defaultBaseURL := "http://localhost:11434/v1"
 	switch apiType {
 	case "anthropic":
@@ -78,16 +102,10 @@ func Load() (*Config, error) {
 	}
 	baseURL := getEnv("BUDDY_BASE_URL", getEnv("OPENAI_BASE_URL", defaultBaseURL))
 
-	defaultAPIKey := ""
-	switch apiType {
-	case "anthropic":
-		defaultAPIKey = getEnv("ANTHROPIC_API_KEY", "")
-	case "gemini":
-		defaultAPIKey = getEnv("GEMINI_API_KEY", getEnv("GOOGLE_API_KEY", ""))
-	default:
-		defaultAPIKey = getEnv("OPENAI_API_KEY", "")
+	apiKey := explicitBuddyKey
+	if apiKey == "" {
+		apiKey = defaultAPIKey
 	}
-	apiKey := getEnv("BUDDY_API_KEY", defaultAPIKey)
 
 	reasoningEffort := strings.ToLower(strings.TrimSpace(getEnv("BUDDY_REASONING_EFFORT", "")))
 	switch reasoningEffort {

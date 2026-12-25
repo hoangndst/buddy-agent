@@ -36,14 +36,23 @@ type ReasoningStreamProvider interface {
 
 // GenerateRequest defines canonical parameters for an LLM turn.
 type GenerateRequest struct {
-	Model           string
-	Messages        []openai.ChatCompletionMessageParamUnion
-	PendingImages   []ImagePart
-	Tools           []tools.Tool
-	ReasoningEffort string
-	MaxTokens       int
-	IsLocal         bool
-	LocalNumCtx     int
+	Model                       string
+	Messages                    []openai.ChatCompletionMessageParamUnion
+	PendingImages               []ImagePart
+	Tools                       []tools.Tool
+	ReasoningEffort             string
+	MaxTokens                   int
+	IsLocal                     bool
+	LocalNumCtx                 int
+	ThinkingBlocksByToolCall    map[string][]ThinkingBlock
+	ThoughtSignaturesByToolCall map[string]string
+}
+
+// ThinkingBlock captures a provider-issued thinking/reasoning block with its
+// opaque signature for faithful multi-turn replay (e.g. Anthropic thinking blocks).
+type ThinkingBlock struct {
+	Thinking  string `json:"thinking,omitempty"`
+	Signature string `json:"signature,omitempty"`
 }
 
 // Message is a provider-neutral message carrying optional multimodal image attachments.
@@ -55,9 +64,10 @@ type Message struct {
 
 // ToolCall represents a normalized tool call invocation.
 type ToolCall struct {
-	ID        string
-	Name      string
-	Arguments string
+	ID               string
+	Name             string
+	Arguments        string
+	ThoughtSignature string `json:"thought_signature,omitempty"`
 }
 
 // TokenUsage holds prompt, completion, cache, and reasoning token metrics.
@@ -77,6 +87,7 @@ type Usage = TokenUsage
 type GenerateResponse struct {
 	Content          string
 	ReasoningContent string
+	ThinkingBlocks   []ThinkingBlock
 	ToolCalls        []ToolCall
 	Usage            TokenUsage
 	Protocol         string

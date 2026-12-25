@@ -63,6 +63,7 @@ type geminiInlineData struct {
 type geminiPart struct {
 	Text             string                  `json:"text,omitempty"`
 	Thought          bool                    `json:"thought,omitempty"`
+	ThoughtSignature string                  `json:"thoughtSignature,omitempty"`
 	InlineData       *geminiInlineData       `json:"inlineData,omitempty"`
 	FunctionCall     *geminiFunctionCall     `json:"functionCall,omitempty"`
 	FunctionResponse *geminiFunctionResponse `json:"functionResponse,omitempty"`
@@ -150,7 +151,7 @@ func (p *GeminiProvider) endpointURL(model string, stream bool) string {
 }
 
 func (p *GeminiProvider) buildRequest(req GenerateRequest) geminiRequest {
-	sysInstruction, contents := mapMessagesToGemini(attachImagesToLastUserMessage(req.Messages, req.PendingImages))
+	sysInstruction, contents := mapMessagesToGeminiWithSignatures(attachImagesToLastUserMessage(req.Messages, req.PendingImages), req.ThoughtSignaturesByToolCall)
 
 	var gemTools []geminiTool
 	if len(req.Tools) > 0 {
@@ -218,6 +219,10 @@ func sanitizeGeminiSchema(schema any) any {
 }
 
 func mapMessagesToGemini(msgs []openai.ChatCompletionMessageParamUnion) (*geminiContent, []geminiContent) {
+	return mapMessagesToGeminiWithSignatures(msgs, nil)
+}
+
+func mapMessagesToGeminiWithSignatures(msgs []openai.ChatCompletionMessageParamUnion, thoughtSigs map[string]string) (*geminiContent, []geminiContent) {
 	var sysParts []geminiPart
 	var contents []geminiContent
 	callIDToName := make(map[string]string)
@@ -284,6 +289,7 @@ func mapMessagesToGemini(msgs []openai.ChatCompletionMessageParamUnion) (*gemini
 					_ = json.Unmarshal([]byte(trimmed), &argsMap)
 				}
 				parts = append(parts, geminiPart{
+					ThoughtSignature: thoughtSigs[tc.ID],
 					FunctionCall: &geminiFunctionCall{
 						ID:   tc.ID,
 						Name: tc.Function.Name,
@@ -373,6 +379,7 @@ func consumeGeminiChunk(
 	chunk *geminiResponse,
 	textBuilder *strings.Builder,
 	thoughtBuilder *strings.Builder,
+	thinkingBlocks *[]ThinkingBlock,
 	toolCalls *[]ToolCall,
 	usage *TokenUsage,
 	cb StreamCallbacks,
@@ -401,6 +408,12 @@ func consumeGeminiChunk(
 					}
 				}
 			}
+			if part.ThoughtSignature != "" && thinkingBlocks != nil {
+				*thinkingBlocks = append(*thinkingBlocks, ThinkingBlock{
+					Thinking:  part.Text,
+					Signature: part.ThoughtSignature,
+				})
+			}
 			continue
 		}
 		if part.Text != "" {
@@ -422,9 +435,10 @@ func consumeGeminiChunk(
 				id = fmt.Sprintf("call_%d", len(*toolCalls)+1)
 			}
 			*toolCalls = append(*toolCalls, ToolCall{
-				ID:        id,
-				Name:      part.FunctionCall.Name,
-				Arguments: args,
+				ID:               id,
+				Name:             part.FunctionCall.Name,
+				Arguments:        args,
+				ThoughtSignature: part.ThoughtSignature,
 			})
 		}
 	}
@@ -448,16 +462,18 @@ func (p *GeminiProvider) Generate(ctx context.Context, req GenerateRequest) (*Ge
 	var (
 		textBuilder    strings.Builder
 		thoughtBuilder strings.Builder
+		thinkingBlocks []ThinkingBlock
 		toolCalls      []ToolCall
 		usage          TokenUsage
 	)
-	if err := consumeGeminiChunk(&parsed, &textBuilder, &thoughtBuilder, &toolCalls, &usage, StreamCallbacks{}); err != nil {
+	if err := consumeGeminiChunk(&parsed, &textBuilder, &thoughtBuilder, &thinkingBlocks, &toolCalls, &usage, StreamCallbacks{}); err != nil {
 		return nil, err
 	}
 
 	return &GenerateResponse{
 		Content:          textBuilder.String(),
 		ReasoningContent: thoughtBuilder.String(),
+		ThinkingBlocks:   thinkingBlocks,
 		ToolCalls:        toolCalls,
 		Usage:            usage,
 		Protocol:         "gemini",
@@ -482,6 +498,7 @@ func (p *GeminiProvider) GenerateStreamWithCallbacks(ctx context.Context, req Ge
 	var (
 		textBuilder    strings.Builder
 		thoughtBuilder strings.Builder
+		thinkingBlocks []ThinkingBlock
 		toolCalls      []ToolCall
 		usage          TokenUsage
 		sawChunk       bool
@@ -505,7 +522,7 @@ func (p *GeminiProvider) GenerateStreamWithCallbacks(ctx context.Context, req Ge
 			return fmt.Errorf("decode gemini SSE chunk: %w", err)
 		}
 		sawChunk = true
-		return consumeGeminiChunk(&chunk, &textBuilder, &thoughtBuilder, &toolCalls, &usage, cb)
+		return consumeGeminiChunk(&chunk, &textBuilder, &thoughtBuilder, &thinkingBlocks, &toolCalls, &usage, cb)
 	}
 
 	for scanner.Scan() {
@@ -538,6 +555,7 @@ func (p *GeminiProvider) GenerateStreamWithCallbacks(ctx context.Context, req Ge
 	return &GenerateResponse{
 		Content:          textBuilder.String(),
 		ReasoningContent: thoughtBuilder.String(),
+		ThinkingBlocks:   thinkingBlocks,
 		ToolCalls:        toolCalls,
 		Usage:            usage,
 		Protocol:         "gemini",

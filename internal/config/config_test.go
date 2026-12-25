@@ -294,3 +294,54 @@ func TestStepLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadAutoAPITypeProviderKeyFallback(t *testing.T) {
+	t.Run("anthropic fallback", func(t *testing.T) {
+		os.Clearenv()
+		t.Setenv("ANTHROPIC_API_KEY", "sk-ant-fallback")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load error: %v", err)
+		}
+		if cfg.APIType != "anthropic" || cfg.APIKey != "sk-ant-fallback" || cfg.BaseURL != "https://api.anthropic.com" {
+			t.Fatalf("unexpected config: %+v", cfg)
+		}
+	})
+
+	t.Run("gemini fallback", func(t *testing.T) {
+		os.Clearenv()
+		t.Setenv("GEMINI_API_KEY", "gem-fallback")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load error: %v", err)
+		}
+		if cfg.APIType != "gemini" || cfg.APIKey != "gem-fallback" || cfg.BaseURL != "https://generativelanguage.googleapis.com" {
+			t.Fatalf("unexpected config: %+v", cfg)
+		}
+	})
+
+	t.Run("google api key fallback", func(t *testing.T) {
+		os.Clearenv()
+		t.Setenv("GOOGLE_API_KEY", "google-fallback")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load error: %v", err)
+		}
+		if cfg.APIType != "gemini" || cfg.APIKey != "google-fallback" || cfg.BaseURL != "https://generativelanguage.googleapis.com" {
+			t.Fatalf("unexpected config: %+v", cfg)
+		}
+	})
+
+	t.Run("openai key takes precedence over anthropic fallback", func(t *testing.T) {
+		os.Clearenv()
+		t.Setenv("OPENAI_API_KEY", "sk-openai")
+		t.Setenv("ANTHROPIC_API_KEY", "sk-ant")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load error: %v", err)
+		}
+		if cfg.APIType != "auto" || cfg.APIKey != "sk-openai" {
+			t.Fatalf("unexpected config: %+v", cfg)
+		}
+	})
+}
