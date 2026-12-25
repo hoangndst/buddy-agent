@@ -382,12 +382,6 @@ func newStreamableTransportWithOAuth(serverName string, srv ServerConfig, tokenP
 	}
 
 	var rt http.RoundTripper = http.DefaultTransport
-	if len(srv.Headers) > 0 {
-		rt = &headerRoundTripper{
-			base:    rt,
-			headers: srv.Headers,
-		}
-	}
 
 	if serverName != "" && tokenPath != "" {
 		tokens, err := LoadOAuthTokens(tokenPath)
@@ -417,6 +411,15 @@ func newStreamableTransportWithOAuth(serverName string, srv ServerConfig, tokenP
 				source:     src,
 				lastToken:  &cp,
 			}
+		}
+	}
+
+	// Wrap headerRoundTripper outside oauthRoundTripper so explicit Authorization
+	// headers are already set before oauthRoundTripper checks them.
+	if len(srv.Headers) > 0 {
+		rt = &headerRoundTripper{
+			base:    rt,
+			headers: srv.Headers,
 		}
 	}
 

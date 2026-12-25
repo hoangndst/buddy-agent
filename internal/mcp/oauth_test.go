@@ -112,9 +112,20 @@ func TestStreamableTransport_ExplicitAuthHeaderTakesPrecedence(t *testing.T) {
 	}))
 	defer apiSrv.Close()
 
+	refreshCalled := false
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		refreshCalled = true
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer tokenSrv.Close()
+
 	tokenPath := filepath.Join(t.TempDir(), ".buddy", "mcp-oauth.json")
 	if err := SaveOAuthTokens(tokenPath, OAuthTokenStore{
-		"docs": &oauth2.Token{AccessToken: "oauth-token"},
+		"docs": &oauth2.Token{
+			AccessToken:  "stale-oauth-token",
+			RefreshToken: "refresh-token",
+			Expiry:       time.Now().Add(-5 * time.Minute),
+		},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -123,6 +134,9 @@ func TestStreamableTransport_ExplicitAuthHeaderTakesPrecedence(t *testing.T) {
 		URL: apiSrv.URL,
 		Headers: map[string]string{
 			"Authorization": "Bearer explicit-header-token",
+		},
+		OAuth: &OAuthConfig{
+			TokenURL: tokenSrv.URL,
 		},
 	}, tokenPath)
 	if err != nil {
@@ -136,5 +150,8 @@ func TestStreamableTransport_ExplicitAuthHeaderTakesPrecedence(t *testing.T) {
 
 	if gotAuth != "Bearer explicit-header-token" {
 		t.Fatalf("Authorization header = %q, want explicit header", gotAuth)
+	}
+	if refreshCalled {
+		t.Fatalf("OAuth token refresh must not be called when explicit Authorization header is configured")
 	}
 }

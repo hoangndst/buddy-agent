@@ -15,6 +15,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/hoangndst/buddy-agent/internal/execenv"
+	"github.com/hoangndst/buddy-agent/internal/tools/subprocess"
 )
 
 // Option configures hook config loading and execution behavior.
@@ -88,7 +91,7 @@ func LoadConfig(projectDir, userHome string, opts ...Option) (*Config, error) {
 	// 2. Project hooks (.buddy/hooks.json), gated by explicit trust
 	if projectDir != "" {
 		projPath := filepath.Join(projectDir, ".buddy", "hooks.json")
-		data, err := readProjectFile(projPath)
+		data, err := readProjectFile(projectDir)
 		if err != nil && !os.IsNotExist(err) {
 			return nil, fmt.Errorf("read project hooks config (%s): %w", projPath, err)
 		}
@@ -324,20 +327,59 @@ func (r *Runner) execCommand(ctx context.Context, command string, stdinData []by
 	if r.opts.workDir != "" {
 		cmd.Dir = r.opts.workDir
 	}
-	if r.opts.env != nil {
-		cmd.Env = r.opts.env
-	}
+	cmd.Env = execenv.Filter(r.opts.env)
 	cmd.Stdin = bytes.NewReader(stdinData)
+	cmd.WaitDelay = 500 * time.Millisecond
+
+	sup := subprocess.NewSupervisor()
+	if err := sup.PrepareCmd(cmd); err != nil {
+		return "", "", -1, fmt.Errorf("prepare hook process group: %w", err)
+	}
+	defer func() { _ = sup.Close() }()
 
 	outBuf := &limitedBuffer{limit: maxHookOutputBytes}
 	errBuf := &limitedBuffer{limit: maxHookOutputBytes}
 	cmd.Stdout = outBuf
 	cmd.Stderr = errBuf
 
-	runErr := cmd.Run()
+	if err := cmd.Start(); err != nil {
+		return "", "", -1, err
+	}
+	if err := sup.AttachProcess(cmd); err != nil {
+		_ = sup.Terminate(false)
+		_ = cmd.Wait()
+		return "", "", -1, fmt.Errorf("attach hook process supervisor: %w", err)
+	}
+
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- cmd.Wait()
+	}()
+
+	var runErr error
+	timedOut := false
+	select {
+	case runErr = <-waitDone:
+	case <-runCtx.Done():
+		timedOut = errors.Is(runCtx.Err(), context.DeadlineExceeded)
+		_ = sup.Terminate(true)
+		select {
+		case runErr = <-waitDone:
+		case <-time.After(500 * time.Millisecond):
+			_ = sup.Terminate(false)
+			runErr = <-waitDone
+		}
+	}
+	if timedOut || sup.IsAlive() {
+		_ = sup.Terminate(false)
+	}
+
 	stdout = outBuf.String()
 	stderr = errBuf.String()
 
+	if timedOut {
+		return stdout, stderr, -1, context.DeadlineExceeded
+	}
 	if runErr == nil {
 		return stdout, stderr, 0, nil
 	}

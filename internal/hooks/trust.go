@@ -45,15 +45,23 @@ func trustPath(projectDir, userHome string) (string, string, error) {
 	return filepath.Join(userHome, ".buddy", "hooks-trust", hex.EncodeToString(h[:])), workspace, nil
 }
 
-func readProjectFile(path string) ([]byte, error) {
-	info, err := os.Lstat(path)
+const projectHooksRelPath = ".buddy/hooks.json"
+
+func readProjectFile(projectDir string) ([]byte, error) {
+	root, err := os.OpenRoot(projectDir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+
+	info, err := root.Lstat(projectHooksRelPath)
 	if err != nil {
 		return nil, err
 	}
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("project hooks config must be a regular file")
 	}
-	return os.ReadFile(path)
+	return root.ReadFile(projectHooksRelPath)
 }
 
 // TrustProject approves the current .buddy/hooks.json content for projectDir.
@@ -63,8 +71,7 @@ func TrustProject(projectDir, userHome string) error {
 	trustMu.Lock()
 	defer trustMu.Unlock()
 
-	configPath := filepath.Join(projectDir, ".buddy", "hooks.json")
-	data, err := readProjectFile(configPath)
+	data, err := readProjectFile(projectDir)
 	if err != nil {
 		return err
 	}
@@ -132,7 +139,7 @@ func UntrustProject(projectDir, userHome string) error {
 // IsProjectTrusted reports whether projectDir's current .buddy/hooks.json matches
 // an explicit approval record stored under userHome/.buddy/hooks-trust/.
 func IsProjectTrusted(projectDir, userHome string) bool {
-	data, err := readProjectFile(filepath.Join(projectDir, ".buddy", "hooks.json"))
+	data, err := readProjectFile(projectDir)
 	if err != nil {
 		return false
 	}

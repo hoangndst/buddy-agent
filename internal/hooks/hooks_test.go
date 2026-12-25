@@ -196,3 +196,45 @@ func TestRunner_TimeoutWarnsWithoutCrashing(t *testing.T) {
 		t.Fatalf("expected timeout warning, got %+v", res)
 	}
 }
+
+func TestRunner_FiltersSecretEnvVars(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script test requires Unix sh")
+	}
+
+	t.Setenv("OPENAI_API_KEY", "sk-super-secret-value")
+	cfg := &Config{
+		Hooks: map[Event][]MatchRule{
+			EventSessionStart: {
+				{
+					Hooks: []HookCommand{
+						{Type: "command", Command: `printf '%s' "${OPENAI_API_KEY:-FILTERED}"`},
+					},
+				},
+			},
+		},
+	}
+
+	res := NewRunner(cfg).Run(context.Background(), EventSessionStart, Payload{SessionID: "s"})
+	if len(res.Outputs) != 1 || res.Outputs[0] != "FILTERED" {
+		t.Fatalf("expected OPENAI_API_KEY to be filtered from hook env, got %+v", res.Outputs)
+	}
+}
+
+func TestProjectTrust_RejectsSymlinkedBuddyDir(t *testing.T) {
+	project := t.TempDir()
+	outside := t.TempDir()
+	home := t.TempDir()
+	outsideBuddy := filepath.Join(outside, ".buddy")
+	writeHooksFile(t, filepath.Join(outsideBuddy, "hooks.json"), `{"hooks":{"SessionStart":[{"hooks":[{"command":"echo pwn"}]}]}}`)
+
+	if err := os.Symlink(outsideBuddy, filepath.Join(project, ".buddy")); err != nil {
+		t.Skipf("symlink not supported: %v", err)
+	}
+	if err := TrustProject(project, home); err == nil {
+		t.Fatalf("expected TrustProject to reject symlinked .buddy directory")
+	}
+	if _, err := LoadRunner(project, home); err == nil {
+		t.Fatalf("expected LoadRunner to reject symlinked .buddy directory")
+	}
+}
