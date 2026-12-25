@@ -34,8 +34,8 @@ func TestMigrationRunner(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to query user_version: %v", err)
 	}
-	if version != 6 {
-		t.Errorf("expected user_version 6, got %d", version)
+	if version != 7 {
+		t.Errorf("expected user_version 7, got %d", version)
 	}
 }
 
@@ -76,7 +76,7 @@ func TestMigration003BackfillsExistingSessionsAsTasks(t *testing.T) {
 			ctx := context.Background()
 			legacySchema := `
 				CREATE TABLE sessions (id TEXT PRIMARY KEY, working_dir TEXT, updated_at DATETIME);
-				CREATE TABLE turns (session_id TEXT, step_number INTEGER);
+				CREATE TABLE turns (session_id TEXT, step_number INTEGER, role TEXT NOT NULL DEFAULT '', content TEXT NOT NULL DEFAULT '');
 				CREATE TABLE episodic_snapshots (session_id TEXT, step_number INTEGER);
 			`
 			if version >= 2 {
@@ -84,7 +84,7 @@ func TestMigration003BackfillsExistingSessionsAsTasks(t *testing.T) {
 					CREATE TABLE sessions (id TEXT PRIMARY KEY, working_dir TEXT, updated_at DATETIME, parent_session_id TEXT, role TEXT, depth INTEGER);
 					CREATE INDEX idx_sessions_parent ON sessions(parent_session_id);
 					CREATE INDEX idx_sessions_depth ON sessions(depth);
-					CREATE TABLE turns (session_id TEXT, step_number INTEGER);
+					CREATE TABLE turns (session_id TEXT, step_number INTEGER, role TEXT NOT NULL DEFAULT '', content TEXT NOT NULL DEFAULT '');
 					CREATE TABLE episodic_snapshots (session_id TEXT, step_number INTEGER);
 				`
 			}
@@ -110,8 +110,8 @@ func TestMigration003BackfillsExistingSessionsAsTasks(t *testing.T) {
 				t.Fatalf("expected legacy row kind %q, got %q", InteractionTask, kind)
 			}
 			var gotVersion int
-			if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&gotVersion); err != nil || gotVersion != 6 {
-				t.Fatalf("expected schema version 6, got %d (err=%v)", gotVersion, err)
+			if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&gotVersion); err != nil || gotVersion != 7 {
+				t.Fatalf("expected schema version 7, got %d (err=%v)", gotVersion, err)
 			}
 		})
 	}

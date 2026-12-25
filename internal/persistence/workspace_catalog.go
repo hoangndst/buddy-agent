@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
 	"time"
 )
 
@@ -81,3 +84,120 @@ func (c *WorkspaceCatalog) List(ctx context.Context) (entries []WorkspaceCatalog
 
 // Close releases the catalog database connection.
 func (c *WorkspaceCatalog) Close() error { return c.db.Close() }
+
+const maxCrossWorkspaceConcurrency = 4
+
+// SearchAcrossWorkspaces searches cataloged workspace databases read-only using FTS5
+// with bounded concurrency, skipping inaccessible, corrupt, or unmigrated databases gracefully.
+// Results are merged and ordered by BM25 rank ascending (best match first), then recency descending.
+func (c *WorkspaceCatalog) SearchAcrossWorkspaces(ctx context.Context, query string, limit int) ([]CrossWorkspaceSearchResult, error) {
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = defaultSearchLimit
+	}
+	if limit > maxSearchLimit {
+		limit = maxSearchLimit
+	}
+
+	entries, err := c.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(entries) == 0 {
+		return nil, nil
+	}
+
+	// Deduplicate by database path, keeping the most recently updated entry.
+	seen := make(map[string]struct{}, len(entries))
+	unique := make([]WorkspaceCatalogEntry, 0, len(entries))
+	for _, entry := range entries {
+		cleanPath := filepath.Clean(entry.DatabasePath)
+		if _, ok := seen[cleanPath]; ok {
+			continue
+		}
+		seen[cleanPath] = struct{}{}
+		entry.DatabasePath = cleanPath
+		unique = append(unique, entry)
+	}
+
+	var (
+		mu      sync.Mutex
+		merged  []CrossWorkspaceSearchResult
+		wg      sync.WaitGroup
+		sem     = make(chan struct{}, maxCrossWorkspaceConcurrency)
+	)
+
+	for _, entry := range unique {
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(e WorkspaceCatalogEntry) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			matches := searchWorkspaceDBReadOnly(ctx, e.DatabasePath, trimmed, limit)
+			if len(matches) == 0 {
+				return
+			}
+			mu.Lock()
+			for _, m := range matches {
+				merged = append(merged, CrossWorkspaceSearchResult{
+					SearchResult:  m,
+					WorkspacePath: e.WorkspacePath,
+					DatabasePath:  e.DatabasePath,
+				})
+			}
+			mu.Unlock()
+		}(entry)
+	}
+	wg.Wait()
+
+	if len(merged) == 0 {
+		return nil, nil
+	}
+
+	sort.Slice(merged, func(i, j int) bool {
+		if merged[i].Rank != merged[j].Rank {
+			return merged[i].Rank < merged[j].Rank
+		}
+		return merged[i].CreatedAt.After(merged[j].CreatedAt)
+	})
+
+	if len(merged) > limit {
+		merged = merged[:limit]
+	}
+	return merged, nil
+}
+
+func searchWorkspaceDBReadOnly(ctx context.Context, dbPath, query string, limit int) []SearchResult {
+	info, err := os.Stat(dbPath)
+	if err != nil || info.IsDir() {
+		return nil
+	}
+
+	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(1500)&_pragma=query_only(ON)", dbPath)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil
+	}
+	db.SetMaxOpenConns(1)
+	defer func() { _ = db.Close() }()
+
+	var ftsExists int
+	if err := db.QueryRowContext(ctx,
+		`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turns_fts' LIMIT 1;`,
+	).Scan(&ftsExists); err != nil || ftsExists != 1 {
+		return nil
+	}
+
+	results, err := searchTurnsWithQuery(ctx, db, query, limit)
+	if err != nil {
+		return nil
+	}
+	return results
+}
