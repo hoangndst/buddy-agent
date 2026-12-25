@@ -38,11 +38,19 @@ type ReasoningStreamProvider interface {
 type GenerateRequest struct {
 	Model           string
 	Messages        []openai.ChatCompletionMessageParamUnion
+	PendingImages   []ImagePart
 	Tools           []tools.Tool
 	ReasoningEffort string
 	MaxTokens       int
 	IsLocal         bool
 	LocalNumCtx     int
+}
+
+// Message is a provider-neutral message carrying optional multimodal image attachments.
+type Message struct {
+	Role    string
+	Content string
+	Images  []ImagePart
 }
 
 // ToolCall represents a normalized tool call invocation.
@@ -52,13 +60,18 @@ type ToolCall struct {
 	Arguments string
 }
 
-// TokenUsage holds prompt, completion, and reasoning token metrics.
+// TokenUsage holds prompt, completion, cache, and reasoning token metrics.
 type TokenUsage struct {
 	PromptTokens     int64
 	CompletionTokens int64
 	ReasoningTokens  int64
+	CacheReadTokens  int64
+	CacheWriteTokens int64
 	TotalTokens      int64
 }
+
+// Usage is an alias for TokenUsage.
+type Usage = TokenUsage
 
 // GenerateResponse holds the normalized output from an LLM step.
 type GenerateResponse struct {

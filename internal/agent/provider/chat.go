@@ -127,7 +127,7 @@ func extractExtraReasoningString(extra map[string]respjson.Field, rawJSON string
 func chatCompletionParams(req GenerateRequest) (openai.ChatCompletionNewParams, []option.RequestOption) {
 	params := openai.ChatCompletionNewParams{
 		Model:    req.Model,
-		Messages: req.Messages,
+		Messages: attachImagesToLastUserMessage(req.Messages, req.PendingImages),
 	}
 
 	if req.MaxTokens > 0 {
@@ -187,6 +187,7 @@ func normalizeChatCompletion(resp *openai.ChatCompletion) (*GenerateResponse, er
 		PromptTokens:     resp.Usage.PromptTokens,
 		CompletionTokens: resp.Usage.CompletionTokens,
 		ReasoningTokens:  reasoningTokens,
+		CacheReadTokens:  resp.Usage.PromptTokensDetails.CachedTokens,
 		TotalTokens:      resp.Usage.TotalTokens,
 	}
 

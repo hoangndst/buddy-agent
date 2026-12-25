@@ -55,9 +55,15 @@ func (p *GeminiProvider) Protocol() string {
 	return "gemini"
 }
 
+type geminiInlineData struct {
+	MimeType string `json:"mimeType"`
+	Data     string `json:"data"`
+}
+
 type geminiPart struct {
 	Text             string                  `json:"text,omitempty"`
 	Thought          bool                    `json:"thought,omitempty"`
+	InlineData       *geminiInlineData       `json:"inlineData,omitempty"`
 	FunctionCall     *geminiFunctionCall     `json:"functionCall,omitempty"`
 	FunctionResponse *geminiFunctionResponse `json:"functionResponse,omitempty"`
 }
@@ -107,10 +113,11 @@ type geminiRequest struct {
 }
 
 type geminiUsageMetadata struct {
-	PromptTokenCount     int64 `json:"promptTokenCount"`
-	CandidatesTokenCount int64 `json:"candidatesTokenCount"`
-	ThoughtsTokenCount   int64 `json:"thoughtsTokenCount"`
-	TotalTokenCount      int64 `json:"totalTokenCount"`
+	PromptTokenCount        int64 `json:"promptTokenCount"`
+	CandidatesTokenCount    int64 `json:"candidatesTokenCount"`
+	CachedContentTokenCount int64 `json:"cachedContentTokenCount"`
+	ThoughtsTokenCount      int64 `json:"thoughtsTokenCount"`
+	TotalTokenCount         int64 `json:"totalTokenCount"`
 }
 
 type geminiResponse struct {
@@ -143,7 +150,7 @@ func (p *GeminiProvider) endpointURL(model string, stream bool) string {
 }
 
 func (p *GeminiProvider) buildRequest(req GenerateRequest) geminiRequest {
-	sysInstruction, contents := mapMessagesToGemini(req.Messages)
+	sysInstruction, contents := mapMessagesToGemini(attachImagesToLastUserMessage(req.Messages, req.PendingImages))
 
 	var gemTools []geminiTool
 	if len(req.Tools) > 0 {
@@ -245,6 +252,23 @@ func mapMessagesToGemini(msgs []openai.ChatCompletionMessageParamUnion) (*gemini
 		if msg.OfUser != nil {
 			if msg.OfUser.Content.OfString.Valid() {
 				appendContent("user", geminiPart{Text: msg.OfUser.Content.OfString.Value})
+			} else if len(msg.OfUser.Content.OfArrayOfContentParts) > 0 {
+				var parts []geminiPart
+				for _, part := range msg.OfUser.Content.OfArrayOfContentParts {
+					if part.OfText != nil {
+						parts = append(parts, geminiPart{Text: part.OfText.Text})
+					} else if part.OfImageURL != nil {
+						if img, ok := parseImageDataURI(part.OfImageURL.ImageURL.URL); ok {
+							parts = append(parts, geminiPart{
+								InlineData: &geminiInlineData{
+									MimeType: img.MIMEType,
+									Data:     img.Base64Data,
+								},
+							})
+						}
+					}
+				}
+				appendContent("user", parts...)
 			}
 			continue
 		}
@@ -353,9 +377,10 @@ func consumeGeminiChunk(
 	usage *TokenUsage,
 	cb StreamCallbacks,
 ) error {
-	if chunk.UsageMetadata.PromptTokenCount > 0 || chunk.UsageMetadata.CandidatesTokenCount > 0 || chunk.UsageMetadata.TotalTokenCount > 0 {
+	if chunk.UsageMetadata.PromptTokenCount > 0 || chunk.UsageMetadata.CandidatesTokenCount > 0 || chunk.UsageMetadata.CachedContentTokenCount > 0 || chunk.UsageMetadata.ThoughtsTokenCount > 0 || chunk.UsageMetadata.TotalTokenCount > 0 {
 		usage.PromptTokens = chunk.UsageMetadata.PromptTokenCount
 		usage.CompletionTokens = chunk.UsageMetadata.CandidatesTokenCount
+		usage.CacheReadTokens = chunk.UsageMetadata.CachedContentTokenCount
 		usage.ReasoningTokens = chunk.UsageMetadata.ThoughtsTokenCount
 		usage.TotalTokens = chunk.UsageMetadata.TotalTokenCount
 		if usage.TotalTokens == 0 {

@@ -244,6 +244,8 @@ type Engine struct {
 	activeSession            *history.Session
 	activeSessionID          string
 	reasoningEffort          string
+	pendingImages            []provider.ImagePart
+	sessionUsage             provider.Usage
 	providerBaseURL          string
 	providerAPIType          string
 	maxOutputChars           int
@@ -351,7 +353,67 @@ func (e *Engine) ProviderBaseURL() string { return e.providerBaseURL }
 func (e *Engine) ProviderAPIType() string { return e.providerAPIType }
 
 // ReasoningEffort returns the configured model reasoning effort.
-func (e *Engine) ReasoningEffort() string { return e.reasoningEffort }
+func (e *Engine) ReasoningEffort() string {
+	e.stateMu.RLock()
+	defer e.stateMu.RUnlock()
+	return e.reasoningEffort
+}
+
+// SetReasoningEffort updates the active reasoning effort thread-safely for subsequent LLM calls.
+// Allowed values are "", "none", "low", "medium", and "high".
+func (e *Engine) SetReasoningEffort(effort string) error {
+	normalized := strings.ToLower(strings.TrimSpace(effort))
+	switch normalized {
+	case "", "none", "low", "medium", "high":
+	default:
+		return fmt.Errorf("invalid reasoning effort %q: must be one of \"\", \"none\", \"low\", \"medium\", \"high\"", effort)
+	}
+	e.stateMu.Lock()
+	e.reasoningEffort = normalized
+	e.stateMu.Unlock()
+	return nil
+}
+
+// AttachImages queues image attachments to be included with the next user message sent to the provider.
+func (e *Engine) AttachImages(images []provider.ImagePart) {
+	if len(images) == 0 {
+		return
+	}
+	cp := make([]provider.ImagePart, len(images))
+	copy(cp, images)
+	e.stateMu.Lock()
+	e.pendingImages = append(e.pendingImages, cp...)
+	e.stateMu.Unlock()
+}
+
+func (e *Engine) consumePendingImages() []provider.ImagePart {
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
+	if len(e.pendingImages) == 0 {
+		return nil
+	}
+	imgs := e.pendingImages
+	e.pendingImages = nil
+	return imgs
+}
+
+// SessionUsage returns cumulative thread-safe token usage across turns for this engine.
+func (e *Engine) SessionUsage() provider.Usage {
+	e.stateMu.RLock()
+	defer e.stateMu.RUnlock()
+	return e.sessionUsage
+}
+
+func (e *Engine) addSessionUsage(u provider.TokenUsage) {
+	e.stateMu.Lock()
+	e.sessionUsage.PromptTokens += u.PromptTokens
+	e.sessionUsage.CompletionTokens += u.CompletionTokens
+	e.sessionUsage.ReasoningTokens += u.ReasoningTokens
+	e.sessionUsage.CacheReadTokens += u.CacheReadTokens
+	e.sessionUsage.CacheWriteTokens += u.CacheWriteTokens
+	e.sessionUsage.TotalTokens += u.TotalTokens
+	e.stateMu.Unlock()
+}
 
 // MaxContextTokens returns the engine's configured context limit.
 func (e *Engine) MaxContextTokens() int { return e.maxContextTokens }
@@ -1120,6 +1182,7 @@ func (e *Engine) executeLoop(
 		var completionErr error
 
 		// Bounded reactive recovery completion loop
+		turnImages := e.consumePendingImages()
 		for retry := 0; retry <= maxTurnRetries; retry++ {
 			if e.conversationBoundaryHook != nil {
 				if err := e.conversationBoundaryHook(ctx, sessionID, conversationTurnID, session, step); err != nil {
@@ -1130,8 +1193,9 @@ func (e *Engine) executeLoop(
 			genReq := provider.GenerateRequest{
 				Model:           activeModel,
 				Messages:        session.CompileMessages(),
+				PendingImages:   turnImages,
 				Tools:           e.registry.Tools(),
-				ReasoningEffort: e.reasoningEffort,
+				ReasoningEffort: e.ReasoningEffort(),
 				IsLocal:         e.isLocal,
 				LocalNumCtx:     session.MaxContextTokens(),
 			}
@@ -1148,6 +1212,7 @@ func (e *Engine) executeLoop(
 				cumulativeUsage.CompletionTokens += resp.Usage.CompletionTokens
 				cumulativeUsage.ReasoningTokens += resp.Usage.ReasoningTokens
 				cumulativeUsage.TotalTokens += resp.Usage.TotalTokens
+				e.addSessionUsage(resp.Usage)
 				genResp = resp
 				completionErr = nil
 				break
@@ -1755,7 +1820,7 @@ func (e *Engine) executeLoop(
 			Model:           synthModel,
 			Messages:        msgs,
 			Tools:           nil, // No tools allowed during emergency synthesis
-			ReasoningEffort: e.reasoningEffort,
+			ReasoningEffort: e.ReasoningEffort(),
 			IsLocal:         e.isLocal,
 			LocalNumCtx:     session.MaxContextTokens(),
 		}
@@ -1765,6 +1830,7 @@ func (e *Engine) executeLoop(
 			cumulativeUsage.CompletionTokens += synthResp.Usage.CompletionTokens
 			cumulativeUsage.ReasoningTokens += synthResp.Usage.ReasoningTokens
 			cumulativeUsage.TotalTokens += synthResp.Usage.TotalTokens
+			e.addSessionUsage(synthResp.Usage)
 
 			synthStep := totalMaxSteps + 1
 			if e.store != nil && sessionID != "" {
