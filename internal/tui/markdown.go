@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"container/list"
 	"os"
 	"strings"
 	"sync"
@@ -10,11 +11,14 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
+const maxMarkdownOutputCacheEntries = 128
+
 type markdownRendererKey struct {
 	width      int
 	light      bool
 	hyperlinks bool
 	style      string
+	theme      string
 }
 
 type markdownOutputKey struct {
@@ -23,17 +27,25 @@ type markdownOutputKey struct {
 	hyperlinks bool
 	noColor    bool
 	style      string
+	theme      string
 	source     string
+}
+
+type markdownOutputEntry struct {
+	key   markdownOutputKey
+	value string
 }
 
 var (
 	markdownCacheMu       sync.Mutex
 	markdownRendererCache = make(map[markdownRendererKey]*glamour.TermRenderer)
-	markdownOutputCache   = make(map[markdownOutputKey]string)
+	markdownOutputCache   = make(map[markdownOutputKey]*list.Element)
+	markdownOutputLRU     = list.New()
 )
 
 func getMarkdownRenderer(width int, style string, light, hyperlinks bool) (*glamour.TermRenderer, error) {
-	key := markdownRendererKey{width: width, light: light, hyperlinks: hyperlinks, style: style}
+	theme := ActiveTheme()
+	key := markdownRendererKey{width: width, light: light, hyperlinks: hyperlinks, style: style, theme: theme}
 	markdownCacheMu.Lock()
 	defer markdownCacheMu.Unlock()
 	if r, ok := markdownRendererCache[key]; ok {
@@ -59,9 +71,12 @@ func RenderMarkdown(source string, width int) (string, error) {
 	light := style == "light" || style == "" && isLightTerminal()
 	hyperlinks := supportsHyperlinks()
 	noColor := os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb"
-	outKey := markdownOutputKey{width: width, light: light, hyperlinks: hyperlinks, noColor: noColor, style: style, source: source}
+	theme := ActiveTheme()
+	outKey := markdownOutputKey{width: width, light: light, hyperlinks: hyperlinks, noColor: noColor, style: style, theme: theme, source: source}
 	markdownCacheMu.Lock()
-	if cached, ok := markdownOutputCache[outKey]; ok {
+	if elem, ok := markdownOutputCache[outKey]; ok {
+		markdownOutputLRU.MoveToFront(elem)
+		cached := elem.Value.(*markdownOutputEntry).value
 		markdownCacheMu.Unlock()
 		return cached, nil
 	}
@@ -93,12 +108,45 @@ func RenderMarkdown(source string, width int) (string, error) {
 	}
 	result := strings.TrimRight(fixMarkdownIndent(preprocessed, rendered, width), "\n")
 	markdownCacheMu.Lock()
-	if len(markdownOutputCache) >= 32 {
-		clear(markdownOutputCache)
+	if elem, ok := markdownOutputCache[outKey]; ok {
+		elem.Value.(*markdownOutputEntry).value = result
+		markdownOutputLRU.MoveToFront(elem)
+	} else {
+		for markdownOutputLRU.Len() >= maxMarkdownOutputCacheEntries {
+			back := markdownOutputLRU.Back()
+			if back == nil {
+				break
+			}
+			markdownOutputLRU.Remove(back)
+			delete(markdownOutputCache, back.Value.(*markdownOutputEntry).key)
+		}
+		elem := markdownOutputLRU.PushFront(&markdownOutputEntry{key: outKey, value: result})
+		markdownOutputCache[outKey] = elem
 	}
-	markdownOutputCache[outKey] = result
 	markdownCacheMu.Unlock()
 	return result, nil
+}
+
+// closeUnclosedCodeFence appends a closing triple-backtick fence when source
+// ends inside an open fenced code block so streaming output renders without flicker.
+func closeUnclosedCodeFence(source string) string {
+	if !strings.Contains(source, "```") {
+		return source
+	}
+	open := false
+	for _, line := range strings.Split(source, "\n") {
+		trimmed := strings.TrimLeft(line, " \t")
+		if strings.HasPrefix(trimmed, "```") {
+			open = !open
+		}
+	}
+	if !open {
+		return source
+	}
+	if strings.HasSuffix(source, "\n") {
+		return source + "```"
+	}
+	return source + "\n```"
 }
 
 func markdownStyle(width int) glamour.TermRendererOption {
@@ -107,11 +155,20 @@ func markdownStyle(width int) glamour.TermRendererOption {
 		return glamour.WithStandardStyle(style)
 	}
 	cfg := styles.DarkStyleConfig
-	accent, code, link := "#EFA276", "#9BDCA5", "#85BAF9"
-	if style == "light" || style == "" && isLightTerminal() {
+	light := style == "light" || style == "" && isLightTerminal()
+	if light {
 		cfg = styles.LightStyleConfig
-		accent, code, link = "#A94721", "#226639", "#15599A"
 	}
+	t := currentTheme()
+	pick := func(p colorPair) string {
+		if light {
+			return p.light
+		}
+		return p.dark
+	}
+	accent := pick(t.Accent)
+	code := pick(t.Code)
+	link := pick(t.Info)
 	bold := true
 	cfg.Heading.Color = &accent
 	cfg.H1.BackgroundColor = nil

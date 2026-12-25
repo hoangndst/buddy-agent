@@ -922,7 +922,7 @@ func TestConversationTUICopyCommandInAlternateScreen(t *testing.T) {
 	enteredAltScreen := sync.OnceFunc(func() { close(altScreen) })
 	var clipboardOnce sync.Once
 	var clipboardOutput string
-	expected := ansi.SetClipboard(ansi.SystemClipboard, "Hello\n\nHi there 👋")
+	expected := ansi.SetClipboard(ansi.SystemClipboard, "# Buddy Conversation Transcript\n\n## You\n\nHello\n\n## Buddy\n\nHi there 👋\n\n")
 	output := terminalOutputFunc(func(p []byte) (int, error) {
 		data := string(p)
 		if strings.Contains(data, ansi.SetModeAltScreenSaveCursor) {
@@ -973,8 +973,9 @@ func TestConversationTUICopyLastAfterCopyingTranscript(t *testing.T) {
 	model := &conversationTUI{ui: testTUIModel(80, 24)}
 	model.appendBlock(TranscriptBlock{Kind: BlockUserMessage, Body: "question"})
 	model.appendBlock(TranscriptBlock{Kind: BlockAssistantMessage, Body: "answer"})
-	if cmd := model.handlePromptInput("/copy"); cmd == nil || fmt.Sprint(cmd()) != "question\n\nanswer" {
-		t.Fatal("/copy did not include the full transcript")
+	wantCopy := "# Buddy Conversation Transcript\n\n## You\n\nquestion\n\n## Buddy\n\nanswer\n\n"
+	if cmd := model.handlePromptInput("/copy"); cmd == nil || fmt.Sprint(cmd()) != wantCopy {
+		t.Fatalf("/copy = %q, want %q", fmt.Sprint(cmd()), wantCopy)
 	}
 	if cmd := model.handlePromptInput("/copy-last"); cmd == nil || fmt.Sprint(cmd()) != "answer" {
 		t.Fatal("/copy-last did not copy the answer after /copy")
@@ -2465,10 +2466,10 @@ func TestQueuedPromptEditPickerSubmitAndCancel(t *testing.T) {
 	}
 	m.ui.Composer.SetValue("in-progress draft", 80, 24)
 
-	// Ctrl+E emits ActionOpenQueuedPicker.
-	_, cmd := m.Update(tea.KeyPressMsg{Code: 'e', Mod: tea.ModCtrl})
+	// Alt+Q emits ActionOpenQueuedPicker even when composer has a draft.
+	_, cmd := m.Update(tea.KeyPressMsg{Code: 'q', Mod: tea.ModAlt})
 	if cmd == nil {
-		t.Fatal("ctrl+e did not emit ActionOpenQueuedPicker")
+		t.Fatal("alt+q did not emit ActionOpenQueuedPicker")
 	}
 	execTUICmds(m, cmd)
 	if m.ui.Picker != tui.PickerQueuedPrompt {
@@ -2495,7 +2496,7 @@ func TestQueuedPromptEditPickerSubmitAndCancel(t *testing.T) {
 	}
 
 	// Re-open, select, modify, and submit -> calls UpdateQueuedConversation.
-	_, cmd = m.Update(tea.KeyPressMsg{Code: 'e', Mod: tea.ModCtrl})
+	_, cmd = m.Update(tea.KeyPressMsg{Code: 'q', Mod: tea.ModAlt})
 	execTUICmds(m, cmd)
 	_, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	execTUICmds(m, cmd)
@@ -2623,5 +2624,60 @@ func TestRichSlashCommandsThemePlanModelContextCompact(t *testing.T) {
 	m.handlePromptInput("/compact")
 	if !strings.Contains(m.ui.Transcript.Blocks[len(m.ui.Transcript.Blocks)-1].Body, "compaction") {
 		t.Fatal("/compact did not append compaction notice")
+	}
+}
+
+func TestLoadSyncNoticeTodosAndViewportOverhead(t *testing.T) {
+	m := &conversationTUI{
+		conversation:    "conv-1",
+		workerEpoch:     "ep-1",
+		state:           "ready",
+		ui:              testTUIModel(80, 24),
+		noticeText:      "Copied selection.",
+		copyNoticeUntil: time.Now().Add(5 * time.Second),
+	}
+	m.ui.Todos = []tui.TodoItem{
+		{ID: "1", Content: "Task one", Status: "pending"},
+		{ID: "2", Content: "Task two", Status: "in_progress"},
+	}
+
+	// Same-conversation sync preserves active notice and todos.
+	m.loadSync(&protocol.ConversationSyncResult{
+		ConversationID: "conv-1",
+		WorkerEpoch:    "ep-1",
+		State:          "completed",
+	})
+	if m.noticeText != "Copied selection." {
+		t.Fatalf("loadSync cleared active noticeText: %q", m.noticeText)
+	}
+	if len(m.ui.Todos) != 2 {
+		t.Fatalf("same-conversation loadSync cleared todos: %+v", m.ui.Todos)
+	}
+
+	// viewportOverhead counts non-running status rows and todo rows.
+	base := &conversationTUI{state: "ready", ui: testTUIModel(80, 24)}
+	if diff := m.viewportOverhead() - base.viewportOverhead(); diff < 5 {
+		t.Fatalf("viewportOverhead delta = %d (got %d vs %d), want >= 5 (status+notice+todos)", diff, m.viewportOverhead(), base.viewportOverhead())
+	}
+
+	// /clear clears todos.
+	m.handlePromptInput("/clear")
+	if len(m.ui.Todos) != 0 {
+		t.Fatalf("/clear did not clear todos: %+v", m.ui.Todos)
+	}
+
+	// Conversation switch clears todos and expired/old notice.
+	m.ui.Todos = []tui.TodoItem{{ID: "3", Content: "Old task", Status: "pending"}}
+	m.noticeText = "Stale notice"
+	m.loadSync(&protocol.ConversationSyncResult{
+		ConversationID: "conv-2",
+		WorkerEpoch:    "ep-2",
+		State:          "ready",
+	})
+	if len(m.ui.Todos) != 0 {
+		t.Fatalf("conversation switch did not clear todos: %+v", m.ui.Todos)
+	}
+	if m.noticeText != "" {
+		t.Fatalf("conversation switch did not clear notice: %q", m.noticeText)
 	}
 }

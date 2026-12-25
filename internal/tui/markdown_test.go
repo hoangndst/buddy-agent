@@ -177,3 +177,57 @@ func TestMarkdownRendererAndOutputCache(t *testing.T) {
 		t.Fatal("expected markdown output cache to store rendered entry")
 	}
 }
+
+func TestMarkdownOutputCacheLRUAndThemeKey(t *testing.T) {
+	t.Cleanup(resetTerminalBackground)
+	markdownCacheMu.Lock()
+	clear(markdownRendererCache)
+	clear(markdownOutputCache)
+	markdownOutputLRU.Init()
+	markdownCacheMu.Unlock()
+
+	for i := 0; i < maxMarkdownOutputCacheEntries+20; i++ {
+		if _, err := RenderMarkdown(strings.Repeat("x", i+1), 40); err != nil {
+			t.Fatal(err)
+		}
+	}
+	markdownCacheMu.Lock()
+	gotLen := len(markdownOutputCache)
+	lruLen := markdownOutputLRU.Len()
+	markdownCacheMu.Unlock()
+	if gotLen != maxMarkdownOutputCacheEntries || lruLen != maxMarkdownOutputCacheEntries {
+		t.Fatalf("LRU cache bounded mismatch: map=%d list=%d want=%d", gotLen, lruLen, maxMarkdownOutputCacheEntries)
+	}
+
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("GLAMOUR_STYLE", "")
+	SetTheme("buddy")
+	buddyOut, err := RenderMarkdown("# Heading\n\n`code`", 40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	SetTheme("tokyo-night")
+	tokyoOut, err := RenderMarkdown("# Heading\n\n`code`", 40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if buddyOut == tokyoOut {
+		t.Fatal("expected distinct cached markdown output across themes")
+	}
+}
+
+func TestCloseUnclosedCodeFence(t *testing.T) {
+	closed := "```go\nfmt.Println(1)\n```"
+	if got := closeUnclosedCodeFence(closed); got != closed {
+		t.Fatalf("closed fence modified: %q", got)
+	}
+	unclosed := "```go\nfmt.Println(1)"
+	if got := closeUnclosedCodeFence(unclosed); got != unclosed+"\n```" {
+		t.Fatalf("unclosed fence = %q, want closing backticks", got)
+	}
+	trailingNL := "```go\nfmt.Println(1)\n"
+	if got := closeUnclosedCodeFence(trailingNL); got != trailingNL+"```" {
+		t.Fatalf("unclosed fence with trailing newline = %q", got)
+	}
+}

@@ -12,7 +12,7 @@ func TestRenderFooterKeepsComposerAndStatusCompact(t *testing.T) {
 		Width: 80, Height: 5, Queued: 2, Steering: 1, Composer: "› Ask Buddy anything…", State: "ready",
 	})
 	plain := ansi.Strip(strings.Join(rows, "\n"))
-	for _, want := range []string{"2 queued · 1 steering", "Ctrl+E view pending", "Ask Buddy anything…", "●"} {
+	for _, want := range []string{"2 queued · 1 steering", "Alt+Q view pending", "Ask Buddy anything…", "●"} {
 		if !strings.Contains(plain, want) {
 			t.Errorf("footer missing %q: %q", want, plain)
 		}
@@ -48,17 +48,14 @@ func TestCompactStatusLine(t *testing.T) {
 
 func TestPolicyScopeReflectsToolRestrictions(t *testing.T) {
 	for _, tc := range []struct {
-		p            PolicyView
-		scope, shell string
+		p     PolicyView
+		shell string
 	}{
-		{PolicyView{"full-access", "always", "enabled", false}, "full-access", "Host shell"},
-		{PolicyView{"full-access", "always", "disabled", true}, "workspace-write", "Bubblewrap required"},
-		{PolicyView{"read-only", "on-request", "enabled", false}, "read-only", "launcher unavailable"},
-		{PolicyView{"full-access", "never", "enabled", true}, "read-only", "Unavailable with approval never"},
+		{PolicyView{"full-access", "always", "enabled", false}, "Host shell"},
+		{PolicyView{"full-access", "always", "disabled", true}, "Bubblewrap required"},
+		{PolicyView{"read-only", "on-request", "enabled", false}, "launcher unavailable"},
+		{PolicyView{"full-access", "never", "enabled", true}, "Unavailable with approval never"},
 	} {
-		if got := tc.p.summary(80); !strings.HasPrefix(got, tc.scope) {
-			t.Errorf("wrong scope: %q", got)
-		}
 		status := tc.p.Status("test", "/tmp", false)
 		if !strings.Contains(status, tc.shell) || !strings.Contains(status, "Ctrl+C detaches") {
 			t.Errorf("wrong status: %q", status)

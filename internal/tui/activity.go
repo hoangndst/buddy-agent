@@ -37,6 +37,9 @@ func RenderBlock(block TranscriptBlock, blocks []TranscriptBlock, width int, str
 			content = buddyMarkStyle.Render("◆") + " " + mutedStyle.Render("Thinking through it…")
 		} else {
 			body = cleanText(body)
+			if block.Streaming {
+				body = closeUnclosedCodeFence(body)
+			}
 			if rendered, err := RenderMarkdown(body, max(1, width-4)); err == nil {
 				body = strings.TrimLeft(rendered, "\n")
 			}

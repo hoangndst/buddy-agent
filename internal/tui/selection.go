@@ -273,7 +273,8 @@ func (m *Model) renderTranscriptSelection(lines []string) []string {
 	if m.TranscriptSelectionInProgress() {
 		lines = slices.Clone(lines)
 	}
-	selectedStyle := lipgloss.NewStyle().Foreground(ThemeColor("#111820", "#F1F3F6")).Background(ThemeColor("#C8D2DE", "#505967"))
+	t := currentTheme()
+	selectedStyle := lipgloss.NewStyle().Foreground(pairColor(t.AccentText)).Background(pairColor(t.Accent))
 	for row := start.row; row <= end.row; row++ {
 		left, right := 0, lipgloss.Width(lines[row])
 		if row == start.row {

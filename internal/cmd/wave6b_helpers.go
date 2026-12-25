@@ -57,22 +57,7 @@ func formatUsageSummary(r *protocol.ConversationContextResult) string {
 	return b.String()
 }
 
-func exportTranscriptMarkdown(workspace, target string, blocks []TranscriptBlock) (string, error) {
-	if strings.TrimSpace(workspace) == "" {
-		workspace = "."
-	}
-	trimmed := strings.TrimSpace(target)
-	if trimmed == "" {
-		return "", errors.New("export filename cannot be empty")
-	}
-	if filepath.IsAbs(trimmed) {
-		return "", fmt.Errorf("export path %q must be relative to workspace", target)
-	}
-	cleanRel := filepath.Clean(trimmed)
-	if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("export path %q escapes workspace", target)
-	}
-
+func formatTranscriptMarkdown(blocks []TranscriptBlock) string {
 	var b strings.Builder
 	b.WriteString("# Buddy Conversation Transcript\n\n")
 	for _, block := range blocks {
@@ -116,6 +101,26 @@ func exportTranscriptMarkdown(workspace, target string, blocks []TranscriptBlock
 			b.WriteString("\n\n")
 		}
 	}
+	return b.String()
+}
+
+func exportTranscriptMarkdown(workspace, target string, blocks []TranscriptBlock) (string, error) {
+	if strings.TrimSpace(workspace) == "" {
+		workspace = "."
+	}
+	trimmed := strings.TrimSpace(target)
+	if trimmed == "" {
+		return "", errors.New("export filename cannot be empty")
+	}
+	if filepath.IsAbs(trimmed) {
+		return "", fmt.Errorf("export path %q must be relative to workspace", target)
+	}
+	cleanRel := filepath.Clean(trimmed)
+	if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("export path %q escapes workspace", target)
+	}
+
+	content := formatTranscriptMarkdown(blocks)
 
 	root, err := os.OpenRoot(workspace)
 	if err != nil {
@@ -134,7 +139,7 @@ func exportTranscriptMarkdown(workspace, target string, blocks []TranscriptBlock
 	if err != nil {
 		return "", fmt.Errorf("create temp export file: %w", err)
 	}
-	if _, err := f.WriteString(b.String()); err != nil {
+	if _, err := f.WriteString(content); err != nil {
 		_ = f.Close()
 		_ = root.Remove(tmpRel)
 		return "", fmt.Errorf("write export file: %w", err)

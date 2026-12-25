@@ -218,3 +218,26 @@ func TestApprovalMenuWithoutSessionGrant(t *testing.T) {
 		t.Fatal("Enter did not deny the selected request")
 	}
 }
+
+func TestApprovalOption5NarrowLabelAndActionRow(t *testing.T) {
+	req := ApprovalRequest{
+		Tool:             "bash",
+		ArgumentsJSON:    `{"command":"go test ./..."}`,
+		AllowSession:     true,
+		SuggestedPattern: "go test *",
+	}
+	if full := fullApprovalActions(req); !strings.Contains(full, "5 Always allow") {
+		t.Fatalf("fullApprovalActions missing option 5: %q", full)
+	}
+	if compact := compactApprovalActions(req); !strings.Contains(compact, "5") {
+		t.Fatalf("compactApprovalActions missing option 5: %q", compact)
+	}
+	m := NewApprovalModal(req.ArgumentsJSON, 40, 14)
+	view := ansi.Strip(m.View(req, 40, 14))
+	if !strings.Contains(view, "5. Always allow") {
+		t.Fatalf("narrow approval view relabeled option 5:\n%s", view)
+	}
+	if strings.Contains(view, "5. Same cmd (sess)") {
+		t.Fatalf("narrow approval view erroneously showed 'Same cmd (sess)' for option 5:\n%s", view)
+	}
+}
