@@ -10,9 +10,14 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/hoangndst/buddy-agent/internal/execenv"
 )
 
 // ReadFileTool reads files with line-range pagination.
@@ -251,6 +256,11 @@ func (e *EditFileTool) Parameters() any {
 				"type":        "string",
 				"description": "New text to substitute in place of target.",
 			},
+			"replace_all": map[string]any{
+				"type":        "boolean",
+				"description": "If true, replace all occurrences of target. Defaults to false (target must match uniquely).",
+				"default":     false,
+			},
 		},
 		"required": []string{"path", "target", "replacement"},
 	}
@@ -260,6 +270,7 @@ type editFileInput struct {
 	Path        string `json:"path"`
 	Target      string `json:"target"`
 	Replacement string `json:"replacement"`
+	ReplaceAll  bool   `json:"replace_all"`
 }
 
 // Execute replaces the target block with the replacement string in the file.
@@ -296,15 +307,27 @@ func (e *EditFileTool) Execute(_ context.Context, raw json.RawMessage) (string, 
 	}
 
 	content := string(data)
-	if !strings.Contains(content, input.Target) {
+	count := strings.Count(content, input.Target)
+	if count == 0 {
 		return "", fmt.Errorf("target string not found in %s", input.Path)
 	}
+	if count > 1 && !input.ReplaceAll {
+		return "", fmt.Errorf("target string appears %d times in %s; provide more surrounding context to make it unique, or set replace_all: true", count, input.Path)
+	}
 
-	newContent := strings.Replace(content, input.Target, input.Replacement, 1)
+	var newContent string
+	if input.ReplaceAll {
+		newContent = strings.ReplaceAll(content, input.Target, input.Replacement)
+	} else {
+		newContent = strings.Replace(content, input.Target, input.Replacement, 1)
+	}
 	if err := replaceFile(root, targetPath, []byte(newContent)); err != nil {
 		return "", fmt.Errorf("failed to save edited file: %w", err)
 	}
 
+	if input.ReplaceAll {
+		return fmt.Sprintf("Successfully replaced %d occurrences in %s", count, input.Path), nil
+	}
 	return fmt.Sprintf("Successfully replaced target block in %s", input.Path), nil
 }
 
@@ -414,12 +437,21 @@ func (s *SearchFilesTool) Parameters() any {
 		"properties": map[string]any{
 			"query": map[string]any{
 				"type":        "string",
-				"description": "The text pattern or keyword to search for.",
+				"description": "The text pattern or regular expression to search for.",
 			},
 			"path": map[string]any{
 				"type":        "string",
 				"description": "Subdirectory to restrict search within. Defaults to '.' (entire workspace).",
 				"default":     ".",
+			},
+			"glob": map[string]any{
+				"type":        "string",
+				"description": "Optional glob pattern to filter files (e.g. '*.go', '**/*.ts').",
+			},
+			"regex": map[string]any{
+				"type":        "boolean",
+				"description": "If true, interpret query as a regular expression. Defaults to false (literal substring).",
+				"default":     false,
 			},
 			"max_results": map[string]any{
 				"type":        "integer",
@@ -434,11 +466,13 @@ func (s *SearchFilesTool) Parameters() any {
 type searchFilesInput struct {
 	Query      string `json:"query"`
 	Path       string `json:"path"`
+	Glob       string `json:"glob"`
+	Regex      bool   `json:"regex"`
 	MaxResults int    `json:"max_results"`
 }
 
-// Execute scans files for the target query string.
-func (s *SearchFilesTool) Execute(_ context.Context, raw json.RawMessage) (string, error) {
+// Execute scans files for the target query string or regex, preferring ripgrep when available.
+func (s *SearchFilesTool) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
 	var input searchFilesInput
 	if err := json.Unmarshal(raw, &input); err != nil {
 		return "", fmt.Errorf("invalid arguments: %w", err)
@@ -454,6 +488,15 @@ func (s *SearchFilesTool) Execute(_ context.Context, raw json.RawMessage) (strin
 		maxResults = 50
 	}
 
+	var re *regexp.Regexp
+	if input.Regex {
+		var err error
+		re, err = regexp.Compile(input.Query)
+		if err != nil {
+			return "", fmt.Errorf("invalid regex %q: %w", input.Query, err)
+		}
+	}
+
 	startPath, err := resolvePath(s.workspace, input.Path)
 	if err != nil {
 		return "", err
@@ -464,30 +507,221 @@ func (s *SearchFilesTool) Execute(_ context.Context, raw json.RawMessage) (strin
 	}
 	defer func() { _ = root.Close() }()
 
+	if _, err := root.Stat(startPath); err != nil {
+		return "", fmt.Errorf("search path not accessible: %w", err)
+	}
+
+	// Prefer ripgrep (rg) via safe subprocess when available and path does not escape root.
+	if out, ok, rgErr := s.searchWithRipgrep(ctx, startPath, input, maxResults); rgErr != nil {
+		return "", rgErr
+	} else if ok {
+		return out, nil
+	}
+
+	return s.searchPureGo(ctx, root, startPath, input, re, maxResults)
+}
+
+func buildRipgrepArgs(input searchFilesInput) []string {
+	args := []string{
+		"--no-config",
+		"--line-number",
+		"--no-heading",
+		"--color=never",
+		"--with-filename",
+		"--max-filesize=2M",
+	}
+	if !input.Regex {
+		args = append(args, "--fixed-strings")
+	}
+	if input.Glob != "" {
+		args = append(args, "--glob="+input.Glob)
+	}
+	args = append(args, "--", input.Query, ".")
+	return args
+}
+
+func (s *SearchFilesTool) searchWithRipgrep(ctx context.Context, startPath string, input searchFilesInput, maxResults int) (string, bool, error) {
+	rgBin, err := exec.LookPath("rg")
+	if err != nil || rgBin == "" {
+		return "", false, nil
+	}
+
+	absWorkspace, err := filepath.EvalSymlinks(s.workspace)
+	if err != nil {
+		return "", false, nil
+	}
+	absStart := filepath.Join(absWorkspace, startPath)
+	resolvedStart, err := filepath.EvalSymlinks(absStart)
+	if err != nil {
+		return "", false, nil
+	}
+	relCheck, err := filepath.Rel(absWorkspace, resolvedStart)
+	if err != nil || !filepath.IsLocal(relCheck) {
+		return "", false, nil
+	}
+	info, err := os.Stat(resolvedStart)
+	if err != nil || !info.IsDir() {
+		return "", false, nil
+	}
+
+	rgCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	cmd := exec.CommandContext(rgCtx, rgBin, buildRipgrepArgs(input)...)
+	cmd.Dir = resolvedStart
+	cmd.Env = execenv.Filter(nil)
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", false, nil
+	}
+	if err := cmd.Start(); err != nil {
+		return "", false, nil
+	}
+
 	cleanStart := filepath.ToSlash(startPath)
 	var sb strings.Builder
 	count := 0
+	hitLimit := false
+	reader := bufio.NewReader(stdout)
+	for count < maxResults {
+		line, readErr := reader.ReadString('\n')
+		if len(line) > 0 {
+			formatted, ok := formatRipgrepLine(line, cleanStart, input.Query, input.Regex)
+			if ok {
+				sb.WriteString(formatted)
+				sb.WriteByte('\n')
+				count++
+			}
+		}
+		if readErr != nil {
+			break
+		}
+	}
+	if count >= maxResults {
+		hitLimit = true
+		cancel()
+		_ = stdout.Close()
+	}
 
-	walkErr := fs.WalkDir(root.FS(), cleanStart, func(path string, entry fs.DirEntry, err error) error {
+	waitErr := cmd.Wait()
+	if ctx.Err() != nil {
+		return "", true, ctx.Err()
+	}
+	if hitLimit {
+		return sb.String(), true, nil
+	}
+	if count == 0 && waitErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) && exitErr.ExitCode() == 1 {
+			return fmt.Sprintf("No matches found for %q in %s", input.Query, input.Path), true, nil
+		}
+		// Any other rg failure falls back to pure-Go search.
+		return "", false, nil
+	}
+	if count == 0 {
+		return fmt.Sprintf("No matches found for %q in %s", input.Query, input.Path), true, nil
+	}
+	return sb.String(), true, nil
+}
+
+func formatRipgrepLine(line, cleanStart, query string, isRegex bool) (string, bool) {
+	line = strings.TrimRight(line, "\r\n")
+	// Format: <path>:<lineno>:<text>
+	firstColon := strings.IndexByte(line, ':')
+	if firstColon <= 0 {
+		return "", false
+	}
+	rest := line[firstColon+1:]
+	secondColon := strings.IndexByte(rest, ':')
+	if secondColon <= 0 {
+		return "", false
+	}
+	lineNumStr := rest[:secondColon]
+	if _, err := strconv.Atoi(lineNumStr); err != nil {
+		return "", false
+	}
+	filePart := strings.TrimPrefix(line[:firstColon], "./")
+	textPart := rest[secondColon+1:]
+
+	relPath := filePart
+	if cleanStart != "." {
+		relPath = filepath.ToSlash(filepath.Join(cleanStart, filePart))
+	}
+	if !filepath.IsLocal(filepath.FromSlash(relPath)) {
+		return "", false
+	}
+
+	snippet := strings.TrimSpace(textPart)
+	if !isRegex && len(textPart) > 300 {
+		snippet = extractSnippet(textPart, query, 300)
+	} else if len(snippet) > 300 {
+		snippet = snippet[:300] + "..."
+	}
+	return fmt.Sprintf("%s:%s: %s", filepath.FromSlash(relPath), lineNumStr, snippet), true
+}
+
+func (s *SearchFilesTool) searchPureGo(ctx context.Context, root *os.Root, startPath string, input searchFilesInput, re *regexp.Regexp, maxResults int) (string, error) {
+	cleanStart := filepath.ToSlash(startPath)
+	fsys := root.FS()
+	matcher := newGitignoreMatcher()
+	matcher.loadDir(fsys, ".")
+	if cleanStart != "." {
+		parts := strings.Split(cleanStart, "/")
+		cur := ""
+		for _, part := range parts {
+			if cur == "" {
+				cur = part
+			} else {
+				cur = cur + "/" + part
+			}
+			matcher.loadDir(fsys, cur)
+		}
+	}
+
+	var sb strings.Builder
+	count := 0
+
+	walkErr := fs.WalkDir(fsys, cleanStart, func(p string, entry fs.DirEntry, err error) error {
 		if err != nil || count >= maxResults {
 			return nil
 		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if entry.IsDir() {
-			if path != cleanStart {
+			if p != cleanStart {
 				name := entry.Name()
 				if strings.HasPrefix(name, ".") || name == "node_modules" || name == "vendor" || name == "bin" {
 					return filepath.SkipDir
 				}
+				if matcher.isIgnored(p, true) {
+					return filepath.SkipDir
+				}
+				matcher.loadDir(fsys, p)
 			}
 			return nil
 		}
+		if matcher.isIgnored(p, false) {
+			return nil
+		}
+		if input.Glob != "" {
+			relToStart := p
+			if cleanStart != "." {
+				relToStart = strings.TrimPrefix(p, cleanStart+"/")
+			}
+			if !matchGlob(input.Glob, relToStart) && !matchGlob(input.Glob, p) {
+				return nil
+			}
+		}
+
 		// Skip binary files or large files > 2MB
 		info, err := entry.Info()
 		if err != nil || !info.Mode().IsRegular() || info.Size() > 2*1024*1024 || info.Size() == 0 {
 			return nil
 		}
 
-		relPath := filepath.FromSlash(path)
+		relPath := filepath.FromSlash(p)
 		f, err := root.Open(relPath)
 		if err != nil {
 			return nil
@@ -500,8 +734,18 @@ func (s *SearchFilesTool) Execute(_ context.Context, raw json.RawMessage) (strin
 			line, readErr := reader.ReadString('\n')
 			if len(line) > 0 {
 				lineNum++
-				if strings.Contains(line, input.Query) {
-					snippet := extractSnippet(line, input.Query, 300)
+				var matched bool
+				var snippet string
+				if re != nil {
+					if loc := re.FindStringIndex(line); loc != nil {
+						matched = true
+						snippet = extractSnippet(line, line[loc[0]:loc[1]], 300)
+					}
+				} else if strings.Contains(line, input.Query) {
+					matched = true
+					snippet = extractSnippet(line, input.Query, 300)
+				}
+				if matched {
 					sb.WriteString(fmt.Sprintf("%s:%d: %s\n", relPath, lineNum, snippet))
 					count++
 					if count >= maxResults {

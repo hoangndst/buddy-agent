@@ -17,12 +17,29 @@ func NativeTools(p policy.Policy, workspace string, limit int, env []string, mem
 	reg.Register(tools.NewReadFileTool(workspace))
 	reg.Register(tools.NewListDirectoryTool(workspace))
 	reg.Register(tools.NewSearchFilesTool(workspace))
+	reg.Register(tools.NewGlobTool(workspace))
 	if p.Sandbox != "read-only" && p.Approval != "never" {
 		reg.Register(tools.NewWriteFileTool(workspace))
 		reg.Register(tools.NewEditFileTool(workspace))
+		reg.Register(tools.NewApplyPatchTool(workspace))
 	}
 	if p.Approval != "never" && (p.ExternalTools() || subprocess.SandboxInstalled()) {
-		reg.Register(tools.NewBashTool(workspace, time.Minute, tools.WithShellPolicy(p), tools.WithMaxOutputBytes(limit), tools.WithEnv(env)))
+		bgMgr := tools.NewBackgroundShellManager(
+			workspace,
+			tools.WithBackgroundPolicy(p),
+			tools.WithBackgroundMaxOutputBytes(limit),
+			tools.WithBackgroundEnv(env),
+		)
+		reg.Register(tools.NewBashTool(
+			workspace,
+			time.Minute,
+			tools.WithShellPolicy(p),
+			tools.WithMaxOutputBytes(limit),
+			tools.WithEnv(env),
+			tools.WithBackgroundManager(bgMgr),
+		))
+		reg.Register(tools.NewBashOutputTool(bgMgr))
+		reg.Register(tools.NewBashKillTool(bgMgr))
 	}
 	if p.ExternalTools() {
 		reg.Register(tools.NewSaveMemoryTool(mem))
