@@ -429,4 +429,23 @@ func TestFormatInlineImageProtocols(t *testing.T) {
 			t.Fatalf("expected empty fallback for unsupported terminal, got %q", got)
 		}
 	})
+
+	t.Run("escape injection rejected and mimetype sanitized", func(t *testing.T) {
+		t.Setenv("NO_COLOR", "")
+		t.Setenv("TERM", "xterm-256color")
+		t.Setenv("KITTY_WINDOW_ID", "1")
+		t.Setenv("TERM_PROGRAM", "")
+		for _, bad := range []string{"YWJj\x1b\\pwn", "YWJj\apwn", "YWJj;pwn", "YWJj\\pwn"} {
+			if got := FormatInlineImage("image/png", bad, 10); got != "" {
+				t.Fatalf("expected empty output for injected base64 %q, got %q", bad, got)
+			}
+		}
+		t.Setenv("KITTY_WINDOW_ID", "")
+		t.Setenv("TERM_PROGRAM", "iTerm.app")
+		got := FormatInlineImage("image/png\x1b\a\r\n;:", "YWJj", 10)
+		want := "\x1b]1337;File=inline=1;width=10;preserveAspectRatio=1;type=image/png:YWJj\a"
+		if got != want {
+			t.Fatalf("expected sanitized mimeType %q, got %q", want, got)
+		}
+	})
 }

@@ -44,14 +44,15 @@ func FormatInlineImage(mimeType, base64Data string, cols int) string {
 	if data == "" {
 		return ""
 	}
-	// Strip whitespace/newlines from base64 payload.
+	// Strip whitespace/newlines from base64 payload, then reject any non-base64 byte
+	// so untrusted input cannot break out of Kitty APC or iTerm2 OSC 1337 framing.
 	data = strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\r' || r == ' ' || r == '\t' {
 			return -1
 		}
 		return r
 	}, data)
-	if data == "" {
+	if data == "" || !isStrictBase64(data) {
 		return ""
 	}
 	if cols <= 0 {
@@ -88,13 +89,30 @@ func formatKittyImage(base64Data string, cols int) string {
 	return b.String()
 }
 
+func isStrictBase64(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 func formatITerm2Image(mimeType, base64Data string, cols int) string {
 	params := fmt.Sprintf("inline=1;width=%d;preserveAspectRatio=1", cols)
 	if mimeType = strings.TrimSpace(mimeType); mimeType != "" {
 		// Sanitize mimeType to keep OSC 1337 framing intact.
-		mimeType = strings.ReplaceAll(mimeType, ";", "")
-		mimeType = strings.ReplaceAll(mimeType, ":", "")
-		params += ";type=" + mimeType
+		mimeType = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f || r == ';' || r == ':' {
+				return -1
+			}
+			return r
+		}, mimeType)
+		if mimeType != "" {
+			params += ";type=" + mimeType
+		}
 	}
 	return fmt.Sprintf("\x1b]1337;File=%s:%s\a", params, base64Data)
 }
