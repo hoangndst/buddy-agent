@@ -241,7 +241,7 @@ func (s *Server) dispatchMessage(client *clientConnection, msg *protocol.JSONRPC
 				protocol.MethodConversationList, protocol.MethodConversationCompact,
 				protocol.MethodConversationContext, protocol.MethodConversationSetConfig,
 				protocol.MethodConversationInjectNote, protocol.MethodConversationCheckpoints,
-				protocol.MethodConversationRewind, protocol.MethodTurnInterrupt,
+				protocol.MethodConversationRewind, protocol.MethodConversationFork, protocol.MethodTurnInterrupt,
 				protocol.MethodOutputRead, protocol.MethodDiffInspect,
 			}})
 			_ = client.Send(res)
@@ -681,6 +681,27 @@ func (s *Server) dispatchMessage(client *clientConnection, msg *protocol.JSONRPC
 		result, err := worker.Rewind(s.ctx, params)
 		if err != nil {
 			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInternalError, "conversation rewind failed", err.Error()))
+			return
+		}
+		res, _ := protocol.NewResponse(*msg.ID, result)
+		_ = client.Send(res)
+
+	case protocol.MethodConversationFork:
+		if msg.ID == nil {
+			return
+		}
+		var params protocol.ConversationForkParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil || params.ConversationID == "" {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, "invalid conversation.fork params", nil))
+			return
+		}
+		result, err := s.sessionMgr.ForkConversation(s.ctx, params)
+		if err != nil {
+			code := protocol.ErrCodeInternalError
+			if errors.Is(err, persistence.ErrSessionNotFound) {
+				code = protocol.ErrCodeSessionNotFound
+			}
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, code, "conversation fork failed", err.Error()))
 			return
 		}
 		res, _ := protocol.NewResponse(*msg.ID, result)

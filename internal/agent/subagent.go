@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/hoangndst/buddy-agent/internal/agent/provider"
+	"github.com/hoangndst/buddy-agent/internal/ext"
 	"github.com/hoangndst/buddy-agent/internal/history"
 	"github.com/hoangndst/buddy-agent/internal/hooks"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
@@ -54,6 +56,7 @@ type InvokeSubagentTool struct {
 	maxContextTokens int
 	toolInterceptor  ToolInterceptor
 	hookRunner       *hooks.Runner
+	customAgents     map[string]ext.CustomAgent
 }
 
 // SubagentToolConfig specifies dependencies required to instantiate InvokeSubagentTool.
@@ -72,6 +75,7 @@ type SubagentToolConfig struct {
 	MaxCalls         int
 	IsLocal          bool
 	MaxContextTokens int
+	CustomAgents     []ext.CustomAgent
 }
 
 // NewInvokeSubagentTool creates a new InvokeSubagentTool.
@@ -79,6 +83,19 @@ func NewInvokeSubagentTool(cfg SubagentToolConfig) *InvokeSubagentTool {
 	maxCalls := cfg.MaxCalls
 	if maxCalls <= 0 {
 		maxCalls = DefaultMaxSubagentCalls
+	}
+	agents := cfg.CustomAgents
+	if agents == nil && cfg.WorkspaceDir != "" {
+		if loaded, err := ext.LoadAgents("", cfg.WorkspaceDir); err == nil {
+			agents = loaded
+		}
+	}
+	agentMap := make(map[string]ext.CustomAgent, len(agents))
+	for _, a := range agents {
+		name := strings.TrimSpace(a.Name)
+		if name != "" {
+			agentMap[strings.ToLower(name)] = a
+		}
 	}
 	return &InvokeSubagentTool{
 		depth:            cfg.Depth,
@@ -95,6 +112,7 @@ func NewInvokeSubagentTool(cfg SubagentToolConfig) *InvokeSubagentTool {
 		eventHandler:     cfg.EventHandler,
 		isLocal:          cfg.IsLocal,
 		maxContextTokens: cfg.MaxContextTokens,
+		customAgents:     agentMap,
 	}
 }
 
@@ -108,8 +126,35 @@ func (t *InvokeSubagentTool) Description() string {
 	return "Delegates a specialized sub-task to an isolated child agent (researcher or worker) with its own context window. Returns a synthesized summary of findings."
 }
 
+// SetCustomAgents replaces the loaded custom subagent personas.
+func (t *InvokeSubagentTool) SetCustomAgents(agents []ext.CustomAgent) {
+	agentMap := make(map[string]ext.CustomAgent, len(agents))
+	for _, a := range agents {
+		name := strings.TrimSpace(a.Name)
+		if name != "" {
+			agentMap[strings.ToLower(name)] = a
+		}
+	}
+	t.mu.Lock()
+	t.customAgents = agentMap
+	t.mu.Unlock()
+}
+
 // Parameters returns the JSON Schema for the tool's arguments.
 func (t *InvokeSubagentTool) Parameters() any {
+	roles := []string{"researcher", "worker"}
+	roleDesc := "Role profile: 'researcher' has read-only file/MCP access without bash; 'worker' has full file and bash access."
+	t.mu.Lock()
+	if len(t.customAgents) > 0 {
+		var customNames []string
+		for _, a := range t.customAgents {
+			customNames = append(customNames, a.Name)
+		}
+		slices.Sort(customNames)
+		roles = append(roles, customNames...)
+		roleDesc += " Custom agents: " + strings.Join(customNames, ", ") + "."
+	}
+	t.mu.Unlock()
 	return map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -119,8 +164,8 @@ func (t *InvokeSubagentTool) Parameters() any {
 			},
 			"role": map[string]any{
 				"type":        "string",
-				"enum":        []string{"researcher", "worker"},
-				"description": "Role profile: 'researcher' has read-only file/MCP access without bash; 'worker' has full file and bash access.",
+				"enum":        roles,
+				"description": roleDesc,
 				"default":     "researcher",
 			},
 			"max_steps": map[string]any{
@@ -199,8 +244,21 @@ func (t *InvokeSubagentTool) Execute(ctx context.Context, argsJSON json.RawMessa
 		return "", errors.New("task cannot be empty")
 	}
 
-	role := strings.ToLower(strings.TrimSpace(args.Role))
-	if role != "worker" {
+	rawRole := strings.ToLower(strings.TrimSpace(args.Role))
+	var custom *ext.CustomAgent
+	t.mu.Lock()
+	if rawRole != "" && rawRole != "researcher" && rawRole != "worker" {
+		if a, ok := t.customAgents[rawRole]; ok {
+			copied := a
+			custom = &copied
+		}
+	}
+	t.mu.Unlock()
+
+	role := rawRole
+	if custom != nil {
+		role = custom.Name
+	} else if role != "worker" {
 		role = "researcher"
 	}
 
@@ -241,6 +299,17 @@ func (t *InvokeSubagentTool) Execute(ctx context.Context, argsJSON json.RawMessa
 	childEffort := t.reasoningEffort
 	t.mu.Unlock()
 
+	if custom != nil {
+		if custom.Model != "" {
+			childModel = custom.Model
+		}
+		if custom.ReasoningEffort != "" {
+			switch strings.ToLower(strings.TrimSpace(custom.ReasoningEffort)) {
+			case "none", "low", "medium", "high":
+				childEffort = strings.ToLower(strings.TrimSpace(custom.ReasoningEffort))
+			}
+		}
+	}
 	if override := strings.TrimSpace(args.Model); override != "" {
 		childModel = override
 	}
@@ -249,7 +318,7 @@ func (t *InvokeSubagentTool) Execute(ctx context.Context, argsJSON json.RawMessa
 	}
 
 	// 4. Build role-gated child tool registry via CloneWithFilter
-	childRegistry := t.buildChildRegistry(role)
+	childRegistry := t.buildChildRegistryForAgent(role, custom)
 
 	// 5. Setup invariant inheritance from parent tracker
 	var inheritedInvariants []string
@@ -259,7 +328,7 @@ func (t *InvokeSubagentTool) Execute(ctx context.Context, argsJSON json.RawMessa
 	}
 
 	// 6. Build isolated non-interactive system prompt with inherited constraints
-	subagentPrompt := t.buildSubagentSystemPrompt(role, task, inheritedInvariants)
+	subagentPrompt := t.buildSubagentSystemPromptForAgent(role, task, inheritedInvariants, custom)
 
 	// 7. Scoped event handler serialized across concurrent subagents
 	parentActivity := parentActivityFromContext(ctx)
@@ -444,8 +513,38 @@ func (t *InvokeSubagentTool) SetHookRunner(runner *hooks.Runner) {
 
 // buildChildRegistry constructs a filtered tools.Registry based on the assigned role.
 func (t *InvokeSubagentTool) buildChildRegistry(role string) *tools.Registry {
+	return t.buildChildRegistryForAgent(role, nil)
+}
+
+// buildChildRegistryForAgent constructs a filtered tools.Registry based on the assigned role and optional custom agent spec.
+func (t *InvokeSubagentTool) buildChildRegistryForAgent(role string, custom *ext.CustomAgent) *tools.Registry {
 	if t.parentRegistry == nil {
 		return tools.NewRegistry(10000)
+	}
+
+	var allowedSet map[string]struct{}
+	var disallowedSet map[string]struct{}
+	readOnly := role == "researcher"
+	if custom != nil {
+		readOnly = custom.ReadOnly
+		if len(custom.Tools) > 0 {
+			allowedSet = make(map[string]struct{}, len(custom.Tools))
+			for _, name := range custom.Tools {
+				n := strings.TrimSpace(name)
+				if n != "" {
+					allowedSet[n] = struct{}{}
+				}
+			}
+		}
+		if len(custom.DisallowedTools) > 0 {
+			disallowedSet = make(map[string]struct{}, len(custom.DisallowedTools))
+			for _, name := range custom.DisallowedTools {
+				n := strings.TrimSpace(name)
+				if n != "" {
+					disallowedSet[n] = struct{}{}
+				}
+			}
+		}
 	}
 
 	return t.parentRegistry.CloneWithFilter(func(tool tools.Tool) bool {
@@ -455,12 +554,22 @@ func (t *InvokeSubagentTool) buildChildRegistry(role string) *tools.Registry {
 		if name == "invoke_subagent" || name == "save_memory" || name == "create_skill" || name == "manage_skill" {
 			return false
 		}
+		if disallowedSet != nil {
+			if _, denied := disallowedSet[name]; denied {
+				return false
+			}
+		}
+		if allowedSet != nil {
+			if _, ok := allowedSet[name]; !ok {
+				return false
+			}
+		}
 
-		// Researcher role is strictly read-only:
+		// Read-only roles (researcher or custom read_only agents):
 		// - Native read-only tools and tools declaring ReadOnly()/IsReadOnly() are allowed (no bash, write_file, edit_file)
 		// - MCP tools: honor ReadOnlyHint annotations first, then fall back to verified read-only inspection verbs
-		if role == "researcher" {
-			if name == "read_file" || name == "list_directory" || name == "search_files" || name == "glob" || name == "load_skill" || name == "recall_sessions" {
+		if readOnly {
+			if name == "read_file" || name == "list_directory" || name == "search_files" || name == "glob" || name == "load_skill" || name == "recall_sessions" || name == "repo_map" {
 				return true
 			}
 			if strings.HasPrefix(name, "mcp_") {
@@ -587,8 +696,15 @@ func (s *synchronizedStore) IncrementSessionTokens(ctx context.Context, sessionI
 
 // buildSubagentSystemPrompt constructs a concise non-interactive prompt for subagents.
 func (t *InvokeSubagentTool) buildSubagentSystemPrompt(role, task string, invariants []string) string {
+	return t.buildSubagentSystemPromptForAgent(role, task, invariants, nil)
+}
+
+// buildSubagentSystemPromptForAgent constructs a concise non-interactive prompt for subagents and optional custom agents.
+func (t *InvokeSubagentTool) buildSubagentSystemPromptForAgent(role, task string, invariants []string, custom *ext.CustomAgent) string {
 	var roleRules string
-	if role == "researcher" {
+	if custom != nil && custom.SystemPrompt != "" {
+		roleRules = custom.SystemPrompt
+	} else if role == "researcher" {
 		roleRules = "- You have read-only access. You can read files and inspect project structure, but cannot run shell commands or modify files."
 	} else {
 		roleRules = "- You have full development access to write code, edit files, and execute shell commands to accomplish the sub-task."

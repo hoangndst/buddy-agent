@@ -28,6 +28,7 @@ import (
 	"github.com/hoangndst/buddy-agent/internal/cmdutil"
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
 	"github.com/hoangndst/buddy-agent/internal/execenv"
+	"github.com/hoangndst/buddy-agent/internal/ext"
 	"github.com/hoangndst/buddy-agent/internal/mcp"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
 	"github.com/hoangndst/buddy-agent/internal/policy"
@@ -86,6 +87,7 @@ type conversationTUI struct {
 	checkpoints             []protocol.ConversationCheckpoint
 	rewindMode              string
 	lastEscAt               time.Time
+	customCommands          map[string]ext.CustomCommand
 }
 
 type shellCommandResultMsg struct {
@@ -171,6 +173,15 @@ type conversationNoteInjector interface {
 type conversationCheckpointer interface {
 	ListConversationCheckpoints(protocol.ConversationCheckpointsParams) (*protocol.ConversationCheckpointsResult, error)
 	RewindConversation(protocol.ConversationRewindParams) (*protocol.ConversationRewindResult, error)
+}
+
+type conversationForker interface {
+	ForkConversation(protocol.ConversationForkParams) (*protocol.ConversationForkResult, error)
+}
+
+type conversationForkedMsg struct {
+	result *protocol.ConversationForkResult
+	err    error
 }
 
 type conversationCompactMsg struct {
@@ -368,9 +379,21 @@ func runConversationTUIWithAPI(ctx context.Context, f *cmdutil.Factory, api conv
 		{Name: "/model", Description: "Show or switch active model", ArgsHint: "[name]"},
 		{Name: "/plan", Description: "Toggle read-only plan mode"},
 		{Name: "/rewind", Description: "Rewind files/context to a checkpoint", ArgsHint: "[code|chat|both]"},
+		{Name: "/fork", Description: "Fork the current conversation into a new branch"},
 		{Name: "/sessions", Description: "Open workspace and session switcher"},
 	} {
 		m.ui.Composer.Commands.Register(command)
+	}
+	if loadedCmds, loadErr := ext.LoadCommands(home, workspace); loadErr == nil && len(loadedCmds) > 0 {
+		m.customCommands = make(map[string]ext.CustomCommand, len(loadedCmds))
+		for _, custom := range loadedCmds {
+			name := "/" + custom.Name
+			m.customCommands[name] = custom
+			m.ui.Composer.Commands.Register(tui.SlashCommand{
+				Name:        name,
+				Description: custom.Description,
+			})
+		}
 	}
 	if historyErr != nil {
 		m.errorText = fmt.Sprintf("load prompt history: %v", historyErr)
@@ -896,6 +919,37 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			PickerGeneration: msg.generation,
 			Choices:          choices,
 		})
+		return m, nil
+	case conversationForkedMsg:
+		if msg.err != nil {
+			m.errorText = "Fork failed: " + msg.err.Error()
+			return m, nil
+		}
+		if msg.result != nil && msg.result.ConversationID != "" {
+			newID := msg.result.ConversationID
+			notice := fmt.Sprintf("Forked conversation -> %s", newID)
+			m.noticeText = notice
+			m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Fork", Body: notice, CreatedAt: time.Now()})
+			m.resumeGeneration++
+			resumeGen := m.resumeGeneration
+			pickerGen := m.pickerGeneration
+			sourceID := m.conversation
+			sourceEpoch := m.workerEpoch
+			api := m.client
+			ws := m.workspace
+			dbPath := m.databasePath
+			params := m.startParams
+			return m, func() tea.Msg {
+				resumeParams := conversationResumeParams(ws, dbPath, params)
+				resumeParams.ConversationID = newID
+				res, err := api.ResumeConversation(resumeParams)
+				if err != nil {
+					return conversationResumedMsg{pickerGeneration: pickerGen, resumeGeneration: resumeGen, sourceConversationID: sourceID, sourceWorkerEpoch: sourceEpoch, err: err}
+				}
+				syncRes, err := readConversationSnapshot(api, res.ConversationID)
+				return conversationResumedMsg{pickerGeneration: pickerGen, resumeGeneration: resumeGen, sourceConversationID: sourceID, sourceWorkerEpoch: sourceEpoch, result: syncRes, err: err}
+			}
+		}
 		return m, nil
 	case conversationRewoundMsg:
 		if msg.err != nil {
@@ -1526,6 +1580,23 @@ func (m *conversationTUI) handlePromptInput(input string) tea.Cmd {
 		m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Context", Body: b.String(), CreatedAt: time.Now()})
 		return nil
 	}
+	if text == "/fork" {
+		if m.conversation == "" {
+			m.errorText = "Start or resume a conversation before using /fork."
+			return nil
+		}
+		forker, ok := m.client.(conversationForker)
+		if !ok {
+			m.errorText = "Conversation forking is not supported by this client."
+			return nil
+		}
+		convID := m.conversation
+		m.noticeText = "Forking conversation…"
+		return func() tea.Msg {
+			res, err := forker.ForkConversation(protocol.ConversationForkParams{ConversationID: convID})
+			return conversationForkedMsg{result: res, err: err}
+		}
+	}
 	if text == "/compact" {
 		if m.conversation != "" {
 			if compactor, ok := m.client.(conversationCompactor); ok {
@@ -1626,6 +1697,18 @@ func (m *conversationTUI) handlePromptInput(input string) tea.Cmd {
 	}
 	if strings.HasPrefix(text, "/queue ") {
 		return tui.EmitAction(tui.Action{Kind: tui.ActionSubmitPrompt, Prompt: strings.TrimSpace(strings.TrimPrefix(text, "/queue ")), Mode: string(persistence.SubmissionQueue)})
+	}
+	if strings.HasPrefix(text, "/") && len(m.customCommands) > 0 {
+		cmdName := text
+		cmdArgs := ""
+		if idx := strings.IndexAny(text, " \t\n"); idx != -1 {
+			cmdName = text[:idx]
+			cmdArgs = strings.TrimSpace(text[idx+1:])
+		}
+		if custom, ok := m.customCommands[cmdName]; ok {
+			expanded := ext.ExpandCommand(custom, cmdArgs)
+			return tui.EmitAction(tui.Action{Kind: tui.ActionSubmitPrompt, Prompt: expanded, Mode: string(persistence.SubmissionQueue)})
+		}
 	}
 	return tui.EmitAction(tui.Action{Kind: tui.ActionSubmitPrompt, Prompt: text, Mode: string(persistence.SubmissionQueue)})
 }

@@ -52,6 +52,11 @@ func WithPostEditDiagnostics(fn PostEditDiagnosticsFunc) EngineOption {
 	return func(e *Engine) { e.postEditDiagnostics = fn }
 }
 
+// SetPostEditDiagnostics installs the post-edit LSP diagnostics callback on this engine.
+func (e *Engine) SetPostEditDiagnostics(fn PostEditDiagnosticsFunc) {
+	e.postEditDiagnostics = fn
+}
+
 // WithMaxContextTokens sets the hard context token ceiling on the engine.
 func WithMaxContextTokens(tokens int) EngineOption {
 	return func(e *Engine) {

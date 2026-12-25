@@ -83,6 +83,7 @@ func runConversationStandalone(ctx context.Context, f *cmdutil.Factory, continue
 			cancel()
 		}()
 		lsp.RegisterTools(reg, lspMgr, workspace)
+		engine.SetPostEditDiagnostics(lsp.PostEditDiagnosticsFormatter(lspMgr, workspace))
 		cmdutil.RegisterRecallTool(reg, store, nil)
 		if _, exists := reg.Get("web_fetch"); !exists && engine.ExecutionPolicy().Defaults().Network == "enabled" {
 			reg.Register(tools.NewWebFetchTool())

@@ -37,6 +37,7 @@ func isReadOnlyExplorationTool(tool string) bool {
 		"lsp_definition",
 		"lsp_references",
 		"lsp_hover",
+		"repo_map",
 		"recall_sessions",
 		"load_skill",
 		"web_fetch":

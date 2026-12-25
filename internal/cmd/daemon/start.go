@@ -18,6 +18,7 @@ import (
 	"github.com/hoangndst/buddy-agent/internal/daemon"
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
 	"github.com/hoangndst/buddy-agent/internal/execenv"
+	"github.com/hoangndst/buddy-agent/internal/ext"
 	core "github.com/hoangndst/buddy-agent/internal/mcp"
 	"github.com/hoangndst/buddy-agent/internal/memory"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
@@ -334,6 +335,14 @@ func buildEngineForSession(
 		}
 	}
 
+	var customAgents []ext.CustomAgent
+	agentHome := ""
+	if f.UserHome != nil {
+		agentHome, _ = f.UserHome()
+	}
+	if loaded, err := ext.LoadAgents(agentHome, wsDir); err == nil {
+		customAgents = loaded
+	}
 	subTool := agent.NewInvokeSubagentTool(agent.SubagentToolConfig{
 		Depth:            0,
 		ParentSessionID:  sessionID,
@@ -346,6 +355,7 @@ func buildEngineForSession(
 		EventHandler:     emitHandler,
 		IsLocal:          isLocal,
 		MaxContextTokens: maxCtx,
+		CustomAgents:     customAgents,
 	})
 	if params.Policy.Defaults().Approval != "never" {
 		reg.Register(subTool)

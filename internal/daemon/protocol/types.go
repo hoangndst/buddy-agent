@@ -40,6 +40,7 @@ const (
 	MethodConversationInjectNote   = "conversation.injectNote"
 	MethodConversationCheckpoints  = "conversation.checkpoints"
 	MethodConversationRewind       = "conversation.rewind"
+	MethodConversationFork         = "conversation.fork"
 	MethodTurnInterrupt            = "turn.interrupt"
 	MethodOutputRead               = "output.read"
 	MethodDiffInspect              = "diff.inspect"
@@ -603,4 +604,16 @@ type ConversationRewindResult struct {
 	Mode           string             `json:"mode"`
 	RestoredFiles  []RewindFileChange `json:"restored_files,omitempty"`
 	Message        string             `json:"message,omitempty"`
+}
+
+// ConversationForkParams clones an existing conversation into a new conversation ID.
+type ConversationForkParams struct {
+	ConversationID    string `json:"conversation_id"`
+	NewConversationID string `json:"new_conversation_id,omitempty"`
+}
+
+// ConversationForkResult reports the newly created forked conversation ID.
+type ConversationForkResult struct {
+	SourceConversationID string `json:"source_conversation_id"`
+	ConversationID       string `json:"conversation_id"`
 }

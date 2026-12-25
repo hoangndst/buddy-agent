@@ -570,6 +570,19 @@ func (c *Client) RewindConversation(params protocol.ConversationRewindParams) (*
 	return &result, nil
 }
 
+// ForkConversation clones a conversation into a new independent conversation ID.
+func (c *Client) ForkConversation(params protocol.ConversationForkParams) (*protocol.ConversationForkResult, error) {
+	resp, err := c.call(protocol.MethodConversationFork, params)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.ConversationForkResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal conversation.fork result: %w", err)
+	}
+	return &result, nil
+}
+
 // AttachSession attaches to an existing session and replays missed events.
 func (c *Client) AttachSession(params protocol.SessionAttachParams) (*protocol.SessionAttachResult, error) {
 	resp, err := c.call(protocol.MethodSessionAttach, params)

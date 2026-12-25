@@ -25,6 +25,7 @@ import (
 	"github.com/hoangndst/buddy-agent/internal/cmdutil"
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
 	"github.com/hoangndst/buddy-agent/internal/execenv"
+	"github.com/hoangndst/buddy-agent/internal/ext"
 	core "github.com/hoangndst/buddy-agent/internal/mcp"
 	"github.com/hoangndst/buddy-agent/internal/memory"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
@@ -61,6 +62,8 @@ func NewRootCmd(source *cmdutil.Factory) *cobra.Command {
 	var socketPath string
 	var continueConversation bool
 	var yolo bool
+	var outputFormat string
+	var printPrompt string
 
 	rootCmd := &cobra.Command{
 		Use:   "buddy [task]",
@@ -70,11 +73,29 @@ three-partition context memory compaction, and Model Context Protocol (MCP) inte
 		SilenceUsage: true,
 		Args:         cobra.ArbitraryArgs,
 		RunE: func(c *cobra.Command, args []string) error {
-			if continueConversation && len(args) > 0 {
+			if err := validateOutputFormat(outputFormat); err != nil {
+				return err
+			}
+			if printPrompt != "" && len(args) > 0 {
+				return fmt.Errorf("--print cannot be combined with positional task arguments")
+			}
+			if continueConversation && (len(args) > 0 || printPrompt != "") {
 				return fmt.Errorf("--continue cannot be combined with a task argument")
 			}
+			if printPrompt != "" {
+				if outputFormat == outputFormatJSON || outputFormat == outputFormatStreamJSON {
+					return runHeadlessTask(c.Context(), f, printPrompt, outputFormat)
+				}
+				return runTask(c.Context(), f, []string{printPrompt}, standalone, socketPath)
+			}
 			if len(args) > 0 {
+				if outputFormat == outputFormatJSON || outputFormat == outputFormatStreamJSON {
+					return runHeadlessTask(c.Context(), f, strings.Join(args, " "), outputFormat)
+				}
 				return runTask(c.Context(), f, args, standalone, socketPath)
+			}
+			if outputFormat == outputFormatJSON || outputFormat == outputFormatStreamJSON {
+				return fmt.Errorf("--output-format %s requires a task prompt or -p/--print", outputFormat)
 			}
 			if isInteractive(f.IOStreams.In) && isInteractive(f.IOStreams.Out) {
 				return runConversationTUI(c.Context(), f, socketPath, continueConversation, standalone)
@@ -90,6 +111,8 @@ three-partition context memory compaction, and Model Context Protocol (MCP) inte
 	rootCmd.PersistentFlags().StringVar(&socketPath, "socket", "", "Path to the Unix domain socket")
 	rootCmd.Flags().BoolVar(&continueConversation, "continue", false, "Continue the latest conversation in the current workspace")
 	rootCmd.PersistentFlags().BoolVar(&yolo, "yolo", false, "Run with full host access and no tool approval prompts")
+	rootCmd.PersistentFlags().StringVar(&outputFormat, "output-format", outputFormatText, "Output format for headless task execution (text, json, stream-json)")
+	rootCmd.Flags().StringVarP(&printPrompt, "print", "p", "", "Run a single prompt non-interactively and print the result")
 
 	rootCmd.PersistentFlags().StringVar(&f.Policy.Sandbox, "sandbox", f.Policy.Sandbox, "Tool filesystem policy (read-only, workspace-write, full-access)")
 	rootCmd.PersistentFlags().StringVar(&f.Policy.Approval, "approval", f.Policy.Approval, "Tool approval (always, on-request, never)")
@@ -200,6 +223,10 @@ func absolutizePATHEntries(env []string, baseDir string) ([]string, error) {
 }
 
 func setupEngine(ctx context.Context, f *cmdutil.Factory) (*agent.Engine, func(), error) {
+	return setupEngineWithEventHandler(ctx, f, nil)
+}
+
+func setupEngineWithEventHandler(ctx context.Context, f *cmdutil.Factory, customHandler agent.EventHandler) (*agent.Engine, func(), error) {
 	if err := f.Policy.Validate(); err != nil {
 		return nil, nil, err
 	}
@@ -265,43 +292,46 @@ func setupEngine(ctx context.Context, f *cmdutil.Factory) (*agent.Engine, func()
 	}
 
 	// Terminal event listener rendering via IOStreams
-	eventHandler := func(ev agent.Event) {
-		switch ev.Type {
-		case agent.EventStepStart:
-			// Unobtrusive: raw step banners eliminated for clean interactive REPL UX
-		case agent.EventReasoning:
-			styledReasoning := thoughtStyle.Render(fmt.Sprintf("💭 Thinking:\n   %s", strings.ReplaceAll(strings.TrimSpace(ev.Content), "\n", "\n   ")))
-			_, _ = fmt.Fprintln(f.IOStreams.Out, styledReasoning)
-		case agent.EventTextComplete:
-			_, _ = fmt.Fprintln(f.IOStreams.Out, ev.Content)
-		case agent.EventToolCall:
-			preview := formatToolPreview(ev.ToolName, ev.ToolArgs)
-			if ev.Step > 1 {
-				preview = fmt.Sprintf("⚙ [Step %d] %s", ev.Step, strings.TrimPrefix(preview, "⚙ "))
+	eventHandler := customHandler
+	if eventHandler == nil {
+		eventHandler = func(ev agent.Event) {
+			switch ev.Type {
+			case agent.EventStepStart:
+				// Unobtrusive: raw step banners eliminated for clean interactive REPL UX
+			case agent.EventReasoning:
+				styledReasoning := thoughtStyle.Render(fmt.Sprintf("💭 Thinking:\n   %s", strings.ReplaceAll(strings.TrimSpace(ev.Content), "\n", "\n   ")))
+				_, _ = fmt.Fprintln(f.IOStreams.Out, styledReasoning)
+			case agent.EventTextComplete:
+				_, _ = fmt.Fprintln(f.IOStreams.Out, ev.Content)
+			case agent.EventToolCall:
+				preview := formatToolPreview(ev.ToolName, ev.ToolArgs)
+				if ev.Step > 1 {
+					preview = fmt.Sprintf("⚙ [Step %d] %s", ev.Step, strings.TrimPrefix(preview, "⚙ "))
+				}
+				_, _ = fmt.Fprintln(f.IOStreams.Out, toolStyle.Render(preview))
+			case agent.EventToolResult:
+				trimmed := strings.TrimSpace(ev.ToolResult)
+				if len(trimmed) > 300 {
+					trimmed = trimmed[:300] + "..."
+				}
+				if ev.ToolExitCode > 0 {
+					_, _ = fmt.Fprintln(f.IOStreams.Out, resultStyle.Render(fmt.Sprintf("→ (exit %d) %s", ev.ToolExitCode, trimmed)))
+				} else {
+					_, _ = fmt.Fprintln(f.IOStreams.Out, resultStyle.Render(fmt.Sprintf("→ %s", trimmed)))
+				}
+			case agent.EventFinished:
+				_, _ = fmt.Fprintln(f.IOStreams.Out, doneStyle.Render("\n✓ Done"))
+			case agent.EventCompactionStart:
+				_, _ = fmt.Fprintln(f.IOStreams.Out, thoughtStyle.Render("⚡ Compacting context history..."))
+			case agent.EventCompactionDone:
+				_, _ = fmt.Fprintln(f.IOStreams.Out, thoughtStyle.Render("✓ Context compaction complete"))
+			case agent.EventContextRetrying:
+				_, _ = fmt.Fprintln(f.IOStreams.Out, thoughtStyle.Render(fmt.Sprintf("⚡ Context limit reached; self-healing with compaction (step %d)...", ev.Step)))
+			case agent.EventContextExhausted:
+				_, _ = fmt.Fprintln(f.IOStreams.ErrOut, errStyle.Render(fmt.Sprintf("\n✖ Context Exhausted: %v", ev.Error)))
+			case agent.EventError:
+				_, _ = fmt.Fprintln(f.IOStreams.ErrOut, errStyle.Render(fmt.Sprintf("\n✖ Error: %v", ev.Error)))
 			}
-			_, _ = fmt.Fprintln(f.IOStreams.Out, toolStyle.Render(preview))
-		case agent.EventToolResult:
-			trimmed := strings.TrimSpace(ev.ToolResult)
-			if len(trimmed) > 300 {
-				trimmed = trimmed[:300] + "..."
-			}
-			if ev.ToolExitCode > 0 {
-				_, _ = fmt.Fprintln(f.IOStreams.Out, resultStyle.Render(fmt.Sprintf("→ (exit %d) %s", ev.ToolExitCode, trimmed)))
-			} else {
-				_, _ = fmt.Fprintln(f.IOStreams.Out, resultStyle.Render(fmt.Sprintf("→ %s", trimmed)))
-			}
-		case agent.EventFinished:
-			_, _ = fmt.Fprintln(f.IOStreams.Out, doneStyle.Render("\n✓ Done"))
-		case agent.EventCompactionStart:
-			_, _ = fmt.Fprintln(f.IOStreams.Out, thoughtStyle.Render("⚡ Compacting context history..."))
-		case agent.EventCompactionDone:
-			_, _ = fmt.Fprintln(f.IOStreams.Out, thoughtStyle.Render("✓ Context compaction complete"))
-		case agent.EventContextRetrying:
-			_, _ = fmt.Fprintln(f.IOStreams.Out, thoughtStyle.Render(fmt.Sprintf("⚡ Context limit reached; self-healing with compaction (step %d)...", ev.Step)))
-		case agent.EventContextExhausted:
-			_, _ = fmt.Fprintln(f.IOStreams.ErrOut, errStyle.Render(fmt.Sprintf("\n✖ Context Exhausted: %v", ev.Error)))
-		case agent.EventError:
-			_, _ = fmt.Fprintln(f.IOStreams.ErrOut, errStyle.Render(fmt.Sprintf("\n✖ Error: %v", ev.Error)))
 		}
 	}
 
@@ -324,6 +354,10 @@ func setupEngine(ctx context.Context, f *cmdutil.Factory) (*agent.Engine, func()
 	}
 
 	// Register InvokeSubagentTool on the root engine (depth = 0)
+	var customAgents []ext.CustomAgent
+	if loaded, err := ext.LoadAgents(home, cfg.WorkspaceDir); err == nil {
+		customAgents = loaded
+	}
 	subTool := agent.NewInvokeSubagentTool(agent.SubagentToolConfig{
 		Depth:            0,
 		ParentRegistry:   reg,
@@ -335,6 +369,7 @@ func setupEngine(ctx context.Context, f *cmdutil.Factory) (*agent.Engine, func()
 		EventHandler:     eventHandler,
 		IsLocal:          cfg.IsLocal,
 		MaxContextTokens: cfg.MaxContextTokens,
+		CustomAgents:     customAgents,
 	})
 	if f.Policy.Defaults().Approval != "never" {
 		reg.Register(subTool)

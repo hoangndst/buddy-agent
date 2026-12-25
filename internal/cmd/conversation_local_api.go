@@ -55,7 +55,7 @@ func (a *localConversationAPI) Capabilities() (*protocol.DaemonCapabilitiesResul
 		protocol.MethodConversationSync, protocol.MethodConversationList, protocol.MethodConversationWorkspaces,
 		protocol.MethodConversationCompact, protocol.MethodConversationContext, protocol.MethodConversationSetConfig,
 		protocol.MethodConversationInjectNote, protocol.MethodConversationCheckpoints, protocol.MethodConversationRewind,
-		protocol.MethodTurnInterrupt, protocol.MethodPermissionRespond,
+		protocol.MethodConversationFork, protocol.MethodTurnInterrupt, protocol.MethodPermissionRespond,
 		protocol.MethodOutputRead, protocol.MethodDiffInspect,
 	}}, nil
 }
@@ -218,6 +218,10 @@ func (a *localConversationAPI) RewindConversation(params protocol.ConversationRe
 		return nil, errors.New("conversation is controlled by another client")
 	}
 	return worker.Rewind(a.ctx, params)
+}
+
+func (a *localConversationAPI) ForkConversation(params protocol.ConversationForkParams) (*protocol.ConversationForkResult, error) {
+	return a.manager.ForkConversation(a.ctx, params)
 }
 
 func (a *localConversationAPI) RespondConversationPermissionParams(params protocol.PermissionRespondParams) error {

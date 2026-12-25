@@ -7,6 +7,7 @@ import (
 	"github.com/hoangndst/buddy-agent/internal/memory"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
 	"github.com/hoangndst/buddy-agent/internal/policy"
+	"github.com/hoangndst/buddy-agent/internal/repomap"
 	"github.com/hoangndst/buddy-agent/internal/tools"
 	"github.com/hoangndst/buddy-agent/internal/tools/subprocess"
 )
@@ -32,6 +33,7 @@ func NativeTools(p policy.Policy, workspace string, limit int, env []string, mem
 		// a background idle-reaper goroutine. Daemon workers overwrite these with the
 		// daemon-shared warm lsp.Manager.
 		lsp.RegisterTools(reg, lsp.NewManager(lsp.ManagerConfig{IdleTimeout: -1}), workspace)
+		reg.Register(repomap.NewRepoMapTool(workspace))
 	}
 	if p.Sandbox != "read-only" && p.Approval != "never" {
 		reg.Register(tools.NewWriteFileTool(workspace))

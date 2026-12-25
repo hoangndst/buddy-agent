@@ -312,6 +312,7 @@ func (sm *SessionManager) attachEngineServices(engine *agent.Engine, workspace s
 	if reg := engine.Registry(); reg != nil {
 		if lspMgr != nil && ws != "" {
 			lsp.RegisterTools(reg, lspMgr, ws)
+			engine.SetPostEditDiagnostics(lsp.PostEditDiagnosticsFormatter(lspMgr, ws))
 		}
 		if store := engine.PersistenceStore(); store != nil {
 			reg.Register(persistence.NewRecallSessionsTool(store, catalog))
@@ -665,6 +666,28 @@ func (sm *SessionManager) StartConversation(ctx context.Context, params protocol
 
 // ResumeConversation restores an explicit root conversation or the latest one
 // in the canonical workspace. Task sessions and child sessions are excluded.
+// ForkConversation atomically clones an existing conversation under a new ID.
+func (sm *SessionManager) ForkConversation(ctx context.Context, params protocol.ConversationForkParams) (*protocol.ConversationForkResult, error) {
+	if params.ConversationID == "" {
+		return nil, errors.New("conversation_id is required")
+	}
+	newID := params.NewConversationID
+	if newID == "" {
+		newID = generateWorkerID("conversation")
+	}
+	worker, ok := sm.GetConversation(params.ConversationID)
+	if !ok {
+		return nil, persistence.ErrSessionNotFound
+	}
+	if _, err := worker.store.ForkConversation(ctx, params.ConversationID, newID); err != nil {
+		return nil, err
+	}
+	return &protocol.ConversationForkResult{
+		SourceConversationID: params.ConversationID,
+		ConversationID:       newID,
+	}, nil
+}
+
 func (sm *SessionManager) ResumeConversation(ctx context.Context, params protocol.ConversationResumeParams, controller ClientConn) (*ConversationWorker, *persistence.SessionRecord, error) {
 	if err := params.Policy.Validate(); err != nil {
 		return nil, nil, err
