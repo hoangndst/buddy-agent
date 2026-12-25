@@ -233,3 +233,25 @@ func (m *Manager) PruneCheckpoints(conversationID string, keep int) (int, error)
 	}
 	return pruned, nil
 }
+
+// DeleteCheckpoints removes all checkpoint metadata recorded for conversationID.
+func (m *Manager) DeleteCheckpoints(conversationID string) error {
+	if m == nil || m.stateDir == "" {
+		return errors.New("checkpoint: stateDir is required")
+	}
+	if strings.TrimSpace(conversationID) == "" {
+		return nil
+	}
+
+	m.metaMu.Lock()
+	defer m.metaMu.Unlock()
+
+	if err := m.ensureMetadataLoadedLocked(); err != nil {
+		return err
+	}
+	if _, ok := m.checkpoints[conversationID]; !ok {
+		return nil
+	}
+	delete(m.checkpoints, conversationID)
+	return m.persistMetadataLocked()
+}

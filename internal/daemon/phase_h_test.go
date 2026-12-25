@@ -219,11 +219,29 @@ func TestPhaseHWorkerRPCs(t *testing.T) {
 		t.Fatalf("got ask_user answer %q, want %q", ans, "B")
 	}
 
-	// 7. Archive & Delete
-	if err := sm.ArchiveConversation(ctx, worker.ConversationID()); err != nil {
+	// 7. Archive (evicts resident worker) & Delete (cleans up via catalog/pool)
+	convID := worker.ConversationID()
+	dbPath := store.(*persistence.SQLiteStore).DatabasePath()
+	catalog, err := persistence.NewWorkspaceCatalog(filepath.Join(filepath.Dir(dbPath), "workspaces.db"))
+	if err != nil {
+		t.Fatalf("NewWorkspaceCatalog: %v", err)
+	}
+	t.Cleanup(func() { _ = catalog.Close() })
+	pool := NewStorePool()
+	t.Cleanup(func() { _ = pool.Close() })
+	sm.SetWorkspaceCatalog(catalog)
+	sm.SetStorePool(pool)
+	if rec, err := store.GetSession(ctx, convID); err == nil && rec != nil {
+		if err := catalog.Register(ctx, rec.WorkingDir, dbPath); err != nil {
+			t.Fatalf("catalog.Register: %v", err)
+		}
+	}
+	if err := sm.ArchiveConversation(ctx, convID); err != nil {
 		t.Fatalf("ArchiveConversation: %v", err)
 	}
-	convID := worker.ConversationID()
+	if _, ok := sm.GetConversation(convID); ok {
+		t.Fatalf("expected archived conversation worker to be evicted")
+	}
 	if err := sm.DeleteConversation(ctx, convID); err != nil {
 		t.Fatalf("DeleteConversation: %v", err)
 	}

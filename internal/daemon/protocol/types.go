@@ -55,6 +55,9 @@ const (
 	MethodDaemonStatus             = "daemon.status"
 	MethodDaemonCapabilities       = "daemon.capabilities"
 	MethodDaemonStop               = "daemon.stop"
+	MethodCronStatus               = "cron.status"
+	MethodMCPStatus                = "mcp.status"
+	MethodMCPReconnect             = "mcp.reconnect"
 
 	// Server-to-client notifications.
 	NotifySessionEvent        = "session.event"
@@ -294,6 +297,7 @@ type ConversationSyncResult struct {
 	TargetTurn       *ConversationTurnState          `json:"target_turn,omitempty"`
 	NextPageToken    string                          `json:"next_page_token,omitempty"`
 	PendingApprovals []PermissionRequestNotification `json:"pending_approvals,omitempty"`
+	PendingAskUsers  []AskUserRequestNotification    `json:"pending_ask_users,omitempty"`
 	OutputIncomplete bool                            `json:"output_incomplete,omitempty"`
 	ExecutionBlocked string                          `json:"execution_blocked,omitempty"`
 	OmitTurns        bool                            `json:"-"`
@@ -343,6 +347,7 @@ type ConversationListParams struct {
 type ConversationSummary struct {
 	ConversationID  string `json:"conversation_id"`
 	DBPath          string `json:"db_path,omitempty"`
+	Title           string `json:"title,omitempty"`
 	Task            string `json:"task"`
 	State           string `json:"state"`
 	CreatedAt       string `json:"created_at"`
@@ -752,4 +757,49 @@ type BGShellKillParams struct {
 type BGShellKillResult struct {
 	ConversationID string      `json:"conversation_id"`
 	Job            BGShellInfo `json:"job"`
+}
+
+// CronJobStatusEntry summarizes the latest execution status of a cron job.
+type CronJobStatusEntry struct {
+	JobID      string `json:"job_id"`
+	Name       string `json:"name,omitempty"`
+	Schedule   string `json:"schedule,omitempty"`
+	Paused     bool   `json:"paused,omitempty"`
+	SessionID  string `json:"session_id,omitempty"`
+	Status     string `json:"status,omitempty"` // running, completed, failed, idle
+	StartedAt  string `json:"started_at,omitempty"`
+	FinishedAt string `json:"finished_at,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+// CronStatusResult reports the daemon's cron scheduler state and job run outcomes.
+type CronStatusResult struct {
+	Jobs []CronJobStatusEntry `json:"jobs"`
+}
+
+// MCPServerStatus reports live connection diagnostics for a configured MCP server.
+type MCPServerStatus struct {
+	Name            string `json:"name"`
+	Transport       string `json:"transport"`
+	Source          string `json:"source,omitempty"`
+	Status          string `json:"status"`
+	DiscoveredTools int    `json:"discovered_tools"`
+	PromptCount     int    `json:"prompt_count"`
+	LastError       string `json:"last_error,omitempty"`
+}
+
+// MCPStatusResult returns live connection statuses for all MCP servers managed by the daemon.
+type MCPStatusResult struct {
+	Servers []MCPServerStatus `json:"servers"`
+}
+
+// MCPReconnectParams selects the workspace whose MCP configuration should be reloaded and reconnected.
+type MCPReconnectParams struct {
+	WorkspaceDir string `json:"workspace_dir,omitempty"`
+}
+
+// MCPReconnectResult returns updated MCP server statuses after reconnecting.
+type MCPReconnectResult struct {
+	Servers []MCPServerStatus `json:"servers"`
+	Errors  map[string]string `json:"errors,omitempty"`
 }

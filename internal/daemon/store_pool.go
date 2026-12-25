@@ -40,6 +40,9 @@ func (p *StorePool) Get(key string, open func() (persistence.Store, func(), erro
 	if entry, ok := p.stores[key]; ok {
 		return entry.store, func() {}, nil
 	}
+	if open == nil {
+		return nil, nil, errors.New("store opener is required")
+	}
 	store, closeStore, err := open()
 	if err != nil {
 		return nil, nil, err

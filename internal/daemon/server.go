@@ -19,10 +19,13 @@ import (
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
 	"github.com/hoangndst/buddy-agent/internal/daemon/security"
 	"github.com/hoangndst/buddy-agent/internal/lsp"
+	"github.com/hoangndst/buddy-agent/internal/mcp"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
 	"github.com/hoangndst/buddy-agent/internal/policy"
 	"github.com/hoangndst/buddy-agent/internal/tools/subprocess"
 )
+
+const maxConcurrentCronJobs = 4
 
 // Server coordinates the Unix Domain Socket listener, client connection pumps,
 // JSON-RPC dispatch, and graceful shutdown draining.
@@ -32,6 +35,7 @@ type Server struct {
 	cronScheduler *cron.Scheduler
 	cronMu        sync.RWMutex
 	cronStatus    map[string]CronJobRunStatus
+	cronSem       chan struct{}
 	startTime     time.Time
 	clientsMu     sync.RWMutex
 	clients       map[string]*clientConnection
@@ -43,10 +47,12 @@ type Server struct {
 
 // CronJobRunStatus records the latest execution result of a scheduled cron job.
 type CronJobRunStatus struct {
-	JobID     string
-	SessionID string
-	StartedAt time.Time
-	Error     string
+	JobID      string
+	SessionID  string
+	Status     string // "running", "completed", "failed"
+	StartedAt  time.Time
+	FinishedAt time.Time
+	Error      string
 }
 
 type clientConnection struct {
@@ -117,6 +123,7 @@ func NewServer(sockMgr *SocketManager, sessionMgr *SessionManager) *Server {
 		socketMgr:  sockMgr,
 		sessionMgr: sessionMgr,
 		cronStatus: make(map[string]CronJobRunStatus),
+		cronSem:    make(chan struct{}, maxConcurrentCronJobs),
 		startTime:  time.Now(),
 		clients:    make(map[string]*clientConnection),
 		shutdownCh: make(chan struct{}),
@@ -182,6 +189,14 @@ func (s *Server) runDueCronJobs(now time.Time) {
 	for _, job := range sched.Due(now) {
 		j := job
 		go func() {
+			if s.cronSem != nil {
+				select {
+				case s.cronSem <- struct{}{}:
+					defer func() { <-s.cronSem }()
+				case <-s.ctx.Done():
+					return
+				}
+			}
 			params := protocol.SessionStartParams{
 				Policy:       policy.Policy{Sandbox: "workspace-write", Approval: "never", Network: "disabled"},
 				Task:         j.Prompt,
@@ -190,13 +205,37 @@ func (s *Server) runDueCronJobs(now time.Time) {
 			worker, err := s.sessionMgr.StartSession(s.ctx, params, nil)
 			status := CronJobRunStatus{JobID: j.ID, StartedAt: now}
 			if err != nil {
+				status.Status = "failed"
+				status.FinishedAt = time.Now()
 				status.Error = err.Error()
-			} else if worker != nil {
-				status.SessionID = worker.SessionID()
+				s.cronMu.Lock()
+				s.cronStatus[j.ID] = status
+				s.cronMu.Unlock()
+				return
 			}
-			s.cronMu.Lock()
-			s.cronStatus[j.ID] = status
-			s.cronMu.Unlock()
+			if worker != nil {
+				status.SessionID = worker.SessionID()
+				status.Status = "running"
+				s.cronMu.Lock()
+				s.cronStatus[j.ID] = status
+				s.cronMu.Unlock()
+
+				select {
+				case <-worker.Done():
+				case <-s.ctx.Done():
+				}
+				_, runErr := worker.Result()
+				status.FinishedAt = time.Now()
+				if runErr != nil {
+					status.Status = "failed"
+					status.Error = runErr.Error()
+				} else {
+					status.Status = "completed"
+				}
+				s.cronMu.Lock()
+				s.cronStatus[j.ID] = status
+				s.cronMu.Unlock()
+			}
 		}()
 	}
 }
@@ -324,6 +363,7 @@ func (s *Server) dispatchMessage(client *clientConnection, msg *protocol.JSONRPC
 				protocol.MethodConversationFork, protocol.MethodConversationRename, protocol.MethodConversationSideQuestion,
 				protocol.MethodConversationArchive, protocol.MethodConversationDelete, protocol.MethodBGShellList,
 				protocol.MethodBGShellKill, protocol.MethodTurnInterrupt, protocol.MethodOutputRead, protocol.MethodDiffInspect,
+				protocol.MethodCronStatus, protocol.MethodMCPStatus, protocol.MethodMCPReconnect,
 			}})
 			_ = client.Send(res)
 		}
@@ -673,6 +713,10 @@ func (s *Server) dispatchMessage(client *clientConnection, msg *protocol.JSONRPC
 			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeSessionNotFound, "conversation not found", nil))
 			return
 		}
+		if !worker.IsController(client) {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodePermissionDenied, "only the conversation controller may rename a conversation", nil))
+			return
+		}
 		result, err := worker.Rename(s.ctx, params.Title)
 		if err != nil {
 			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInternalError, "conversation rename failed", err.Error()))
@@ -695,6 +739,10 @@ func (s *Server) dispatchMessage(client *clientConnection, msg *protocol.JSONRPC
 			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeSessionNotFound, "conversation not found", nil))
 			return
 		}
+		if !worker.IsController(client) {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodePermissionDenied, "only the conversation controller may ask a side question", nil))
+			return
+		}
 		result, err := worker.SideQuestion(s.ctx, params.Question)
 		if err != nil {
 			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInternalError, "side question failed", err.Error()))
@@ -710,6 +758,10 @@ func (s *Server) dispatchMessage(client *clientConnection, msg *protocol.JSONRPC
 		var params protocol.ConversationArchiveParams
 		if err := json.Unmarshal(msg.Params, &params); err != nil || params.ConversationID == "" {
 			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, "invalid conversation.archive params", nil))
+			return
+		}
+		if worker, ok := s.sessionMgr.GetConversation(params.ConversationID); ok && !worker.IsController(client) {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodePermissionDenied, "only the conversation controller may archive a conversation", nil))
 			return
 		}
 		if err := s.sessionMgr.ArchiveConversation(s.ctx, params.ConversationID); err != nil {
@@ -730,6 +782,10 @@ func (s *Server) dispatchMessage(client *clientConnection, msg *protocol.JSONRPC
 		var params protocol.ConversationDeleteParams
 		if err := json.Unmarshal(msg.Params, &params); err != nil || params.ConversationID == "" {
 			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, "invalid conversation.delete params", nil))
+			return
+		}
+		if worker, ok := s.sessionMgr.GetConversation(params.ConversationID); ok && !worker.IsController(client) {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodePermissionDenied, "only the conversation controller may delete a conversation", nil))
 			return
 		}
 		if err := s.sessionMgr.DeleteConversation(s.ctx, params.ConversationID); err != nil {
@@ -792,6 +848,9 @@ func (s *Server) dispatchMessage(client *clientConnection, msg *protocol.JSONRPC
 		_ = client.Send(res)
 
 	case protocol.MethodAskUserRespond:
+		if msg.ID == nil {
+			return
+		}
 		var params protocol.AskUserRespondParams
 		if err := json.Unmarshal(msg.Params, &params); err != nil || params.ConversationID == "" {
 			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, "invalid ask_user.respond params", nil))
@@ -948,6 +1007,10 @@ func (s *Server) dispatchMessage(client *clientConnection, msg *protocol.JSONRPC
 			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, "invalid conversation.fork params", nil))
 			return
 		}
+		if worker, ok := s.sessionMgr.GetConversation(params.ConversationID); ok && !worker.IsController(client) {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodePermissionDenied, "only the conversation controller may fork a conversation", nil))
+			return
+		}
 		result, err := s.sessionMgr.ForkConversation(s.ctx, params)
 		if err != nil {
 			code := protocol.ErrCodeInternalError
@@ -955,6 +1018,44 @@ func (s *Server) dispatchMessage(client *clientConnection, msg *protocol.JSONRPC
 				code = protocol.ErrCodeSessionNotFound
 			}
 			_ = client.Send(protocol.NewErrorResponse(msg.ID, code, "conversation fork failed", err.Error()))
+			return
+		}
+		res, _ := protocol.NewResponse(*msg.ID, result)
+		_ = client.Send(res)
+
+	case protocol.MethodCronStatus:
+		if msg.ID == nil {
+			return
+		}
+		res, _ := protocol.NewResponse(*msg.ID, s.cronStatusResult())
+		_ = client.Send(res)
+
+	case protocol.MethodMCPStatus:
+		if msg.ID == nil {
+			return
+		}
+		result, err := s.sessionMgr.MCPStatus(s.ctx)
+		if err != nil {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInternalError, "mcp status failed", err.Error()))
+			return
+		}
+		res, _ := protocol.NewResponse(*msg.ID, result)
+		_ = client.Send(res)
+
+	case protocol.MethodMCPReconnect:
+		if msg.ID == nil {
+			return
+		}
+		var params protocol.MCPReconnectParams
+		if len(msg.Params) > 0 {
+			if err := json.Unmarshal(msg.Params, &params); err != nil {
+				_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, "invalid mcp.reconnect params", err.Error()))
+				return
+			}
+		}
+		result, err := s.sessionMgr.MCPReconnect(s.ctx, params)
+		if err != nil {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInternalError, "mcp reconnect failed", err.Error()))
 			return
 		}
 		res, _ := protocol.NewResponse(*msg.ID, result)
@@ -1134,12 +1235,78 @@ func (s *Server) Done() <-chan struct{} {
 	return s.shutdownCh
 }
 
+func (s *Server) cronStatusResult() protocol.CronStatusResult {
+	s.cronMu.RLock()
+	sched := s.cronScheduler
+	statusCopy := make(map[string]CronJobRunStatus, len(s.cronStatus))
+	for k, v := range s.cronStatus {
+		statusCopy[k] = v
+	}
+	s.cronMu.RUnlock()
+
+	seen := make(map[string]struct{}, len(statusCopy))
+	entries := make([]protocol.CronJobStatusEntry, 0, len(statusCopy))
+	if sched != nil {
+		for _, job := range sched.List() {
+			seen[job.ID] = struct{}{}
+			entry := protocol.CronJobStatusEntry{
+				JobID:    job.ID,
+				Name:     job.Name,
+				Schedule: job.Schedule,
+				Paused:   job.Paused,
+				Status:   "idle",
+			}
+			if st, ok := statusCopy[job.ID]; ok {
+				entry.SessionID = st.SessionID
+				if st.Status != "" {
+					entry.Status = st.Status
+				}
+				if !st.StartedAt.IsZero() {
+					entry.StartedAt = st.StartedAt.UTC().Format(time.RFC3339Nano)
+				}
+				if !st.FinishedAt.IsZero() {
+					entry.FinishedAt = st.FinishedAt.UTC().Format(time.RFC3339Nano)
+				}
+				entry.Error = st.Error
+			}
+			entries = append(entries, entry)
+		}
+	}
+	for id, st := range statusCopy {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		entry := protocol.CronJobStatusEntry{
+			JobID:     id,
+			SessionID: st.SessionID,
+			Status:    st.Status,
+			Error:     st.Error,
+		}
+		if !st.StartedAt.IsZero() {
+			entry.StartedAt = st.StartedAt.UTC().Format(time.RFC3339Nano)
+		}
+		if !st.FinishedAt.IsZero() {
+			entry.FinishedAt = st.FinishedAt.UTC().Format(time.RFC3339Nano)
+		}
+		entries = append(entries, entry)
+	}
+	return protocol.CronStatusResult{Jobs: entries}
+}
+
 // LSPManager returns the daemon-shared LSP manager hosted by the server's SessionManager.
 func (s *Server) LSPManager() *lsp.Manager {
 	if s.sessionMgr == nil {
 		return nil
 	}
 	return s.sessionMgr.LSPManager()
+}
+
+// MCPManager returns the daemon-shared MCP client manager hosted by the server's SessionManager.
+func (s *Server) MCPManager() *mcp.ClientManager {
+	if s.sessionMgr == nil {
+		return nil
+	}
+	return s.sessionMgr.MCPManager()
 }
 
 // Stop initiates a disciplined two-phase graceful shutdown:
