@@ -53,6 +53,8 @@ func (a *localConversationAPI) Capabilities() (*protocol.DaemonCapabilitiesResul
 	return &protocol.DaemonCapabilitiesResult{ExecutionPolicy: true, RestrictedShell: subprocess.SandboxInstalled(), Methods: []string{
 		protocol.MethodConversationStart, protocol.MethodConversationResume, protocol.MethodConversationSubmit,
 		protocol.MethodConversationSync, protocol.MethodConversationList, protocol.MethodConversationWorkspaces,
+		protocol.MethodConversationCompact, protocol.MethodConversationContext, protocol.MethodConversationSetConfig,
+		protocol.MethodConversationInjectNote, protocol.MethodConversationCheckpoints, protocol.MethodConversationRewind,
 		protocol.MethodTurnInterrupt, protocol.MethodPermissionRespond,
 		protocol.MethodOutputRead, protocol.MethodDiffInspect,
 	}}, nil
@@ -156,6 +158,66 @@ func (a *localConversationAPI) InspectDiff(params protocol.DiffInspectParams) (*
 		return nil, persistence.ErrSessionNotFound
 	}
 	return worker.InspectDiff(a.ctx)
+}
+
+func (a *localConversationAPI) CompactConversation(params protocol.ConversationCompactParams) (*protocol.ConversationCompactResult, error) {
+	worker, ok := a.manager.GetConversation(params.ConversationID)
+	if !ok {
+		return nil, persistence.ErrSessionNotFound
+	}
+	if !worker.IsController(a.conn) {
+		return nil, errors.New("conversation is controlled by another client")
+	}
+	return worker.Compact(a.ctx)
+}
+
+func (a *localConversationAPI) ConversationContext(params protocol.ConversationContextParams) (*protocol.ConversationContextResult, error) {
+	worker, ok := a.manager.GetConversation(params.ConversationID)
+	if !ok {
+		return nil, persistence.ErrSessionNotFound
+	}
+	return worker.ContextBreakdown()
+}
+
+func (a *localConversationAPI) SetConversationConfig(params protocol.ConversationSetConfigParams) (*protocol.ConversationSetConfigResult, error) {
+	worker, ok := a.manager.GetConversation(params.ConversationID)
+	if !ok {
+		return nil, persistence.ErrSessionNotFound
+	}
+	if !worker.IsController(a.conn) {
+		return nil, errors.New("conversation is controlled by another client")
+	}
+	return worker.SetConfig(params)
+}
+
+func (a *localConversationAPI) InjectConversationNote(params protocol.ConversationInjectNoteParams) (*protocol.ConversationInjectNoteResult, error) {
+	worker, ok := a.manager.GetConversation(params.ConversationID)
+	if !ok {
+		return nil, persistence.ErrSessionNotFound
+	}
+	if !worker.IsController(a.conn) {
+		return nil, errors.New("conversation is controlled by another client")
+	}
+	return worker.InjectNote(a.ctx, params.Note)
+}
+
+func (a *localConversationAPI) ListConversationCheckpoints(params protocol.ConversationCheckpointsParams) (*protocol.ConversationCheckpointsResult, error) {
+	worker, ok := a.manager.GetConversation(params.ConversationID)
+	if !ok {
+		return nil, persistence.ErrSessionNotFound
+	}
+	return worker.Checkpoints()
+}
+
+func (a *localConversationAPI) RewindConversation(params protocol.ConversationRewindParams) (*protocol.ConversationRewindResult, error) {
+	worker, ok := a.manager.GetConversation(params.ConversationID)
+	if !ok {
+		return nil, persistence.ErrSessionNotFound
+	}
+	if !worker.IsController(a.conn) {
+		return nil, errors.New("conversation is controlled by another client")
+	}
+	return worker.Rewind(a.ctx, params)
 }
 
 func (a *localConversationAPI) RespondConversationPermissionParams(params protocol.PermissionRespondParams) error {

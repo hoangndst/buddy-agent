@@ -25,10 +25,12 @@ type Model struct {
 	Metadata      Header
 	State         string
 
-	deltaBuffer       strings.Builder
-	tickerActive      bool
-	activeBlockID     string
-	streamingText     string
+	deltaBuffer            strings.Builder
+	tickerActive           bool
+	activeBlockID          string
+	activeReasoningBlockID string
+	streamingText          string
+	Todos                  []TodoItem
 	blockSequence     uint64
 	approvalModal     *ApprovalModal
 	inspection        inspectionState
@@ -533,6 +535,8 @@ func (m *Model) PickerView(height int) []string {
 		label = "Choose a conversation"
 	case PickerQueuedPrompt:
 		label = "Edit a pending prompt"
+	case PickerRewind:
+		label = "Rewind to a checkpoint"
 	}
 	items := make([]string, len(m.Choices))
 	for i, choice := range m.Choices {
@@ -646,6 +650,7 @@ func (m *Model) reduce(event Event) tea.Cmd {
 		if event.Text == "" {
 			return nil
 		}
+		m.finishReasoningStreaming()
 		m.deltaBuffer.WriteString(event.Text)
 		if m.activeBlockID == "" {
 			block := TranscriptBlock{ID: m.newBlockID(), TurnID: event.TurnID, Kind: BlockAssistantMessage, Role: "assistant", Header: "Buddy", Streaming: true, CreatedAt: at}
@@ -657,6 +662,7 @@ func (m *Model) reduce(event Event) tea.Cmd {
 			return tea.Tick(33*time.Millisecond, func(time.Time) tea.Msg { return FlushMsg{} })
 		}
 	case EventAssistantComplete:
+		m.finishReasoningStreaming()
 		m.flushDelta()
 		content := event.Text
 		if content == "" {
@@ -674,9 +680,50 @@ func (m *Model) reduce(event Event) tea.Cmd {
 		} else if content != "" {
 			m.Transcript.Append(TranscriptBlock{ID: m.newBlockID(), TurnID: event.TurnID, Kind: BlockAssistantMessage, Role: "assistant", Header: "Buddy", Body: content, CreatedAt: at, Activity: event.Activity}, m.Width)
 		}
+	case EventReasoningDelta:
+		if event.Text == "" {
+			return nil
+		}
+		if m.activeReasoningBlockID != "" {
+			if idx := m.Transcript.Index(m.activeReasoningBlockID); idx >= 0 {
+				m.Transcript.Update(idx, func(block *TranscriptBlock) {
+					block.Body += event.Text
+					block.Streaming = true
+				}, m.Width)
+				return nil
+			}
+			m.activeReasoningBlockID = ""
+		}
+		block := TranscriptBlock{
+			ID:        m.newBlockID(),
+			TurnID:    event.TurnID,
+			Kind:      BlockAssistantMessage,
+			Role:      "reasoning",
+			Header:    "Thinking…",
+			Body:      event.Text,
+			Streaming: true,
+			Collapsed: true,
+			CreatedAt: at,
+		}
+		m.Transcript.Append(block, m.Width)
+		m.activeReasoningBlockID = block.ID
 	case EventReasoning:
 		if strings.TrimSpace(event.Text) == "" {
+			m.finishReasoningStreaming()
 			return nil
+		}
+		if m.activeReasoningBlockID != "" {
+			if idx := m.Transcript.Index(m.activeReasoningBlockID); idx >= 0 {
+				m.Transcript.Update(idx, func(block *TranscriptBlock) {
+					block.Streaming = false
+					if strings.TrimSpace(block.Body) == "" {
+						block.Body = event.Text
+					}
+				}, m.Width)
+				m.activeReasoningBlockID = ""
+				return nil
+			}
+			m.activeReasoningBlockID = ""
 		}
 		if n := len(m.Transcript.Blocks); n > 0 {
 			last := m.Transcript.Blocks[n-1]
@@ -700,7 +747,10 @@ func (m *Model) reduce(event Event) tea.Cmd {
 			Collapsed: true,
 			CreatedAt: at,
 		}, m.Width)
+	case EventTodoUpdate:
+		m.Todos = append([]TodoItem(nil), event.Todos...)
 	case EventActivityStarted:
+		m.finishReasoningStreaming()
 		if event.Activity == nil {
 			return nil
 		}
@@ -838,7 +888,20 @@ func (m *Model) flushDelta() {
 	m.streamingText += text
 }
 
+func (m *Model) finishReasoningStreaming() {
+	if m.activeReasoningBlockID == "" {
+		return
+	}
+	if idx := m.Transcript.Index(m.activeReasoningBlockID); idx >= 0 {
+		m.Transcript.Update(idx, func(block *TranscriptBlock) {
+			block.Streaming = false
+		}, m.Width)
+	}
+	m.activeReasoningBlockID = ""
+}
+
 func (m *Model) finishStreaming() {
+	m.finishReasoningStreaming()
 	if i := m.Transcript.Index(m.activeBlockID); i >= 0 {
 		m.Transcript.Update(i, func(block *TranscriptBlock) { block.Streaming = false }, m.Width)
 	}

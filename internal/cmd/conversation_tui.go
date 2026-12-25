@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -29,6 +30,7 @@ import (
 	"github.com/hoangndst/buddy-agent/internal/execenv"
 	"github.com/hoangndst/buddy-agent/internal/mcp"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
+	"github.com/hoangndst/buddy-agent/internal/policy"
 	"github.com/hoangndst/buddy-agent/internal/tui"
 	"golang.org/x/term"
 )
@@ -80,6 +82,10 @@ type conversationTUI struct {
 	shimmerStart            time.Time
 	interruptOnStart        bool
 	planMode                bool
+	userHome                string
+	checkpoints             []protocol.ConversationCheckpoint
+	rewindMode              string
+	lastEscAt               time.Time
 }
 
 type shellCommandResultMsg struct {
@@ -144,6 +150,59 @@ type conversationAPI interface {
 
 type queuedConversationUpdater interface {
 	UpdateQueuedConversation(protocol.ConversationUpdateQueuedParams) (*protocol.ConversationUpdateQueuedResult, error)
+}
+
+type conversationCompactor interface {
+	CompactConversation(protocol.ConversationCompactParams) (*protocol.ConversationCompactResult, error)
+}
+
+type conversationContextReader interface {
+	ConversationContext(protocol.ConversationContextParams) (*protocol.ConversationContextResult, error)
+}
+
+type conversationConfigSetter interface {
+	SetConversationConfig(protocol.ConversationSetConfigParams) (*protocol.ConversationSetConfigResult, error)
+}
+
+type conversationNoteInjector interface {
+	InjectConversationNote(protocol.ConversationInjectNoteParams) (*protocol.ConversationInjectNoteResult, error)
+}
+
+type conversationCheckpointer interface {
+	ListConversationCheckpoints(protocol.ConversationCheckpointsParams) (*protocol.ConversationCheckpointsResult, error)
+	RewindConversation(protocol.ConversationRewindParams) (*protocol.ConversationRewindResult, error)
+}
+
+type conversationCompactMsg struct {
+	result *protocol.ConversationCompactResult
+	err    error
+}
+
+type conversationContextMsg struct {
+	result *protocol.ConversationContextResult
+	err    error
+}
+
+type conversationConfigUpdatedMsg struct {
+	result *protocol.ConversationSetConfigResult
+	kind   string // "plan" or "model"
+	err    error
+}
+
+type conversationNoteInjectedMsg struct {
+	err error
+}
+
+type conversationCheckpointsMsg struct {
+	generation  uint64
+	mode        string
+	checkpoints []protocol.ConversationCheckpoint
+	err         error
+}
+
+type conversationRewoundMsg struct {
+	result *protocol.ConversationRewindResult
+	err    error
 }
 
 type conversationStartedMsg struct {
@@ -256,11 +315,23 @@ func runConversationTUIWithAPI(ctx context.Context, f *cmdutil.Factory, api conv
 	if !containsConversationMethods(capabilities.Methods) {
 		return fmt.Errorf("this daemon does not support M9 conversations; restart it when its current work is safe to stop, then retry")
 	}
+	home := ""
+	if f != nil && f.UserHome != nil {
+		home, _ = f.UserHome()
+	}
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	tui.ApplySavedTheme(home)
+
 	historyPath := os.Getenv("BUDDY_HISTORY_FILE")
 	if historyPath == "" {
-		home, homeErr := os.UserHomeDir()
-		if homeErr != nil {
-			return homeErr
+		if home == "" {
+			var homeErr error
+			home, homeErr = os.UserHomeDir()
+			if homeErr != nil {
+				return homeErr
+			}
 		}
 		historyPath = filepath.Join(home, ".buddy", "history.jsonl")
 	}
@@ -277,6 +348,7 @@ func runConversationTUIWithAPI(ctx context.Context, f *cmdutil.Factory, api conv
 		standalone:      standalone,
 		state:           "ready",
 		ui:              uiModel,
+		userHome:        home,
 	}
 	for _, command := range []tui.SlashCommand{
 		{Name: "/status", Description: "Show workspace, approvals and tool access"},
@@ -295,6 +367,7 @@ func runConversationTUIWithAPI(ctx context.Context, f *cmdutil.Factory, api conv
 		{Name: "/compact", Description: "Request context compaction"},
 		{Name: "/model", Description: "Show or switch active model", ArgsHint: "[name]"},
 		{Name: "/plan", Description: "Toggle read-only plan mode"},
+		{Name: "/rewind", Description: "Rewind files/context to a checkpoint", ArgsHint: "[code|chat|both]"},
 		{Name: "/sessions", Description: "Open workspace and session switcher"},
 	} {
 		m.ui.Composer.Commands.Register(command)
@@ -726,6 +799,122 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case shellCommandResultMsg:
 		return m, m.handleShellCommandResult(msg)
+	case conversationCompactMsg:
+		if msg.err != nil {
+			m.errorText = "Compact failed: " + msg.err.Error()
+			return m, nil
+		}
+		if msg.result != nil {
+			summary := fmt.Sprintf("Compacted history: %d → %d tokens.", msg.result.BeforeTokens, msg.result.AfterTokens)
+			m.noticeText = summary
+			m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Compact", Body: summary, CreatedAt: time.Now()})
+		}
+		return m, nil
+	case conversationContextMsg:
+		if msg.err != nil {
+			m.errorText = "Context breakdown failed: " + msg.err.Error()
+			return m, nil
+		}
+		if msg.result != nil {
+			r := msg.result
+			m.planMode = r.PlanMode
+			if r.Model != "" {
+				m.startParams.Model = r.Model
+				m.ui.Metadata.Model = r.Model
+			}
+			var b strings.Builder
+			fmt.Fprintf(&b, "Model: %s\n", fallbackString(r.Model, "default"))
+			fmt.Fprintf(&b, "Theme: %s\n", tui.ActiveTheme())
+			fmt.Fprintf(&b, "Plan mode: %t\n", r.PlanMode)
+			if r.MaxContextTokens > 0 {
+				fmt.Fprintf(&b, "Context usage: %d / %d tokens (%.1f%%)\n", r.TotalTokens, r.MaxContextTokens, r.UsagePercent)
+			} else {
+				fmt.Fprintf(&b, "Context usage: %d tokens\n", r.TotalTokens)
+			}
+			fmt.Fprintf(&b, "Breakdown: system %d · episodic %d · working tail %d tokens", r.SystemTokens, r.EpisodicTokens, r.WorkingTailTokens)
+			m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Context", Body: b.String(), CreatedAt: time.Now()})
+		}
+		return m, nil
+	case conversationConfigUpdatedMsg:
+		if msg.err != nil {
+			m.errorText = "Update config failed: " + msg.err.Error()
+			return m, nil
+		}
+		if msg.result != nil {
+			m.planMode = msg.result.PlanMode
+			if msg.result.Model != "" {
+				m.startParams.Model = msg.result.Model
+				m.ui.Metadata.Model = msg.result.Model
+			}
+			switch msg.kind {
+			case "plan":
+				if msg.result.PlanMode {
+					m.noticeText = "Plan mode enabled (read-only enforcement active)."
+					m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Body: "Plan mode ON — non-read-only tools are blocked.", CreatedAt: time.Now()})
+				} else {
+					m.noticeText = "Plan mode disabled."
+					m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Body: "Plan mode OFF.", CreatedAt: time.Now()})
+				}
+			case "model":
+				m.noticeText = fmt.Sprintf("Model switched to %s.", msg.result.Model)
+				m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Body: fmt.Sprintf("Active model switched to %s.", msg.result.Model), CreatedAt: time.Now()})
+			}
+		}
+		return m, nil
+	case conversationNoteInjectedMsg:
+		if msg.err != nil {
+			m.noticeText = "Shell output shown locally (context note not injected)."
+		}
+		return m, nil
+	case conversationCheckpointsMsg:
+		if msg.generation != m.pickerGeneration {
+			return m, nil
+		}
+		if msg.err != nil {
+			m.errorText = "List checkpoints failed: " + msg.err.Error()
+			return m, nil
+		}
+		if len(msg.checkpoints) == 0 {
+			m.noticeText = "No checkpoints captured yet for this conversation."
+			return m, nil
+		}
+		m.checkpoints = msg.checkpoints
+		m.rewindMode = msg.mode
+		choices := make([]tui.Choice, 0, len(msg.checkpoints))
+		for i := len(msg.checkpoints) - 1; i >= 0; i-- {
+			cp := msg.checkpoints[i]
+			preview := strings.ReplaceAll(strings.TrimSpace(cp.PromptPreview), "\n", " ")
+			if preview == "" {
+				preview = cp.ID
+			}
+			label := fmt.Sprintf("%s · %s (%s)", cp.ID, preview, cp.CreatedAt)
+			choices = append(choices, tui.Choice{ID: cp.ID, Label: label, Timestamp: cp.CreatedAt})
+		}
+		_, _ = m.ui.Update(tui.Event{
+			Kind:             tui.EventPickerSnapshot,
+			PickerKind:       tui.PickerRewind,
+			PickerGeneration: msg.generation,
+			Choices:          choices,
+		})
+		return m, nil
+	case conversationRewoundMsg:
+		if msg.err != nil {
+			m.errorText = "Rewind failed: " + msg.err.Error()
+			return m, nil
+		}
+		if msg.result != nil {
+			var b strings.Builder
+			b.WriteString(msg.result.Message)
+			if len(msg.result.RestoredFiles) > 0 {
+				b.WriteString("\nRestored files:")
+				for _, f := range msg.result.RestoredFiles {
+					fmt.Fprintf(&b, "\n  %s (%s)", f.Path, f.Status)
+				}
+			}
+			m.noticeText = msg.result.Message
+			m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Rewind", Body: b.String(), CreatedAt: time.Now()})
+		}
+		return m, nil
 	case tui.FlushMsg:
 		_, cmd := m.ui.Update(msg)
 		m.syncUIRenderState()
@@ -779,6 +968,14 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.errorText = err.Error()
 				return m, nil
 			}
+			if msg.Action.ApprovalChoice.SaveLocalRule && msg.Action.ApprovalChoice.CommandPattern != "" && m.workspace != "" {
+				rule := fmt.Sprintf("Bash(%s)", msg.Action.ApprovalChoice.CommandPattern)
+				if saveErr := policy.SaveLocalRule(m.workspace, policy.DecisionAllow, rule); saveErr != nil {
+					m.errorText = fmt.Sprintf("save local permission rule: %v", saveErr)
+				} else {
+					m.noticeText = fmt.Sprintf("Saved allow rule %s to .buddy/permissions.local.json.", rule)
+				}
+			}
 			return m, m.respondPermission(request, *params)
 		case tui.ActionSelectChoice:
 			if m.ui.Picker != msg.Action.PickerKind || msg.Action.PickerGeneration == 0 || msg.Action.PickerGeneration != m.pickerGeneration {
@@ -813,6 +1010,13 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.ui.Composer.Editor.Focus()
 				m.noticeText = "Editing pending prompt · Enter save · Esc cancel"
 				return m, nil
+			case tui.PickerRewind:
+				_, _ = m.ui.Update(tui.Event{Kind: tui.EventPickerClosed})
+				mode := m.rewindMode
+				if mode == "" {
+					mode = protocol.RewindModeCodeAndConversation
+				}
+				return m, m.rewindToCheckpoint(msg.Action.ChoiceID, mode)
 			}
 			return m, nil
 		case tui.ActionCancelPicker:
@@ -844,6 +1048,19 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.conversation = msg.result.ConversationID
 		m.state = "running"
 		cmds := []tea.Cmd{m.syncConversation(), m.watchPermission()}
+		if m.planMode {
+			if setter, ok := m.client.(conversationConfigSetter); ok {
+				convID := m.conversation
+				enabled := true
+				cmds = append(cmds, func() tea.Msg {
+					res, err := setter.SetConversationConfig(protocol.ConversationSetConfigParams{
+						ConversationID: convID,
+						PlanMode:       &enabled,
+					})
+					return conversationConfigUpdatedMsg{result: res, kind: "", err: err}
+				})
+			}
+		}
 		if interrupt {
 			cmds = append(cmds, m.interruptTurn())
 		}
@@ -1132,6 +1349,16 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.state == "running" {
 				return m, m.interruptTurn()
 			}
+			if strings.TrimSpace(m.ui.Composer.Editor.Value()) == "" {
+				now := time.Now()
+				if !m.lastEscAt.IsZero() && now.Sub(m.lastEscAt) <= 600*time.Millisecond {
+					m.lastEscAt = time.Time{}
+					return m, m.openRewindPicker(protocol.RewindModeCodeAndConversation)
+				}
+				m.lastEscAt = now
+				m.noticeText = "Press Esc again to rewind to a checkpoint."
+				return m, nil
+			}
 		}
 		m.ui.HasQueuedPrompts = len(m.queuedPromptOrder) > 0 || len(m.queued)+len(m.steers) > 0
 		_, cmd := m.ui.Update(msg)
@@ -1192,11 +1419,34 @@ func (m *conversationTUI) handlePromptInput(input string) tea.Cmd {
 		}
 		m.ui.Composer.RefreshTheme()
 		m.ui.Transcript.ClearCache()
+		home := m.userHome
+		if home == "" {
+			home, _ = os.UserHomeDir()
+		}
+		if home != "" {
+			if err := tui.SaveThemePreference(home, name); err != nil {
+				m.errorText = fmt.Sprintf("Theme set to %s (failed to save preference: %v)", strings.ToLower(name), err)
+				return nil
+			}
+		}
 		m.noticeText = fmt.Sprintf("Theme set to %s.", strings.ToLower(name))
 		return nil
 	}
 	if text == "/plan" {
-		m.planMode = !m.planMode
+		nextPlan := !m.planMode
+		if m.conversation != "" {
+			if setter, ok := m.client.(conversationConfigSetter); ok {
+				convID := m.conversation
+				return func() tea.Msg {
+					res, err := setter.SetConversationConfig(protocol.ConversationSetConfigParams{
+						ConversationID: convID,
+						PlanMode:       &nextPlan,
+					})
+					return conversationConfigUpdatedMsg{result: res, kind: "plan", err: err}
+				}
+			}
+		}
+		m.planMode = nextPlan
 		if m.planMode {
 			m.noticeText = "Plan mode enabled (read-only indicator)."
 			m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Body: "Plan mode ON — footer shows plan indicator.", CreatedAt: time.Now()})
@@ -1213,8 +1463,21 @@ func (m *conversationTUI) handlePromptInput(input string) tea.Cmd {
 			if model == "" {
 				model = "default"
 			}
-			m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Model", Body: fmt.Sprintf("Active model: %s\nUse /model <name> to switch for new conversations.", model), CreatedAt: time.Now()})
+			m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Header: "Model", Body: fmt.Sprintf("Active model: %s\nUse /model <name> to switch models.", model), CreatedAt: time.Now()})
 			return nil
+		}
+		if m.conversation != "" {
+			if setter, ok := m.client.(conversationConfigSetter); ok {
+				convID := m.conversation
+				modelName := target
+				return func() tea.Msg {
+					res, err := setter.SetConversationConfig(protocol.ConversationSetConfigParams{
+						ConversationID: convID,
+						Model:          &modelName,
+					})
+					return conversationConfigUpdatedMsg{result: res, kind: "model", err: err}
+				}
+			}
 		}
 		m.startParams.Model = target
 		m.ui.Metadata.Model = target
@@ -1223,6 +1486,15 @@ func (m *conversationTUI) handlePromptInput(input string) tea.Cmd {
 		return nil
 	}
 	if text == "/context" {
+		if m.conversation != "" {
+			if reader, ok := m.client.(conversationContextReader); ok {
+				convID := m.conversation
+				return func() tea.Msg {
+					res, err := reader.ConversationContext(protocol.ConversationContextParams{ConversationID: convID})
+					return conversationContextMsg{result: res, err: err}
+				}
+			}
+		}
 		used := m.estimatedContextTokens()
 		limit := m.startParams.MaxContextTokens
 		var userCount, assistantCount, toolCount, reasoningCount int
@@ -1255,9 +1527,35 @@ func (m *conversationTUI) handlePromptInput(input string) tea.Cmd {
 		return nil
 	}
 	if text == "/compact" {
+		if m.conversation != "" {
+			if compactor, ok := m.client.(conversationCompactor); ok {
+				convID := m.conversation
+				m.noticeText = "Compacting conversation history…"
+				return func() tea.Msg {
+					res, err := compactor.CompactConversation(protocol.ConversationCompactParams{ConversationID: convID})
+					return conversationCompactMsg{result: res, err: err}
+				}
+			}
+		}
 		m.noticeText = "Compaction requested."
 		m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Body: "Context compaction notice: Buddy compacts history automatically when approaching the context limit.", CreatedAt: time.Now()})
 		return nil
+	}
+	if text == "/rewind" || strings.HasPrefix(text, "/rewind ") {
+		arg := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(text, "/rewind")))
+		mode := protocol.RewindModeCodeAndConversation
+		switch arg {
+		case "", "both", protocol.RewindModeCodeAndConversation:
+			mode = protocol.RewindModeCodeAndConversation
+		case "code", protocol.RewindModeCodeOnly:
+			mode = protocol.RewindModeCodeOnly
+		case "chat", "conversation", protocol.RewindModeConversationOnly:
+			mode = protocol.RewindModeConversationOnly
+		default:
+			m.errorText = fmt.Sprintf("Unknown rewind mode %q. Use code, chat, or both.", arg)
+			return nil
+		}
+		return m.openRewindPicker(mode)
 	}
 	if text == "/status" {
 		body := m.policyView().Status(strconv.QuoteToGraphic(m.startParams.Model), strconv.QuoteToGraphic(m.workspace), m.standalone)
@@ -1429,6 +1727,7 @@ func (m *conversationTUI) renderBottom(emergency, standard bool) []string {
 		HasError: m.errorText != "", Completion: m.completionLines(), Composer: composer,
 		State: m.state, StatusText: terminalText(m.errorText), Model: terminalText(m.startParams.Model), Workspace: terminalText(m.workspace),
 		ContextTokensUsed: m.estimatedContextTokens(), ContextTokensLimit: m.startParams.MaxContextTokens, PlanMode: m.planMode,
+		Todos: m.ui.Todos,
 	})
 }
 
@@ -1548,7 +1847,59 @@ func (m *conversationTUI) handleShellCommandResult(msg shellCommandResultMsg) te
 			}
 		}, m.ui.Width)
 	}
+	if m.conversation != "" {
+		if injector, ok := m.client.(conversationNoteInjector); ok {
+			convID := m.conversation
+			note := fmt.Sprintf("[Local shell !%s (exit %d)]\n%s", msg.command, exitCode, body)
+			return func() tea.Msg {
+				_, err := injector.InjectConversationNote(protocol.ConversationInjectNoteParams{
+					ConversationID: convID,
+					Note:           note,
+				})
+				return conversationNoteInjectedMsg{err: err}
+			}
+		}
+	}
 	return nil
+}
+
+func (m *conversationTUI) openRewindPicker(mode string) tea.Cmd {
+	if m.conversation == "" {
+		m.errorText = "Start or resume a conversation before using /rewind."
+		return nil
+	}
+	cp, ok := m.client.(conversationCheckpointer)
+	if !ok {
+		m.errorText = "Checkpoints and /rewind are not supported by this client."
+		return nil
+	}
+	generation := m.nextPickerGeneration()
+	convID := m.conversation
+	return func() tea.Msg {
+		res, err := cp.ListConversationCheckpoints(protocol.ConversationCheckpointsParams{ConversationID: convID})
+		var list []protocol.ConversationCheckpoint
+		if res != nil {
+			list = res.Checkpoints
+		}
+		return conversationCheckpointsMsg{generation: generation, mode: mode, checkpoints: list, err: err}
+	}
+}
+
+func (m *conversationTUI) rewindToCheckpoint(checkpointID, mode string) tea.Cmd {
+	cp, ok := m.client.(conversationCheckpointer)
+	if !ok {
+		m.errorText = "Checkpoints and /rewind are not supported by this client."
+		return nil
+	}
+	convID := m.conversation
+	return func() tea.Msg {
+		res, err := cp.RewindConversation(protocol.ConversationRewindParams{
+			ConversationID: convID,
+			CheckpointID:   checkpointID,
+			Mode:           mode,
+		})
+		return conversationRewoundMsg{result: res, err: err}
+	}
 }
 
 func (m *conversationTUI) estimatedContextTokens() int {
@@ -2336,8 +2687,16 @@ func tuiEventFromProtocol(msg protocol.SessionEventNotification) (tui.Event, boo
 				event.Text = result
 			}
 		}
+	case string(agent.EventReasoningDelta):
+		event.Kind, event.Text = tui.EventReasoningDelta, msg.Content
 	case string(agent.EventReasoning):
 		event.Kind, event.Text, event.Activity = tui.EventReasoning, msg.Content, activityFromEvent(msg.Data, msg.TurnID)
+	case string(agent.EventTodoUpdate):
+		var items []tui.TodoItem
+		if err := json.Unmarshal([]byte(msg.Content), &items); err != nil {
+			return tui.Event{}, false
+		}
+		event.Kind, event.Todos = tui.EventTodoUpdate, items
 	case string(agent.EventTextComplete):
 		event.Kind, event.Text, event.Activity = tui.EventAssistantComplete, msg.Content, activityFromEvent(msg.Data, msg.TurnID)
 	case string(agent.EventCompactionStart):

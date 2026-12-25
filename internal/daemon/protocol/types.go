@@ -34,6 +34,12 @@ const (
 	MethodConversationSync         = "conversation.sync"
 	MethodConversationWorkspaces   = "conversation.list_workspaces"
 	MethodConversationList         = "conversation.list"
+	MethodConversationCompact      = "conversation.compact"
+	MethodConversationContext      = "conversation.context"
+	MethodConversationSetConfig    = "conversation.setConfig"
+	MethodConversationInjectNote   = "conversation.injectNote"
+	MethodConversationCheckpoints  = "conversation.checkpoints"
+	MethodConversationRewind       = "conversation.rewind"
 	MethodTurnInterrupt            = "turn.interrupt"
 	MethodOutputRead               = "output.read"
 	MethodDiffInspect              = "diff.inspect"
@@ -487,4 +493,114 @@ type DaemonStatusResult struct {
 	UptimeSeconds  int64    `json:"uptime_seconds"`
 	SocketPath     string   `json:"socket_path"`
 	ActiveSessions []string `json:"active_sessions"`
+}
+
+// ConversationCompactParams requests immediate history compaction for a conversation.
+type ConversationCompactParams struct {
+	ConversationID string `json:"conversation_id"`
+}
+
+// ConversationCompactResult reports token counts before and after compaction.
+type ConversationCompactResult struct {
+	ConversationID string `json:"conversation_id"`
+	BeforeTokens   int    `json:"before_tokens"`
+	AfterTokens    int    `json:"after_tokens"`
+}
+
+// ConversationContextParams requests live context breakdown for a conversation.
+type ConversationContextParams struct {
+	ConversationID string `json:"conversation_id"`
+}
+
+// ConversationContextResult reports real-time token usage and active engine config.
+type ConversationContextResult struct {
+	ConversationID    string  `json:"conversation_id"`
+	SystemTokens      int     `json:"system_tokens"`
+	EpisodicTokens    int     `json:"episodic_tokens"`
+	WorkingTailTokens int     `json:"working_tail_tokens"`
+	TotalTokens       int     `json:"total_tokens"`
+	MaxContextTokens  int     `json:"max_context_tokens"`
+	UsagePercent      float64 `json:"usage_percent"`
+	BlockCount        int     `json:"block_count,omitempty"`
+	TurnCount         int     `json:"turn_count,omitempty"`
+	CompactedStep     int     `json:"compacted_step,omitempty"`
+	HasActiveSession  bool    `json:"has_active_session,omitempty"`
+	PlanMode          bool    `json:"plan_mode"`
+	Model             string  `json:"model"`
+}
+
+// ConversationSetConfigParams hot-swaps plan mode and/or model name mid-conversation.
+type ConversationSetConfigParams struct {
+	ConversationID string  `json:"conversation_id"`
+	PlanMode       *bool   `json:"plan_mode,omitempty"`
+	Model          *string `json:"model,omitempty"`
+}
+
+// ConversationSetConfigResult returns the active configuration after applying changes.
+type ConversationSetConfigResult struct {
+	ConversationID string `json:"conversation_id"`
+	PlanMode       bool   `json:"plan_mode"`
+	Model          string `json:"model"`
+}
+
+// ConversationInjectNoteParams injects a bounded context note (e.g. !cmd output) into the active conversation.
+type ConversationInjectNoteParams struct {
+	ConversationID string `json:"conversation_id"`
+	Note           string `json:"note"`
+}
+
+// ConversationInjectNoteResult confirms whether the context note was injected.
+type ConversationInjectNoteResult struct {
+	ConversationID string `json:"conversation_id"`
+	Accepted       bool   `json:"accepted"`
+}
+
+// ConversationCheckpointsParams lists captured workspace checkpoints for a conversation.
+type ConversationCheckpointsParams struct {
+	ConversationID string `json:"conversation_id"`
+}
+
+// ConversationCheckpoint describes one captured pre-turn shadow-git checkpoint.
+type ConversationCheckpoint struct {
+	ID            string `json:"id"`
+	TurnID        string `json:"turn_id"`
+	Step          int    `json:"step"`
+	PromptPreview string `json:"prompt_preview"`
+	TreeHash      string `json:"tree_hash"`
+	CreatedAt     string `json:"created_at"`
+}
+
+// ConversationCheckpointsResult contains captured checkpoints for a conversation.
+type ConversationCheckpointsResult struct {
+	ConversationID string                   `json:"conversation_id"`
+	Checkpoints    []ConversationCheckpoint `json:"checkpoints"`
+}
+
+// RewindMode values supported by conversation.rewind.
+const (
+	RewindModeCodeOnly            = "code_only"
+	RewindModeConversationOnly    = "conversation_only"
+	RewindModeCodeAndConversation = "code_and_conversation"
+)
+
+// ConversationRewindParams rewinds workspace files and/or conversation context to a checkpoint.
+type ConversationRewindParams struct {
+	ConversationID string `json:"conversation_id"`
+	CheckpointID   string `json:"checkpoint_id"`
+	Mode           string `json:"mode,omitempty"` // code_only, conversation_only, code_and_conversation
+}
+
+// RewindFileChange describes one workspace file reverted during rewind.
+type RewindFileChange struct {
+	Path   string `json:"path"`
+	Status string `json:"status"`
+}
+
+// ConversationRewindResult reports the outcome of a conversation.rewind call.
+type ConversationRewindResult struct {
+	ConversationID string             `json:"conversation_id"`
+	CheckpointID   string             `json:"checkpoint_id"`
+	Mode           string             `json:"mode"`
+	RestoredFiles  []RewindFileChange `json:"restored_files,omitempty"`
+	Message        string             `json:"message,omitempty"`
 }

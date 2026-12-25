@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/hoangndst/buddy-agent/internal/agent"
+	"github.com/hoangndst/buddy-agent/internal/checkpoint"
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
 	"github.com/hoangndst/buddy-agent/internal/history"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
@@ -154,6 +155,8 @@ type ConversationWorker struct {
 	cleanupOnce         sync.Once
 	workspaceDir        string
 	outputStore         *outputStore
+	checkpointMgr       *checkpoint.Manager
+	todoStore           *tools.TodoStore
 	doneOnce            sync.Once
 }
 
@@ -192,17 +195,61 @@ func NewConversationWorker(parent context.Context, id string, engine *agent.Engi
 		ring: NewEventRingBuffer(DefaultRingBufferCapacity), pendingBroadcasts: make(map[uint64]sequencedEvent), nextBroadcast: 1, workerEpoch: generateWorkerID("epoch"), cleanup: cleanup,
 		approvalTimeout: 15 * time.Minute, detachedTimeout: 5 * time.Minute,
 		sessionToolAllow: make(map[string]struct{}), sessionBashAllow: make(map[string]struct{}),
-		workspaceDir: engine.WorkspaceDir(), outputStore: newOutputStore(),
+		workspaceDir: engine.WorkspaceDir(), outputStore: newOutputStore(), todoStore: tools.NewTodoStore(),
 	}
 	if controller != nil {
 		w.subscribers[controller] = struct{}{}
 	}
+	w.attachTodoTool(engine)
 	engine.SetConversationCommitHook(w.commitWithEvents)
 	engine.SetConversationBoundaryHook(w.beforeModelRequest)
 	engine.SetToolInterceptor(w.interceptTool)
 	runtime.SetApplySubmissionHook(w.applySubmission)
 	runtime.SetTurnOutcomeHook(w.finishTurn)
 	return w, nil
+}
+
+func (w *ConversationWorker) attachTodoTool(engine *agent.Engine) {
+	if engine == nil || engine.Registry() == nil {
+		return
+	}
+	var store *tools.TodoStore
+	if existing, ok := engine.Registry().Get("todo_write"); ok {
+		if tw, ok := existing.(*tools.TodoWriteTool); ok && tw.Store() != nil {
+			store = tw.Store()
+		}
+	}
+	if store == nil {
+		store = w.todoStore
+		if store == nil {
+			store = tools.NewTodoStore()
+		}
+		engine.Registry().Register(tools.NewTodoWriteTool(store))
+	}
+	w.todoStore = store
+	store.OnChange(func(items []tools.TodoItem) {
+		encoded, err := json.Marshal(items)
+		if err != nil {
+			return
+		}
+		w.EmitEvent(agent.Event{
+			Type:      agent.EventTodoUpdate,
+			Content:   string(encoded),
+			Timestamp: time.Now(),
+		})
+	})
+}
+
+// SetCheckpointManager configures the shadow-git checkpoint manager for this worker.
+func (w *ConversationWorker) SetCheckpointManager(mgr *checkpoint.Manager) {
+	w.mu.Lock()
+	w.checkpointMgr = mgr
+	w.mu.Unlock()
+}
+
+// TodoStore returns the worker's live task checklist store.
+func (w *ConversationWorker) TodoStore() *tools.TodoStore {
+	return w.todoStore
 }
 
 // ConversationID returns the persisted conversation identifier owned by the worker.
@@ -382,6 +429,7 @@ func (w *ConversationWorker) run() {
 		w.currentTerminalSent = false
 		w.mu.Unlock()
 
+		w.capturePreTurnCheckpoint(turnCtx, turnID, sub.Prompt)
 		answer, runErr := w.runtime.RunTurn(turnCtx, sub.SubmissionID, turnID)
 		cancelTurn()
 		w.mu.Lock()
@@ -591,6 +639,7 @@ func (w *ConversationWorker) ReplaceBlockedExecution(engine *agent.Engine, runti
 	previousCleanup := w.cleanup
 	w.engine, w.runtime, w.cleanup = engine, runtime, cleanup
 	w.executionBlocked = ""
+	w.attachTodoTool(engine)
 	engine.SetToolInterceptor(w.interceptTool)
 	engine.SetConversationCommitHook(w.commitWithEvents)
 	engine.SetConversationBoundaryHook(w.beforeModelRequest)
@@ -1063,6 +1112,34 @@ func (w *ConversationWorker) interceptTool(ctx context.Context, tool string, raw
 }
 
 func (w *ConversationWorker) requestPermission(ctx context.Context, tool string, args map[string]any) (protocol.PermissionRespondParams, error) {
+	w.mu.Lock()
+	if !w.active || w.currentTurn == "" || w.currentTurnCtx == nil || ctx == nil {
+		w.mu.Unlock()
+		return protocol.PermissionRespondParams{}, errors.New("permission request requires an active conversation turn")
+	}
+	if ctx.Err() != nil {
+		w.mu.Unlock()
+		return protocol.PermissionRespondParams{}, ctx.Err()
+	}
+	workspaceDir := w.workspaceDir
+	w.mu.Unlock()
+
+	// Evaluate persistent permission rules (deny -> ask -> allow) before session cache or interactive prompt.
+	if rules, err := policy.LoadRules(workspaceDir); err == nil {
+		target := toolPermissionTarget(tool, args)
+		switch rules.Evaluate(tool, target) {
+		case policy.DecisionDeny:
+			return protocol.PermissionRespondParams{
+				Decision:     protocol.DecisionDeny,
+				DenialReason: fmt.Sprintf("denied by permission rule for %s", tool),
+			}, nil
+		case policy.DecisionAllow:
+			return protocol.PermissionRespondParams{
+				Decision: protocol.DecisionAllowOnce,
+			}, nil
+		}
+	}
+
 	w.mu.Lock()
 	if !w.active || w.currentTurn == "" || w.currentTurnCtx == nil || ctx == nil {
 		w.mu.Unlock()
@@ -1615,4 +1692,266 @@ func (w *ConversationWorker) executionPolicy() policy.Policy {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.engine.ExecutionPolicy()
+}
+
+func toolPermissionTarget(tool string, args map[string]any) string {
+	if args == nil {
+		return ""
+	}
+	switch tool {
+	case "bash":
+		cmd, _ := args["command"].(string)
+		return cmd
+	case "web_fetch":
+		u, _ := args["url"].(string)
+		return u
+	default:
+		for _, key := range []string{"path", "file_path", "directory", "pattern", "query"} {
+			if v, ok := args[key].(string); ok && v != "" {
+				return v
+			}
+		}
+		return ""
+	}
+}
+
+func (w *ConversationWorker) capturePreTurnCheckpoint(ctx context.Context, turnID, prompt string) {
+	w.mu.Lock()
+	mgr := w.checkpointMgr
+	ws := w.workspaceDir
+	engine := w.engine
+	w.mu.Unlock()
+
+	if mgr == nil || strings.TrimSpace(ws) == "" {
+		return
+	}
+	cpCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	treeHash, err := mgr.Capture(cpCtx, ws)
+	if err != nil {
+		return
+	}
+	step := 0
+	if engine != nil {
+		step = engine.ContextBreakdown().TurnCount
+	}
+	preview := boundedActivityText(strings.TrimSpace(prompt), 120)
+	_ = mgr.SaveCheckpoint(checkpoint.Checkpoint{
+		ConversationID: w.conversationID,
+		TurnID:         turnID,
+		Step:           step,
+		PromptPreview:  preview,
+		TreeHash:       treeHash,
+		CreatedAt:      time.Now().UTC(),
+	})
+}
+
+// Compact triggers immediate history compaction on the active conversation engine.
+func (w *ConversationWorker) Compact(ctx context.Context) (*protocol.ConversationCompactResult, error) {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return nil, errors.New("conversation worker is closed")
+	}
+	if w.active {
+		w.mu.Unlock()
+		return nil, errors.New("cannot compact while a turn is running")
+	}
+	engine := w.engine
+	w.mu.Unlock()
+	if engine == nil {
+		return nil, errors.New("conversation engine is unavailable")
+	}
+	before, after, err := engine.ForceCompact(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &protocol.ConversationCompactResult{
+		ConversationID: w.conversationID,
+		BeforeTokens:   before,
+		AfterTokens:    after,
+	}, nil
+}
+
+// ContextBreakdown returns live token usage metrics and active config from the conversation engine.
+func (w *ConversationWorker) ContextBreakdown() (*protocol.ConversationContextResult, error) {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return nil, errors.New("conversation worker is closed")
+	}
+	engine := w.engine
+	w.mu.Unlock()
+	if engine == nil {
+		return nil, errors.New("conversation engine is unavailable")
+	}
+	bd := engine.ContextBreakdown()
+	return &protocol.ConversationContextResult{
+		ConversationID:    w.conversationID,
+		SystemTokens:      bd.SystemTokens,
+		EpisodicTokens:    bd.EpisodicTokens,
+		WorkingTailTokens: bd.WorkingTailTokens,
+		TotalTokens:       bd.TotalTokens,
+		MaxContextTokens:  bd.MaxContextTokens,
+		UsagePercent:      bd.UsagePercent,
+		BlockCount:        bd.BlockCount,
+		TurnCount:         bd.TurnCount,
+		CompactedStep:     bd.CompactedStep,
+		HasActiveSession:  bd.HasActiveSession,
+		PlanMode:          engine.PlanMode(),
+		Model:             engine.ModelName(),
+	}, nil
+}
+
+// SetConfig hot-swaps plan mode and/or model name on the active conversation engine.
+func (w *ConversationWorker) SetConfig(params protocol.ConversationSetConfigParams) (*protocol.ConversationSetConfigResult, error) {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return nil, errors.New("conversation worker is closed")
+	}
+	engine := w.engine
+	w.mu.Unlock()
+	if engine == nil {
+		return nil, errors.New("conversation engine is unavailable")
+	}
+	if params.PlanMode != nil {
+		engine.SetPlanMode(*params.PlanMode)
+	}
+	if params.Model != nil {
+		if model := strings.TrimSpace(*params.Model); model != "" {
+			engine.SetModelProvider(nil, model)
+		}
+	}
+	return &protocol.ConversationSetConfigResult{
+		ConversationID: w.conversationID,
+		PlanMode:       engine.PlanMode(),
+		Model:          engine.ModelName(),
+	}, nil
+}
+
+// InjectNote appends a bounded context note into the active conversation history.
+func (w *ConversationWorker) InjectNote(ctx context.Context, note string) (*protocol.ConversationInjectNoteResult, error) {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return nil, errors.New("conversation worker is closed")
+	}
+	engine := w.engine
+	w.mu.Unlock()
+	if engine == nil {
+		return nil, errors.New("conversation engine is unavailable")
+	}
+	if err := engine.InjectContextNote(ctx, note); err != nil {
+		return nil, err
+	}
+	return &protocol.ConversationInjectNoteResult{
+		ConversationID: w.conversationID,
+		Accepted:       true,
+	}, nil
+}
+
+// Checkpoints lists captured shadow-git checkpoints for this conversation.
+func (w *ConversationWorker) Checkpoints() (*protocol.ConversationCheckpointsResult, error) {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return nil, errors.New("conversation worker is closed")
+	}
+	mgr := w.checkpointMgr
+	w.mu.Unlock()
+	if mgr == nil {
+		return &protocol.ConversationCheckpointsResult{
+			ConversationID: w.conversationID,
+			Checkpoints:    []protocol.ConversationCheckpoint{},
+		}, nil
+	}
+	list, err := mgr.ListCheckpoints(w.conversationID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]protocol.ConversationCheckpoint, 0, len(list))
+	for _, cp := range list {
+		out = append(out, protocol.ConversationCheckpoint{
+			ID:            cp.ID,
+			TurnID:        cp.TurnID,
+			Step:          cp.Step,
+			PromptPreview: cp.PromptPreview,
+			TreeHash:      cp.TreeHash,
+			CreatedAt:     cp.CreatedAt.UTC().Format(time.RFC3339),
+		})
+	}
+	return &protocol.ConversationCheckpointsResult{
+		ConversationID: w.conversationID,
+		Checkpoints:    out,
+	}, nil
+}
+
+// Rewind restores workspace files and/or conversation context to a captured checkpoint.
+func (w *ConversationWorker) Rewind(ctx context.Context, params protocol.ConversationRewindParams) (*protocol.ConversationRewindResult, error) {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return nil, errors.New("conversation worker is closed")
+	}
+	if w.active {
+		w.mu.Unlock()
+		return nil, errors.New("cannot rewind while a turn is running")
+	}
+	mgr := w.checkpointMgr
+	ws := w.workspaceDir
+	engine := w.engine
+	w.mu.Unlock()
+
+	if mgr == nil {
+		return nil, errors.New("checkpoint manager is unavailable")
+	}
+	mode := strings.TrimSpace(params.Mode)
+	if mode == "" {
+		mode = protocol.RewindModeCodeAndConversation
+	}
+	switch mode {
+	case protocol.RewindModeCodeOnly, protocol.RewindModeConversationOnly, protocol.RewindModeCodeAndConversation:
+	default:
+		return nil, fmt.Errorf("invalid rewind mode %q", mode)
+	}
+	cp, ok, err := mgr.GetCheckpoint(w.conversationID, params.CheckpointID)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("checkpoint %q not found", params.CheckpointID)
+	}
+
+	var restored []protocol.RewindFileChange
+	if mode == protocol.RewindModeCodeOnly || mode == protocol.RewindModeCodeAndConversation {
+		if strings.TrimSpace(ws) == "" {
+			return nil, errors.New("workspace directory is unavailable for code rewind")
+		}
+		changes, err := mgr.Restore(ctx, ws, cp.TreeHash, "")
+		if err != nil {
+			return nil, err
+		}
+		restored = make([]protocol.RewindFileChange, 0, len(changes))
+		for _, ch := range changes {
+			restored = append(restored, protocol.RewindFileChange{
+				Path:   ch.Path,
+				Status: string(ch.Status),
+			})
+		}
+	}
+
+	if (mode == protocol.RewindModeConversationOnly || mode == protocol.RewindModeCodeAndConversation) && engine != nil {
+		note := fmt.Sprintf("[Rewind] Conversation rewound to checkpoint %s (%s). Disregard actions taken after this checkpoint.", cp.ID, cp.PromptPreview)
+		_ = engine.InjectContextNote(ctx, note)
+	}
+
+	msg := fmt.Sprintf("Rewound to checkpoint %s (%s): %d file(s) restored.", cp.ID, mode, len(restored))
+	return &protocol.ConversationRewindResult{
+		ConversationID: w.conversationID,
+		CheckpointID:   cp.ID,
+		Mode:           mode,
+		RestoredFiles:  restored,
+		Message:        msg,
+	}, nil
 }

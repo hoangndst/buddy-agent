@@ -12,6 +12,7 @@ import (
 	"github.com/hoangndst/buddy-agent/internal/hooks"
 	"github.com/hoangndst/buddy-agent/internal/lsp"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
+	"github.com/hoangndst/buddy-agent/internal/tools"
 )
 
 func runConversationStandalone(ctx context.Context, f *cmdutil.Factory, continueLatest bool) error {
@@ -83,6 +84,12 @@ func runConversationStandalone(ctx context.Context, f *cmdutil.Factory, continue
 		}()
 		lsp.RegisterTools(reg, lspMgr, workspace)
 		cmdutil.RegisterRecallTool(reg, store, nil)
+		if _, exists := reg.Get("web_fetch"); !exists && engine.ExecutionPolicy().Defaults().Network == "enabled" {
+			reg.Register(tools.NewWebFetchTool())
+		}
+		if _, exists := reg.Get("todo_write"); !exists {
+			reg.Register(tools.NewTodoWriteTool(nil))
+		}
 	}
 	if engine.HookRunner() == nil && workspace != "" {
 		userHome := ""

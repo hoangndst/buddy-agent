@@ -18,6 +18,7 @@ import (
 type ApprovalRequest struct {
 	Tool, TurnID, ArgumentsJSON string
 	AllowSession                bool
+	SuggestedPattern            string
 	Generation                  uint64
 }
 
@@ -37,6 +38,8 @@ const (
 type ApprovalChoice struct {
 	Decision            ApprovalDecision
 	EditedArgumentsJSON string
+	CommandPattern      string
+	SaveLocalRule       bool
 }
 
 // ApprovalModal owns the terminal editor and presentation state for approvals.
@@ -140,7 +143,11 @@ func (m *ApprovalModal) HandleKey(msg tea.KeyPressMsg, request ApprovalRequest) 
 			m.err = ""
 			return nil, false, m.Editor.Focus()
 		}
-		return &ApprovalChoice{Decision: choice.decision}, true, nil
+		return &ApprovalChoice{
+			Decision:       choice.decision,
+			CommandPattern: choice.commandPattern,
+			SaveLocalRule:  choice.saveLocalRule,
+		}, true, nil
 	}
 	return nil, false, nil
 }
@@ -149,18 +156,46 @@ type approvalOption struct {
 	keys, label, detail string
 	decision            ApprovalDecision
 	edit                bool
+	commandPattern      string
+	saveLocalRule       bool
 }
 
 func approvalChoices(request ApprovalRequest) []approvalOption {
 	choices := []approvalOption{{keys: "1 y a", label: "Allow once", detail: "Approve only this request", decision: ApprovalAllowOnce}}
 	if request.AllowSession {
-		scope := "This read tool on any path this session"
-		if request.Tool == "bash" {
-			scope = "Same command this session"
+		if request.Tool == "bash" && strings.TrimSpace(request.SuggestedPattern) != "" {
+			pat := strings.TrimSpace(request.SuggestedPattern)
+			choices = append(choices, approvalOption{
+				keys:           "2",
+				label:          "Allow '" + pat + "' for session",
+				detail:         "Matching commands this session",
+				decision:       ApprovalAllowSession,
+				commandPattern: pat,
+			})
+		} else {
+			scope := "This read tool on any path this session"
+			if request.Tool == "bash" {
+				scope = "Same command this session"
+			}
+			choices = append(choices, approvalOption{keys: "2", label: "Allow for session", detail: scope, decision: ApprovalAllowSession})
 		}
-		choices = append(choices, approvalOption{keys: "2", label: "Allow for session", detail: scope, decision: ApprovalAllowSession})
 	}
-	return append(choices, approvalOption{keys: "3 n d", label: "Deny", detail: "Skip this request", decision: ApprovalDeny}, approvalOption{keys: "4", label: "Edit arguments", detail: "Inspect or change the request before approving", edit: true})
+	choices = append(choices,
+		approvalOption{keys: "3 n d", label: "Deny", detail: "Skip this request", decision: ApprovalDeny},
+		approvalOption{keys: "4", label: "Edit arguments", detail: "Inspect or change the request before approving", edit: true},
+	)
+	if request.AllowSession && request.Tool == "bash" && strings.TrimSpace(request.SuggestedPattern) != "" {
+		pat := strings.TrimSpace(request.SuggestedPattern)
+		choices = append(choices, approvalOption{
+			keys:           "5",
+			label:          "Always allow '" + pat + "'",
+			detail:         "Save rule to .buddy/permissions.local.json",
+			decision:       ApprovalAllowSession,
+			commandPattern: pat,
+			saveLocalRule:  true,
+		})
+	}
+	return choices
 }
 
 // ActionRow renders all approval actions when they fit, or a resize hint.
@@ -286,7 +321,8 @@ func (m *ApprovalModal) View(request ApprovalRequest, width, height int) string 
 		}
 		line := marker + choice.keys[:1] + ". " + label
 		if detail != "" {
-			line += strings.Repeat(" ", 24-lipgloss.Width(line))
+			pad := max(2, 24-lipgloss.Width(line))
+			line += strings.Repeat(" ", pad)
 			if i != m.selected {
 				detail = chatStyle.Foreground(ThemeColor("#505762", "#B1B5BD")).Render(detail)
 			}

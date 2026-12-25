@@ -32,6 +32,7 @@ type Footer struct {
 	ContextTokensUsed          int
 	ContextTokensLimit         int
 	PlanMode                   bool
+	Todos                      []TodoItem
 }
 
 // RenderFooter lays out status, approvals, completions, and the composer.
@@ -54,6 +55,9 @@ func RenderFooter(f Footer) []string {
 		queueStatus := fmt.Sprintf("%d queued · %d steering", f.Queued, f.Steering)
 		queueStatus += " · Ctrl+E view pending"
 		rows = append(rows, mutedStyle.Render(queueStatus))
+	}
+	if len(f.Todos) > 0 && !f.Emergency && f.Height >= 5 && f.Width >= 20 {
+		rows = append(rows, renderCompactTodos(f.Todos, f.Width)...)
 	}
 	if f.Error != "" {
 		rows = append(rows, f.Error)
@@ -175,6 +179,43 @@ func fitFooterRows(rows []string, height int) []string {
 	}
 	if len(rows) > height {
 		return rows[len(rows)-height:]
+	}
+	return rows
+}
+
+func renderCompactTodos(items []TodoItem, width int) []string {
+	const maxVisible = 4
+	done := 0
+	for _, it := range items {
+		if it.Status == "completed" {
+			done++
+		}
+	}
+	rows := []string{mutedStyle.Render(ansi.Truncate(fmt.Sprintf("Tasks (%d/%d)", done, len(items)), width, "…"))}
+	limit := min(len(items), maxVisible)
+	for _, it := range items[:limit] {
+		var icon string
+		var style lipgloss.Style
+		switch it.Status {
+		case "completed":
+			icon = "✓"
+			style = toolSucceeded
+		case "in_progress":
+			icon = "▸"
+			style = toolRunning
+		default:
+			icon = "○"
+			style = mutedStyle
+		}
+		label := strings.Join(strings.Fields(cleanText(it.Content)), " ")
+		line := style.Render("  "+icon) + " " + mutedStyle.Render(label)
+		if it.Status == "in_progress" {
+			line = style.Render("  "+icon+" ") + label
+		}
+		rows = append(rows, ansi.Truncate(line, width, "…"))
+	}
+	if len(items) > maxVisible {
+		rows = append(rows, mutedStyle.Render(ansi.Truncate(fmt.Sprintf("  … +%d more", len(items)-maxVisible), width, "…")))
 	}
 	return rows
 }

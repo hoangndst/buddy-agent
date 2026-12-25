@@ -54,6 +54,7 @@ const (
 	EventMicroPruning       EventType = "micro_pruning"
 	EventContextRetrying    EventType = "context_retrying"
 	EventContextExhausted   EventType = "context_exhausted"
+	EventTodoUpdate         EventType = "todo_update"
 )
 
 // Event conveys real-time execution telemetry to listeners.

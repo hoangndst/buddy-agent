@@ -74,6 +74,8 @@ const (
 	EventAssistantDelta
 	EventAssistantComplete
 	EventReasoning
+	EventReasoningDelta
+	EventTodoUpdate
 	EventActivityStarted
 	EventActivityCompleted
 	EventTurnFinished
@@ -155,7 +157,16 @@ const (
 	PickerConversation
 	// PickerQueuedPrompt selects a queued prompt for editing.
 	PickerQueuedPrompt
+	// PickerRewind selects a workspace checkpoint to rewind to.
+	PickerRewind
 )
+
+// TodoItem is a protocol-neutral task checklist entry rendered in the TUI.
+type TodoItem struct {
+	ID      string `json:"id"`
+	Content string `json:"content"`
+	Status  string `json:"status"`
+}
 
 // Choice contains display data and an opaque UI ID resolved by the adapter.
 type Choice struct {
@@ -182,6 +193,7 @@ type Event struct {
 	OutputPage           *OutputPage
 	DiffView             *DiffView
 	InspectionError      string
+	Todos                []TodoItem
 }
 
 // ActionKind identifies an intent that the runtime adapter can execute.

@@ -14,11 +14,13 @@ import (
 	"time"
 
 	"github.com/hoangndst/buddy-agent/internal/agent"
+	"github.com/hoangndst/buddy-agent/internal/checkpoint"
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
 	"github.com/hoangndst/buddy-agent/internal/hooks"
 	"github.com/hoangndst/buddy-agent/internal/lsp"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
 	"github.com/hoangndst/buddy-agent/internal/policy"
+	"github.com/hoangndst/buddy-agent/internal/tools"
 )
 
 const (
@@ -232,6 +234,32 @@ type SessionManager struct {
 	storePool             *StorePool
 	workspaceCatalog      *persistence.WorkspaceCatalog
 	lspMgr                *lsp.Manager
+	checkpointMgr         *checkpoint.Manager
+}
+
+// CheckpointManager returns the daemon-shared shadow-git checkpoint manager.
+func (sm *SessionManager) CheckpointManager() *checkpoint.Manager {
+	sm.mu.RLock()
+	mgr := sm.checkpointMgr
+	sm.mu.RUnlock()
+	if mgr != nil {
+		return mgr
+	}
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if sm.checkpointMgr == nil {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			sm.checkpointMgr = checkpoint.NewManager(filepath.Join(home, ".buddy"))
+		}
+	}
+	return sm.checkpointMgr
+}
+
+// SetCheckpointManager replaces the daemon-shared checkpoint manager.
+func (sm *SessionManager) SetCheckpointManager(mgr *checkpoint.Manager) {
+	sm.mu.Lock()
+	sm.checkpointMgr = mgr
+	sm.mu.Unlock()
 }
 
 // SetStorePool configures the manager's shared workspace store pool.
@@ -287,6 +315,12 @@ func (sm *SessionManager) attachEngineServices(engine *agent.Engine, workspace s
 		}
 		if store := engine.PersistenceStore(); store != nil {
 			reg.Register(persistence.NewRecallSessionsTool(store, catalog))
+		}
+		if _, exists := reg.Get("web_fetch"); !exists && engine.ExecutionPolicy().Defaults().Network == "enabled" {
+			reg.Register(tools.NewWebFetchTool())
+		}
+		if _, exists := reg.Get("todo_write"); !exists {
+			reg.Register(tools.NewTodoWriteTool(nil))
 		}
 	}
 	if engine.HookRunner() == nil && ws != "" {
@@ -605,6 +639,7 @@ func (sm *SessionManager) StartConversation(ctx context.Context, params protocol
 			return nil, nil, err
 		}
 	}
+	worker.SetCheckpointManager(sm.CheckpointManager())
 	worker.SetOnIdle(func() { sm.onConversationIdle(conversationID) })
 	sm.mu.Lock()
 	sm.conversations[conversationID] = worker
@@ -809,6 +844,7 @@ func (sm *SessionManager) ResumeConversation(ctx context.Context, params protoco
 		closeEngine()
 		return nil, nil, err
 	}
+	worker.SetCheckpointManager(sm.CheckpointManager())
 	worker.SetOnIdle(func() { sm.onConversationIdle(record.ID) })
 	if executionBlocked != "" {
 		worker.SetExecutionBlocked(executionBlocked)

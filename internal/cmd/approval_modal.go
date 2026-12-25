@@ -5,14 +5,23 @@ import (
 	"fmt"
 
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
+	"github.com/hoangndst/buddy-agent/internal/policy"
 	"github.com/hoangndst/buddy-agent/internal/tui"
 )
 
 func approvalViewRequest(request protocol.PermissionRequestNotification, generation uint64) tui.ApprovalRequest {
 	arguments, _ := json.MarshalIndent(request.Arguments, "", "  ")
+	suggested := ""
+	if request.Tool == "bash" {
+		if cmd, ok := request.Arguments["command"].(string); ok {
+			suggested = policy.SuggestBashPrefixPattern(cmd)
+		}
+	}
 	return tui.ApprovalRequest{
 		Tool: request.Tool, TurnID: request.TurnID, ArgumentsJSON: string(arguments),
-		AllowSession: request.Tool == "bash" || supportsSessionToolApproval(request.Tool), Generation: generation,
+		AllowSession:     request.Tool == "bash" || supportsSessionToolApproval(request.Tool),
+		SuggestedPattern: suggested,
+		Generation:       generation,
 	}
 }
 
@@ -53,7 +62,11 @@ func approvalParamsForRequest(choice tui.ApprovalChoice, request protocol.Permis
 		return nil, err
 	}
 	if choice.Decision == tui.ApprovalAllowSession && request.Tool == "bash" {
-		params.CommandPattern, _ = request.Arguments["command"].(string)
+		if choice.CommandPattern != "" {
+			params.CommandPattern = choice.CommandPattern
+		} else {
+			params.CommandPattern, _ = request.Arguments["command"].(string)
+		}
 	}
 	return params, nil
 }

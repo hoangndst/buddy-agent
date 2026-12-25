@@ -21,7 +21,7 @@ func RenderBlock(block TranscriptBlock, blocks []TranscriptBlock, width int, str
 		content = renderUserMessage(block.Body, width)
 	case BlockAssistantMessage:
 		body := block.Body
-		if block.Streaming && streamingText != "" && len(streamingText) > len(body) {
+		if block.Role != "reasoning" && block.Streaming && streamingText != "" && len(streamingText) > len(body) {
 			body = streamingText
 		}
 		if block.Role == "reasoning" {

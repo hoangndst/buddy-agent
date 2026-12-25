@@ -492,6 +492,84 @@ func (c *Client) InterruptTurn(params protocol.TurnInterruptParams) (*protocol.T
 	return &result, nil
 }
 
+// CompactConversation triggers immediate context compaction on the conversation engine.
+func (c *Client) CompactConversation(params protocol.ConversationCompactParams) (*protocol.ConversationCompactResult, error) {
+	resp, err := c.call(protocol.MethodConversationCompact, params)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.ConversationCompactResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal conversation.compact result: %w", err)
+	}
+	return &result, nil
+}
+
+// ConversationContext returns live token breakdown and active config for a conversation.
+func (c *Client) ConversationContext(params protocol.ConversationContextParams) (*protocol.ConversationContextResult, error) {
+	resp, err := c.call(protocol.MethodConversationContext, params)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.ConversationContextResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal conversation.context result: %w", err)
+	}
+	return &result, nil
+}
+
+// SetConversationConfig hot-swaps plan mode and/or model name mid-conversation.
+func (c *Client) SetConversationConfig(params protocol.ConversationSetConfigParams) (*protocol.ConversationSetConfigResult, error) {
+	resp, err := c.call(protocol.MethodConversationSetConfig, params)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.ConversationSetConfigResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal conversation.setConfig result: %w", err)
+	}
+	return &result, nil
+}
+
+// InjectConversationNote injects a bounded context note into the active conversation history.
+func (c *Client) InjectConversationNote(params protocol.ConversationInjectNoteParams) (*protocol.ConversationInjectNoteResult, error) {
+	resp, err := c.call(protocol.MethodConversationInjectNote, params)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.ConversationInjectNoteResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal conversation.injectNote result: %w", err)
+	}
+	return &result, nil
+}
+
+// ListConversationCheckpoints lists captured shadow-git checkpoints for a conversation.
+func (c *Client) ListConversationCheckpoints(params protocol.ConversationCheckpointsParams) (*protocol.ConversationCheckpointsResult, error) {
+	resp, err := c.call(protocol.MethodConversationCheckpoints, params)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.ConversationCheckpointsResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal conversation.checkpoints result: %w", err)
+	}
+	return &result, nil
+}
+
+// RewindConversation rewinds workspace files and/or conversation context to a checkpoint.
+func (c *Client) RewindConversation(params protocol.ConversationRewindParams) (*protocol.ConversationRewindResult, error) {
+	resp, err := c.call(protocol.MethodConversationRewind, params)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.ConversationRewindResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal conversation.rewind result: %w", err)
+	}
+	return &result, nil
+}
+
 // AttachSession attaches to an existing session and replays missed events.
 func (c *Client) AttachSession(params protocol.SessionAttachParams) (*protocol.SessionAttachResult, error) {
 	resp, err := c.call(protocol.MethodSessionAttach, params)

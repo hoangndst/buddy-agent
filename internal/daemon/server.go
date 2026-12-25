@@ -238,7 +238,10 @@ func (s *Server) dispatchMessage(client *clientConnection, msg *protocol.JSONRPC
 				protocol.MethodSessionCancel, protocol.MethodPermissionRespond, protocol.MethodDaemonPing,
 				protocol.MethodDaemonStatus, protocol.MethodConversationStart, protocol.MethodConversationResume,
 				protocol.MethodConversationSubmit, protocol.MethodConversationUpdateQueued, protocol.MethodConversationSync, protocol.MethodConversationWorkspaces,
-				protocol.MethodConversationList, protocol.MethodTurnInterrupt,
+				protocol.MethodConversationList, protocol.MethodConversationCompact,
+				protocol.MethodConversationContext, protocol.MethodConversationSetConfig,
+				protocol.MethodConversationInjectNote, protocol.MethodConversationCheckpoints,
+				protocol.MethodConversationRewind, protocol.MethodTurnInterrupt,
 				protocol.MethodOutputRead, protocol.MethodDiffInspect,
 			}})
 			_ = client.Send(res)
@@ -533,6 +536,154 @@ func (s *Server) dispatchMessage(client *clientConnection, msg *protocol.JSONRPC
 			return
 		}
 		res, _ := protocol.NewResponse(*msg.ID, protocol.ConversationListResult{Conversations: conversations})
+		_ = client.Send(res)
+
+	case protocol.MethodConversationCompact:
+		if msg.ID == nil {
+			return
+		}
+		var params protocol.ConversationCompactParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil || params.ConversationID == "" {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, "invalid conversation.compact params", nil))
+			return
+		}
+		worker, ok := s.sessionMgr.GetConversation(params.ConversationID)
+		if !ok {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeSessionNotFound, "conversation not found", nil))
+			return
+		}
+		if !worker.IsController(client) {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodePermissionDenied, "only the conversation controller may compact history", nil))
+			return
+		}
+		result, err := worker.Compact(s.ctx)
+		if err != nil {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInternalError, "conversation compaction failed", err.Error()))
+			return
+		}
+		res, _ := protocol.NewResponse(*msg.ID, result)
+		_ = client.Send(res)
+
+	case protocol.MethodConversationContext:
+		if msg.ID == nil {
+			return
+		}
+		var params protocol.ConversationContextParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil || params.ConversationID == "" {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, "invalid conversation.context params", nil))
+			return
+		}
+		worker, ok := s.sessionMgr.GetConversation(params.ConversationID)
+		if !ok {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeSessionNotFound, "conversation not found", nil))
+			return
+		}
+		result, err := worker.ContextBreakdown()
+		if err != nil {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInternalError, "context breakdown failed", err.Error()))
+			return
+		}
+		res, _ := protocol.NewResponse(*msg.ID, result)
+		_ = client.Send(res)
+
+	case protocol.MethodConversationSetConfig:
+		if msg.ID == nil {
+			return
+		}
+		var params protocol.ConversationSetConfigParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil || params.ConversationID == "" {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, "invalid conversation.setConfig params", nil))
+			return
+		}
+		worker, ok := s.sessionMgr.GetConversation(params.ConversationID)
+		if !ok {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeSessionNotFound, "conversation not found", nil))
+			return
+		}
+		if !worker.IsController(client) {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodePermissionDenied, "only the conversation controller may update config", nil))
+			return
+		}
+		result, err := worker.SetConfig(params)
+		if err != nil {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInternalError, "failed to update conversation config", err.Error()))
+			return
+		}
+		res, _ := protocol.NewResponse(*msg.ID, result)
+		_ = client.Send(res)
+
+	case protocol.MethodConversationInjectNote:
+		if msg.ID == nil {
+			return
+		}
+		var params protocol.ConversationInjectNoteParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil || params.ConversationID == "" || params.Note == "" {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, "invalid conversation.injectNote params", nil))
+			return
+		}
+		worker, ok := s.sessionMgr.GetConversation(params.ConversationID)
+		if !ok {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeSessionNotFound, "conversation not found", nil))
+			return
+		}
+		if !worker.IsController(client) {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodePermissionDenied, "only the conversation controller may inject context notes", nil))
+			return
+		}
+		result, err := worker.InjectNote(s.ctx, params.Note)
+		if err != nil {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInternalError, "failed to inject context note", err.Error()))
+			return
+		}
+		res, _ := protocol.NewResponse(*msg.ID, result)
+		_ = client.Send(res)
+
+	case protocol.MethodConversationCheckpoints:
+		if msg.ID == nil {
+			return
+		}
+		var params protocol.ConversationCheckpointsParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil || params.ConversationID == "" {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, "invalid conversation.checkpoints params", nil))
+			return
+		}
+		worker, ok := s.sessionMgr.GetConversation(params.ConversationID)
+		if !ok {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeSessionNotFound, "conversation not found", nil))
+			return
+		}
+		result, err := worker.Checkpoints()
+		if err != nil {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInternalError, "failed to list checkpoints", err.Error()))
+			return
+		}
+		res, _ := protocol.NewResponse(*msg.ID, result)
+		_ = client.Send(res)
+
+	case protocol.MethodConversationRewind:
+		if msg.ID == nil {
+			return
+		}
+		var params protocol.ConversationRewindParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil || params.ConversationID == "" || params.CheckpointID == "" {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, "invalid conversation.rewind params", nil))
+			return
+		}
+		worker, ok := s.sessionMgr.GetConversation(params.ConversationID)
+		if !ok {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeSessionNotFound, "conversation not found", nil))
+			return
+		}
+		if !worker.IsController(client) {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodePermissionDenied, "only the conversation controller may rewind a conversation", nil))
+			return
+		}
+		result, err := worker.Rewind(s.ctx, params)
+		if err != nil {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInternalError, "conversation rewind failed", err.Error()))
+			return
+		}
+		res, _ := protocol.NewResponse(*msg.ID, result)
 		_ = client.Send(res)
 
 	case protocol.MethodTurnInterrupt:
