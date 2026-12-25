@@ -209,7 +209,7 @@ func (i *inspectionState) view(width, height int) []string {
 		if i.FileOpen {
 			if f := i.selectedDiff(); f != nil {
 				if i.SideBySide && width >= 40 {
-					content = renderSideBySideDiff(f.Diff, width)
+					content = renderSideBySideDiffForFile(f.Path, f.Diff, width)
 				} else {
 					content = strings.Split(f.Diff, "\n")
 				}
@@ -246,11 +246,16 @@ func (i *inspectionState) view(width, height int) []string {
 			result = append(result, line)
 			continue
 		}
+		if i.Kind == InspectionDiff && i.FileOpen {
+			filename := ""
+			if f := i.selectedDiff(); f != nil {
+				filename = f.Path
+			}
+			result = append(result, styleDiffLineForFile(filename, line, i.Column, width))
+			continue
+		}
 		clean := inspectionText(line)
 		visible := ansi.Cut(clean, i.Column, i.Column+width)
-		if i.Kind == InspectionDiff && i.FileOpen {
-			visible = styleDiffLine(clean, visible)
-		}
 		result = append(result, visible)
 	}
 	result = append(result, controls...)
@@ -361,6 +366,10 @@ func (i *inspectionState) moveHunk(direction, height int) {
 }
 
 func renderSideBySideDiff(diff string, width int) []string {
+	return renderSideBySideDiffForFile("", diff, width)
+}
+
+func renderSideBySideDiffForFile(filename, diff string, width int) []string {
 	sep := " │ "
 	if os.Getenv("TERM") == "dumb" {
 		sep = " | "
@@ -368,8 +377,6 @@ func renderSideBySideDiff(diff string, width int) []string {
 	colW := max(1, (width-ansi.StringWidth(sep))/2)
 	noColor := os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb"
 	t := currentTheme()
-	delStyle := lipgloss.NewStyle().Foreground(pairColor(t.DiffDel))
-	addStyle := lipgloss.NewStyle().Foreground(pairColor(t.DiffAdd))
 	hunkStyle := lipgloss.NewStyle().Foreground(pairColor(t.DiffHunk))
 	headerStyle := lipgloss.NewStyle().Bold(true)
 
@@ -412,19 +419,13 @@ func renderSideBySideDiff(diff string, width int) []string {
 			for j := 0; j < n; j++ {
 				left := ""
 				if j < len(dels) {
-					left = padOrTruncate(dels[j], colW)
-					if !noColor {
-						left = delStyle.Render(left)
-					}
+					left = renderSideBySideCell(filename, dels[j], colW, "-")
 				} else {
 					left = strings.Repeat(" ", colW)
 				}
 				right := ""
 				if j < len(adds) {
-					right = padOrTruncate(adds[j], colW)
-					if !noColor {
-						right = addStyle.Render(right)
-					}
+					right = renderSideBySideCell(filename, adds[j], colW, "+")
 				} else {
 					right = strings.Repeat(" ", colW)
 				}
@@ -432,14 +433,11 @@ func renderSideBySideDiff(diff string, width int) []string {
 			}
 		case strings.HasPrefix(line, "+"):
 			left := strings.Repeat(" ", colW)
-			right := padOrTruncate(line, colW)
-			if !noColor {
-				right = addStyle.Render(right)
-			}
+			right := renderSideBySideCell(filename, line, colW, "+")
 			out = append(out, left+sep+right)
 			idx++
 		default:
-			cell := padOrTruncate(line, colW)
+			cell := renderSideBySideCell(filename, line, colW, "")
 			out = append(out, cell+sep+cell)
 			idx++
 		}

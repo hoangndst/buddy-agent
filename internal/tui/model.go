@@ -171,6 +171,8 @@ const (
 	PickerHooks
 	// PickerRewindMode selects whether rewind affects code, chat, or both.
 	PickerRewindMode
+	// PickerBGJobs displays and manages background shell jobs (/ps).
+	PickerBGJobs
 )
 
 // TodoItem is a protocol-neutral task checklist entry rendered in the TUI.
@@ -227,6 +229,11 @@ const (
 	ActionQueuePrompt
 	ActionOpenEditor
 	ActionRespondAskUser
+	ActionKillBGJob
+	ActionPasteImage
+	ActionDeletePermissionRule
+	ActionToggleHookTrust
+	ActionReconnectMCP
 )
 
 // Action is a protocol-neutral runtime intent.

@@ -9,7 +9,8 @@ import (
 
 // HelpModalState holds state for the 2-column keybinding and slash-command cheatsheet.
 type HelpModalState struct {
-	Open bool
+	Open   bool
+	Scroll int
 }
 
 // AskUserModalState holds state for an interactive multi/single-select question modal.
@@ -19,17 +20,20 @@ type AskUserModalState struct {
 	Options     []string
 	MultiSelect bool
 	Cursor      int
+	Scroll      int
 	Selected    map[int]bool
 }
 
 // OpenHelpModal opens the keybinding and slash-command cheatsheet modal.
 func (m *Model) OpenHelpModal() {
 	m.helpModal.Open = true
+	m.helpModal.Scroll = 0
 }
 
 // CloseHelpModal closes the help modal.
 func (m *Model) CloseHelpModal() {
 	m.helpModal.Open = false
+	m.helpModal.Scroll = 0
 }
 
 // HasHelpModal reports whether the help modal is currently open.
@@ -85,7 +89,8 @@ func (m *Model) HelpModalView(width, height int) []string {
 	commands := [][2]string{
 		{"/help", "Show help"},
 		{"/clear", "Clear transcript"},
-		{"/copy", "Copy last response"},
+		{"/copy", "Copy full transcript"},
+		{"/copy-last", "Copy last response"},
 		{"/diff", "Inspect working tree diff"},
 		{"/model", "Choose active model"},
 		{"/theme", "Choose color theme"},
@@ -96,10 +101,11 @@ func (m *Model) HelpModalView(width, height int) []string {
 		{"/sessions", "Browse conversations"},
 		{"/compact", "Compact context"},
 	}
-	lines := []string{
+	header := []string{
 		titleStyle.Render("Buddy Keyboard & Command Help"),
 		"",
 	}
+	var body []string
 	colWidth := max(24, (width-4)/2)
 	maxRows := max(len(bindings), len(commands))
 	for i := 0; i < maxRows; i++ {
@@ -114,20 +120,32 @@ func (m *Model) HelpModalView(width, height int) []string {
 		if width >= 56 {
 			left = padOrTruncate(left, colWidth)
 			right = ansi.Truncate(right, max(1, width-colWidth-2), "…")
-			lines = append(lines, left+"  "+right)
+			body = append(body, left+"  "+right)
 		} else {
 			if left != "" {
-				lines = append(lines, ansi.Truncate(left, width, "…"))
+				body = append(body, ansi.Truncate(left, width, "…"))
 			}
 			if right != "" {
-				lines = append(lines, ansi.Truncate(right, width, "…"))
+				body = append(body, ansi.Truncate(right, width, "…"))
 			}
 		}
 	}
-	lines = append(lines, "", mutedStyle.Render("Esc / q / ? to close"))
-	if len(lines) > height {
-		lines = lines[:height]
+	footer := []string{"", mutedStyle.Render("↑/↓/PgUp/PgDn scroll · Esc / q / ? to close")}
+	if height <= len(header) {
+		return header[:height]
 	}
+	if height <= len(header)+len(footer) {
+		return append(header, footer[len(footer)-1])[:height]
+	}
+	avail := height - len(header) - len(footer)
+	maxScroll := max(0, len(body)-avail)
+	m.helpModal.Scroll = max(0, min(m.helpModal.Scroll, maxScroll))
+	start := m.helpModal.Scroll
+	end := min(len(body), start+avail)
+	lines := make([]string, 0, len(header)+end-start+len(footer))
+	lines = append(lines, header...)
+	lines = append(lines, body[start:end]...)
+	lines = append(lines, footer...)
 	return lines
 }
 
@@ -146,7 +164,8 @@ func (m *Model) AskUserModalView(width, height int) []string {
 		return nil
 	}
 	width = max(1, width)
-	lines := []string{titleStyle.Render(cleanText(a.Question)), ""}
+	header := []string{titleStyle.Render(cleanText(a.Question)), ""}
+	var body []string
 	for i, opt := range a.Options {
 		marker := "  "
 		if i == a.Cursor {
@@ -170,21 +189,46 @@ func (m *Model) AskUserModalView(width, height int) []string {
 			}
 			row = selectedOptionStyle.Render(row)
 		}
-		lines = append(lines, row)
+		body = append(body, row)
 	}
-	hint := "↑/↓ select · Enter confirm · Esc cancel"
+	hint := "↑/↓ select · PgUp/PgDn scroll · Enter confirm · Esc cancel"
 	if a.MultiSelect {
-		hint = "↑/↓ select · Space toggle · Enter confirm · Esc cancel"
+		hint = "↑/↓ select · Space toggle · PgUp/PgDn scroll · Enter confirm · Esc cancel"
 	}
-	lines = append(lines, "", mutedStyle.Render(hint))
-	if len(lines) > height {
-		lines = lines[:height]
+	footer := []string{"", mutedStyle.Render(hint)}
+	if height <= len(header) {
+		return header[:height]
 	}
+	if height <= len(header)+len(footer) {
+		return append(header, footer[len(footer)-1])[:height]
+	}
+	avail := height - len(header) - len(footer)
+	maxScroll := max(0, len(body)-avail)
+	if a.Cursor < a.Scroll {
+		a.Scroll = a.Cursor
+	}
+	if a.Cursor >= a.Scroll+avail {
+		a.Scroll = a.Cursor - avail + 1
+	}
+	a.Scroll = max(0, min(a.Scroll, maxScroll))
+	end := min(len(body), a.Scroll+avail)
+	lines := make([]string, 0, len(header)+end-a.Scroll+len(footer))
+	lines = append(lines, header...)
+	lines = append(lines, body[a.Scroll:end]...)
+	lines = append(lines, footer...)
 	return lines
 }
 
 func (m *Model) updateHelpModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
+	case "up", "k":
+		m.helpModal.Scroll = max(0, m.helpModal.Scroll-1)
+	case "down", "j":
+		m.helpModal.Scroll++
+	case "pgup":
+		m.helpModal.Scroll = max(0, m.helpModal.Scroll-max(1, m.Height/2))
+	case "pgdown":
+		m.helpModal.Scroll += max(1, m.Height/2)
 	case "esc", "q", "?", "enter":
 		m.CloseHelpModal()
 	}
@@ -202,6 +246,16 @@ func (m *Model) updateAskUserModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) 
 		if a.Cursor+1 < len(a.Options) {
 			a.Cursor++
 		}
+	case "pgup":
+		step := max(1, m.Height/2)
+		a.Cursor = max(0, a.Cursor-step)
+		a.Scroll = max(0, a.Scroll-step)
+	case "pgdown":
+		step := max(1, m.Height/2)
+		if len(a.Options) > 0 {
+			a.Cursor = min(len(a.Options)-1, a.Cursor+step)
+		}
+		a.Scroll += step
 	case "space", " ":
 		if a.MultiSelect && a.Cursor >= 0 && a.Cursor < len(a.Options) {
 			a.Selected[a.Cursor] = !a.Selected[a.Cursor]
