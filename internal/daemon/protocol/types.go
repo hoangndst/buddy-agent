@@ -21,25 +21,26 @@ const (
 
 // Supported JSON-RPC 2.0 Methods and Notifications.
 const (
-	MethodSessionStart           = "session.start"
-	MethodSessionAttach          = "session.attach"
-	MethodSessionDetach          = "session.detach"
-	MethodSessionCancel          = "session.cancel"
-	MethodSessionTakeControl     = "session.take_control"
-	MethodPermissionRespond      = "permission.respond"
-	MethodConversationStart      = "conversation.start"
-	MethodConversationResume     = "conversation.resume"
-	MethodConversationSubmit     = "conversation.submit"
-	MethodConversationSync       = "conversation.sync"
-	MethodConversationWorkspaces = "conversation.list_workspaces"
-	MethodConversationList       = "conversation.list"
-	MethodTurnInterrupt          = "turn.interrupt"
-	MethodOutputRead             = "output.read"
-	MethodDiffInspect            = "diff.inspect"
-	MethodDaemonPing             = "daemon.ping"
-	MethodDaemonStatus           = "daemon.status"
-	MethodDaemonCapabilities     = "daemon.capabilities"
-	MethodDaemonStop             = "daemon.stop"
+	MethodSessionStart             = "session.start"
+	MethodSessionAttach            = "session.attach"
+	MethodSessionDetach            = "session.detach"
+	MethodSessionCancel            = "session.cancel"
+	MethodSessionTakeControl       = "session.take_control"
+	MethodPermissionRespond        = "permission.respond"
+	MethodConversationStart        = "conversation.start"
+	MethodConversationResume       = "conversation.resume"
+	MethodConversationSubmit       = "conversation.submit"
+	MethodConversationUpdateQueued = "conversation.updateQueued"
+	MethodConversationSync         = "conversation.sync"
+	MethodConversationWorkspaces   = "conversation.list_workspaces"
+	MethodConversationList         = "conversation.list"
+	MethodTurnInterrupt            = "turn.interrupt"
+	MethodOutputRead               = "output.read"
+	MethodDiffInspect              = "diff.inspect"
+	MethodDaemonPing               = "daemon.ping"
+	MethodDaemonStatus             = "daemon.status"
+	MethodDaemonCapabilities       = "daemon.capabilities"
+	MethodDaemonStop               = "daemon.stop"
 
 	// Server-to-client notifications.
 	NotifySessionEvent        = "session.event"
@@ -177,6 +178,25 @@ type ConversationSubmitResult struct {
 	Status         string `json:"status"`
 	TurnID         string `json:"turn_id,omitempty"`
 	Existing       bool   `json:"existing,omitempty"`
+}
+
+// ConversationUpdateQueuedParams replaces the prompt of a queued submission.
+type ConversationUpdateQueuedParams struct {
+	ConversationID string `json:"conversation_id"`
+	SubmissionID   string `json:"submission_id"`
+	Prompt         string `json:"prompt"`
+}
+
+// ConversationUpdateQueuedResult returns the updated durable submission entry.
+type ConversationUpdateQueuedResult struct {
+	ConversationID     string `json:"conversation_id"`
+	SubmissionID       string `json:"submission_id"`
+	Prompt             string `json:"prompt"`
+	Mode               string `json:"mode"`
+	PayloadFingerprint string `json:"payload_fingerprint"`
+	Sequence           int64  `json:"sequence"`
+	Status             string `json:"status"`
+	TurnID             string `json:"turn_id,omitempty"`
 }
 
 // ConversationSyncParams requests a durable transcript page and the event watermark.

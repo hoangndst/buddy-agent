@@ -900,6 +900,50 @@ func (s *SQLiteStore) GetSubmission(ctx context.Context, conversationID, submiss
 	return record, nil
 }
 
+// UpdateQueuedSubmissionPrompt atomically replaces a prompt while its submission is still editable.
+func (s *SQLiteStore) UpdateQueuedSubmissionPrompt(ctx context.Context, conversationID, submissionID, prompt string) (*SubmissionRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.writerDB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to begin queued submission update: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	current, err := scanSubmission(tx.QueryRowContext(ctx, `
+		SELECT conversation_id, submission_id, prompt, mode, payload_fingerprint, sequence, turn_id, status, created_at, history_revision,
+		       applied_after_step, applied_history_revision
+		FROM conversation_submissions WHERE conversation_id = ? AND submission_id = ?;
+	`, conversationID, submissionID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrSubmissionNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to load queued submission: %w", err)
+	}
+	if current.Status != SubmissionQueued && current.Status != SubmissionSteerPending {
+		return nil, ErrSubmissionNotEditable
+	}
+	fingerprint := SubmissionFingerprint(prompt, current.Mode)
+	result, err := tx.ExecContext(ctx, `UPDATE conversation_submissions SET prompt = ?, payload_fingerprint = ? WHERE conversation_id = ? AND submission_id = ? AND status IN (?, ?)`,
+		prompt, fingerprint, conversationID, submissionID, string(SubmissionQueued), string(SubmissionSteerPending))
+	if err != nil {
+		return nil, fmt.Errorf("failed to update queued submission prompt: %w", err)
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return nil, fmt.Errorf("failed to verify queued submission update: %w", err)
+	}
+	if changed != 1 {
+		return nil, ErrSubmissionNotEditable
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("failed to commit queued submission update: %w", err)
+	}
+	current.Prompt = prompt
+	current.PayloadFingerprint = fingerprint
+	return current, nil
+}
+
 // ListSubmissions returns accepted user inputs in their durable FIFO order.
 func (s *SQLiteStore) ListSubmissions(ctx context.Context, conversationID string) ([]*SubmissionRecord, error) {
 	rows, err := s.readerDB.QueryContext(ctx, `

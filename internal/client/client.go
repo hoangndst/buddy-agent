@@ -466,6 +466,19 @@ func (c *Client) SubmitConversation(params protocol.ConversationSubmitParams) (*
 	return &result, nil
 }
 
+// UpdateQueuedConversation edits an accepted prompt without changing its queue position.
+func (c *Client) UpdateQueuedConversation(params protocol.ConversationUpdateQueuedParams) (*protocol.ConversationUpdateQueuedResult, error) {
+	resp, err := c.call(protocol.MethodConversationUpdateQueued, params)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.ConversationUpdateQueuedResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal conversation.updateQueued result: %w", err)
+	}
+	return &result, nil
+}
+
 // InterruptTurn cancels only the specified active conversation turn.
 func (c *Client) InterruptTurn(params protocol.TurnInterruptParams) (*protocol.TurnInterruptResult, error) {
 	resp, err := c.call(protocol.MethodTurnInterrupt, params)

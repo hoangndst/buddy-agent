@@ -478,6 +478,35 @@ func (w *ConversationWorker) Submit(ctx context.Context, submission *persistence
 	return accepted, existing || pending, nil
 }
 
+// UpdateQueuedPrompt replaces a queued submission without changing its place or delivery mode.
+func (w *ConversationWorker) UpdateQueuedPrompt(ctx context.Context, submissionID, prompt string) (*persistence.SubmissionRecord, error) {
+	w.eventMu.Lock()
+	defer w.eventMu.Unlock()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return nil, errors.New("conversation worker was evicted")
+	}
+	record, err := w.store.UpdateQueuedSubmissionPrompt(ctx, w.conversationID, submissionID, prompt)
+	if err != nil {
+		return nil, err
+	}
+	for _, queued := range w.queue {
+		if queued.SubmissionID == submissionID {
+			queued.Prompt = record.Prompt
+			queued.PayloadFingerprint = record.PayloadFingerprint
+		}
+	}
+	for _, pending := range w.pendingSteers {
+		if pending.SubmissionID == submissionID {
+			pending.Prompt = record.Prompt
+			pending.PayloadFingerprint = record.PayloadFingerprint
+		}
+	}
+	w.runtime.SetPromptOverride(submissionID, prompt)
+	return record, nil
+}
+
 // beforeModelRequest attaches staged steer prompts after the previous durable
 // step has committed and before the next provider request compiles its messages.
 func (w *ConversationWorker) beforeModelRequest(ctx context.Context, conversationID, turnID string, historySession *history.Session, step int) error {

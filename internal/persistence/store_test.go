@@ -375,12 +375,25 @@ func TestConversationStartSubmissionIdempotencyAndHistoryRevision(t *testing.T) 
 	}); !errors.Is(err, ErrSubmissionConflict) {
 		t.Fatalf("expected changed submission payload conflict, got %v", err)
 	}
+	updated, err := store.UpdateQueuedSubmissionPrompt(ctx, created.ConversationID, accepted.SubmissionID, "revised prompt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Prompt != "revised prompt" || updated.Mode != accepted.Mode || updated.Sequence != accepted.Sequence || updated.Status != accepted.Status || updated.PayloadFingerprint != SubmissionFingerprint("revised prompt", accepted.Mode) {
+		t.Fatalf("queued prompt update changed unrelated submission fields: before=%+v after=%+v", accepted, updated)
+	}
+	if _, err := store.UpdateQueuedSubmissionPrompt(ctx, created.ConversationID, "missing", "x"); !errors.Is(err, ErrSubmissionNotFound) {
+		t.Fatalf("expected missing submission error, got %v", err)
+	}
 
 	if err := store.UpdateSubmissionStatus(ctx, created.ConversationID, "sub-02", SubmissionAttached, "turn-2"); err != nil {
 		t.Fatalf("failed to attach submission to turn: %v", err)
 	}
 	if err := store.UpdateSubmissionStatus(ctx, created.ConversationID, "sub-02", SubmissionConsumed, "turn-2"); err != nil {
 		t.Fatalf("failed to consume submission: %v", err)
+	}
+	if _, err := store.UpdateQueuedSubmissionPrompt(ctx, created.ConversationID, accepted.SubmissionID, "too late"); !errors.Is(err, ErrSubmissionNotEditable) {
+		t.Fatalf("expected consumed submission rejection, got %v", err)
 	}
 	if err := store.UpdateSubmissionStatus(ctx, created.ConversationID, "sub-02", SubmissionQueued, ""); err == nil {
 		t.Fatal("expected invalid submission status transition to fail")

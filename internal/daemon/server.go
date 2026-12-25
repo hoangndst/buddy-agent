@@ -236,7 +236,7 @@ func (s *Server) dispatchMessage(client *clientConnection, msg *protocol.JSONRPC
 				protocol.MethodSessionStart, protocol.MethodSessionAttach, protocol.MethodSessionDetach,
 				protocol.MethodSessionCancel, protocol.MethodPermissionRespond, protocol.MethodDaemonPing,
 				protocol.MethodDaemonStatus, protocol.MethodConversationStart, protocol.MethodConversationResume,
-				protocol.MethodConversationSubmit, protocol.MethodConversationSync, protocol.MethodConversationWorkspaces,
+				protocol.MethodConversationSubmit, protocol.MethodConversationUpdateQueued, protocol.MethodConversationSync, protocol.MethodConversationWorkspaces,
 				protocol.MethodConversationList, protocol.MethodTurnInterrupt,
 				protocol.MethodOutputRead, protocol.MethodDiffInspect,
 			}})
@@ -382,6 +382,46 @@ func (s *Server) dispatchMessage(client *clientConnection, msg *protocol.JSONRPC
 		res, _ := protocol.NewResponse(*msg.ID, protocol.ConversationSubmitResult{
 			ConversationID: params.ConversationID, SubmissionID: record.SubmissionID,
 			Sequence: record.Sequence, Status: string(record.Status), TurnID: turnID, Existing: existing,
+		})
+		_ = client.Send(res)
+
+	case protocol.MethodConversationUpdateQueued:
+		if msg.ID == nil {
+			return
+		}
+		var params protocol.ConversationUpdateQueuedParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil || params.ConversationID == "" || params.SubmissionID == "" {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, "invalid conversation.updateQueued params", nil))
+			return
+		}
+		worker, ok := s.sessionMgr.GetConversation(params.ConversationID)
+		if !ok {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeSessionNotFound, fmt.Sprintf("conversation %s not found", params.ConversationID), nil))
+			return
+		}
+		if !worker.IsController(client) {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodePermissionDenied, "only the conversation controller may update queued prompts", nil))
+			return
+		}
+		record, err := worker.UpdateQueuedPrompt(s.ctx, params.SubmissionID, params.Prompt)
+		if err != nil {
+			code := protocol.ErrCodeInternalError
+			if errors.Is(err, persistence.ErrSubmissionNotFound) {
+				code = protocol.ErrCodeSessionNotFound
+			} else if errors.Is(err, persistence.ErrSubmissionNotEditable) {
+				code = protocol.ErrCodeConflict
+			}
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, code, "failed to update queued conversation prompt", err.Error()))
+			return
+		}
+		turnID := ""
+		if record.TurnID != nil {
+			turnID = *record.TurnID
+		}
+		res, _ := protocol.NewResponse(*msg.ID, protocol.ConversationUpdateQueuedResult{
+			ConversationID: record.ConversationID, SubmissionID: record.SubmissionID, Prompt: record.Prompt,
+			Mode: string(record.Mode), PayloadFingerprint: record.PayloadFingerprint, Sequence: record.Sequence,
+			Status: string(record.Status), TurnID: turnID,
 		})
 		_ = client.Send(res)
 

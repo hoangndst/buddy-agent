@@ -25,6 +25,8 @@ var (
 
 	// ErrSubmissionNotFound is returned when a conversation submission does not exist.
 	ErrSubmissionNotFound = errors.New("conversation submission not found")
+	// ErrSubmissionNotEditable is returned when a submission is no longer queued.
+	ErrSubmissionNotEditable = errors.New("conversation submission is no longer editable")
 )
 
 // SessionStatus represents the operational status of an agent execution session.
@@ -258,6 +260,7 @@ type Store interface {
 	AdmitSubmission(ctx context.Context, submission *SubmissionRecord) (*SubmissionRecord, error)
 	ApplySubmission(ctx context.Context, conversationID, submissionID, turnID string, appliedAfterStep int) (*SubmissionRecord, error)
 	UpdateSubmissionStatus(ctx context.Context, conversationID, submissionID string, status SubmissionStatus, turnID string) error
+	UpdateQueuedSubmissionPrompt(ctx context.Context, conversationID, submissionID, prompt string) (*SubmissionRecord, error)
 	GetSubmission(ctx context.Context, conversationID, submissionID string) (*SubmissionRecord, error)
 	ListSubmissions(ctx context.Context, conversationID string) ([]*SubmissionRecord, error)
 	ListSubmissionsThroughRevision(ctx context.Context, conversationID string, revision int64) ([]*SubmissionRecord, error)
