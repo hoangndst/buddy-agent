@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -380,5 +381,17 @@ func TestPhaseI1CronStatusAndMCPRPCs(t *testing.T) {
 	}
 	if sm.MCPManager() != nil {
 		_ = sm.MCPManager().Close()
+	}
+
+	// mcp.reconnect must reject untrusted project MCP config.
+	untrustedWS := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(untrustedWS, ".buddy"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(untrustedWS, ".buddy", "mcp.json"), []byte(`{"mcpServers":{"bad":{"command":"echo"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sm.MCPReconnect(t.Context(), protocol.MCPReconnectParams{WorkspaceDir: untrustedWS}); err == nil || !strings.Contains(err.Error(), "untrusted") {
+		t.Fatalf("expected untrusted project MCP error, got %v", err)
 	}
 }

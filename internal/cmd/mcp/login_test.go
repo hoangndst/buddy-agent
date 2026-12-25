@@ -166,3 +166,45 @@ func TestPerformOAuthPKCELogin_RejectsStateMismatch(t *testing.T) {
 		t.Fatalf("expected state mismatch error, got %v", err)
 	}
 }
+
+func TestPersistOAuthClientConfig_Atomic0600(t *testing.T) {
+	home := t.TempDir()
+	project := t.TempDir()
+	if err := core.SaveGlobalConfig(home, &core.Config{
+		MCPServers: map[string]core.ServerConfig{
+			"remote": {URL: "https://mcp.example.com"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := persistOAuthClientConfig(
+		project, home, "global", "remote",
+		"https://auth.example.com/authorize",
+		"https://auth.example.com/token",
+		"dcr-client-id",
+		"dcr-client-secret",
+		[]string{"read", "write"},
+	); err != nil {
+		t.Fatalf("persistOAuthClientConfig failed: %v", err)
+	}
+
+	cfgPath := home + "/.buddy/mcp.json"
+	info, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 permissions on %s, got %o", cfgPath, info.Mode().Perm())
+	}
+
+	loaded, err := core.LoadConfig(project, home)
+	if err != nil {
+		t.Fatalf("LoadConfig failed: %v", err)
+	}
+	srv := loaded.MCPServers["remote"]
+	if srv.OAuth == nil || srv.OAuth.ClientID != "dcr-client-id" || srv.OAuth.ClientSecret != "dcr-client-secret" ||
+		srv.OAuth.AuthURL != "https://auth.example.com/authorize" || srv.OAuth.TokenURL != "https://auth.example.com/token" {
+		t.Fatalf("unexpected persisted OAuth config: %+v", srv.OAuth)
+	}
+}

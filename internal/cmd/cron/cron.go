@@ -6,8 +6,11 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/hoangndst/buddy-agent/internal/client"
 	"github.com/hoangndst/buddy-agent/internal/cmdutil"
 	core "github.com/hoangndst/buddy-agent/internal/cron"
+	"github.com/hoangndst/buddy-agent/internal/daemon"
+	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
 	"github.com/spf13/cobra"
 )
 
@@ -69,8 +72,29 @@ func newAddCmd(f *cmdutil.Factory) *cobra.Command {
 	return cmd
 }
 
+func fetchDaemonCronStatuses(socketPath string) map[string]protocol.CronJobStatusEntry {
+	if socketPath == "" {
+		socketPath = daemon.GetDefaultSocketPath()
+	}
+	cl, err := client.Connect(socketPath)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = cl.Close() }()
+	res, err := cl.CronStatus()
+	if err != nil || res == nil {
+		return nil
+	}
+	out := make(map[string]protocol.CronJobStatusEntry, len(res.Jobs))
+	for _, entry := range res.Jobs {
+		out[entry.JobID] = entry
+	}
+	return out
+}
+
 func newListCmd(f *cmdutil.Factory) *cobra.Command {
-	return &cobra.Command{
+	var socketPath string
+	cmd := &cobra.Command{
 		Use:   "list",
 		Short: "List scheduled cron jobs",
 		Args:  cobra.NoArgs,
@@ -85,8 +109,10 @@ func newListCmd(f *cmdutil.Factory) *cobra.Command {
 				return err
 			}
 
+			statuses := fetchDaemonCronStatuses(socketPath)
+
 			tw := tabwriter.NewWriter(f.IOStreams.Out, 0, 4, 2, ' ', 0)
-			_, _ = fmt.Fprintln(tw, "ID\tNAME\tSCHEDULE\tSTATUS\tNEXT RUN\tPROMPT")
+			_, _ = fmt.Fprintln(tw, "ID\tNAME\tSCHEDULE\tSTATUS\tNEXT RUN\tLAST RUN\tERROR\tPROMPT")
 			for _, j := range jobs {
 				status := "active"
 				if j.Paused {
@@ -96,11 +122,26 @@ func newListCmd(f *cmdutil.Factory) *cobra.Command {
 				if !j.NextRunAt.IsZero() && !j.Paused {
 					next = j.NextRunAt.Format(time.RFC3339)
 				}
-				_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", j.ID, j.Name, j.Schedule, status, next, j.Prompt)
+				lastRun := "-"
+				lastErr := "-"
+				if st, ok := statuses[j.ID]; ok {
+					switch {
+					case st.FinishedAt != "":
+						lastRun = st.FinishedAt
+					case st.StartedAt != "":
+						lastRun = st.StartedAt
+					}
+					if st.Error != "" {
+						lastErr = st.Error
+					}
+				}
+				_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", j.ID, j.Name, j.Schedule, status, next, lastRun, lastErr, j.Prompt)
 			}
 			return tw.Flush()
 		},
 	}
+	cmd.Flags().StringVar(&socketPath, "socket", "", "Path to the daemon Unix domain socket")
+	return cmd
 }
 
 func newPauseCmd(f *cmdutil.Factory) *cobra.Command {

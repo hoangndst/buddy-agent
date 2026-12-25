@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/hoangndst/buddy-agent/internal/tools"
@@ -1168,7 +1170,7 @@ func NewRenameTool(manager *Manager, workspace string) *RenameTool {
 func (t *RenameTool) Name() string { return "lsp_rename" }
 
 func (t *RenameTool) Description() string {
-	return "Rename a symbol across the workspace using LSP textDocument/rename, returning structured edits."
+	return "Rename a symbol across the workspace using LSP textDocument/rename. Returns a preview by default; set apply=true to atomically write edits inside the workspace."
 }
 
 func (t *RenameTool) ReadOnly() bool          { return false }
@@ -1194,6 +1196,10 @@ func (t *RenameTool) Parameters() any {
 				"type":        "string",
 				"description": "New identifier name for the symbol.",
 			},
+			"apply": map[string]any{
+				"type":        "boolean",
+				"description": "If true, atomically apply the workspace edits to files inside the workspace. Defaults to false (preview only).",
+			},
 		},
 		"required": []string{"file", "line", "character", "new_name"},
 	}
@@ -1204,6 +1210,7 @@ type renameInput struct {
 	Line      int    `json:"line"`
 	Character int    `json:"character"`
 	NewName   string `json:"new_name"`
+	Apply     bool   `json:"apply"`
 }
 
 func (t *RenameTool) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -1252,6 +1259,7 @@ func (t *RenameTool) Execute(ctx context.Context, raw json.RawMessage) (string, 
 	}
 
 	var groups []fileEditGroup
+	rawByURI := make(map[string][]TextEdit)
 	addURI := func(rawURI string, edits []TextEdit) {
 		if len(edits) == 0 {
 			return
@@ -1261,6 +1269,7 @@ func (t *RenameTool) Execute(ctx context.Context, raw json.RawMessage) (string, 
 			targetPath = rawURI
 		}
 		displayPath := displayWorkspacePath(absWorkspace, targetPath)
+		rawByURI[rawURI] = append(rawByURI[rawURI], edits...)
 		outEdits := make([]structuredEdit, len(edits))
 		for i, e := range edits {
 			outEdits[i] = structuredEdit{
@@ -1287,10 +1296,35 @@ func (t *RenameTool) Execute(ctx context.Context, raw json.RawMessage) (string, 
 		return fmt.Sprintf("No rename edits returned for %s:%d:%d.", input.File, input.Line, input.Character), nil
 	}
 
+	if input.Apply {
+		modified, err := applyWorkspaceEdits(absWorkspace, rawByURI)
+		if err != nil {
+			return "", err
+		}
+		out := struct {
+			Applied       bool            `json:"applied"`
+			NewName       string          `json:"new_name"`
+			FilesModified []string        `json:"files_modified"`
+			Files         []fileEditGroup `json:"files"`
+		}{
+			Applied:       true,
+			NewName:       input.NewName,
+			FilesModified: modified,
+			Files:         groups,
+		}
+		b, err := json.MarshalIndent(out, "", "  ")
+		if err != nil {
+			return "", err
+		}
+		return string(b), nil
+	}
+
 	out := struct {
+		Applied bool            `json:"applied"`
 		NewName string          `json:"new_name"`
 		Files   []fileEditGroup `json:"files"`
 	}{
+		Applied: false,
 		NewName: input.NewName,
 		Files:   groups,
 	}
@@ -1299,6 +1333,174 @@ func (t *RenameTool) Execute(ctx context.Context, raw json.RawMessage) (string, 
 		return "", err
 	}
 	return string(b), nil
+}
+
+// applyWorkspaceEdits atomically applies LSP TextEdits confined to absWorkspace via os.OpenRoot.
+func applyWorkspaceEdits(absWorkspace string, editsByURI map[string][]TextEdit) ([]string, error) {
+	type plannedWrite struct {
+		relPath string
+		mode    os.FileMode
+		content []byte
+	}
+
+	root, err := os.OpenRoot(absWorkspace)
+	if err != nil {
+		return nil, fmt.Errorf("open workspace root: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	// Validate all paths and compute updated contents before modifying any file.
+	plans := make([]plannedWrite, 0, len(editsByURI))
+	uris := make([]string, 0, len(editsByURI))
+	for uri := range editsByURI {
+		uris = append(uris, uri)
+	}
+	sort.Strings(uris)
+
+	for _, rawURI := range uris {
+		edits := editsByURI[rawURI]
+		if len(edits) == 0 {
+			continue
+		}
+		targetPath, err := URIToFilePath(rawURI)
+		if err != nil {
+			return nil, fmt.Errorf("invalid edit URI %q: %w", rawURI, err)
+		}
+		_, relPath, err := resolveWorkspacePath(absWorkspace, targetPath)
+		if err != nil {
+			return nil, err
+		}
+		f, err := root.Open(relPath)
+		if err != nil {
+			return nil, fmt.Errorf("open %s: %w", relPath, err)
+		}
+		info, statErr := f.Stat()
+		data, readErr := io.ReadAll(f)
+		_ = f.Close()
+		if statErr != nil {
+			return nil, fmt.Errorf("stat %s: %w", relPath, statErr)
+		}
+		if readErr != nil {
+			return nil, fmt.Errorf("read %s: %w", relPath, readErr)
+		}
+		updated, err := applyTextEdits(string(data), edits)
+		if err != nil {
+			return nil, fmt.Errorf("apply edits to %s: %w", relPath, err)
+		}
+		mode := info.Mode().Perm()
+		if mode == 0 {
+			mode = 0o644
+		}
+		plans = append(plans, plannedWrite{
+			relPath: relPath,
+			mode:    mode,
+			content: []byte(updated),
+		})
+	}
+
+	modified := make([]string, 0, len(plans))
+	for _, p := range plans {
+		dir := filepath.Dir(p.relPath)
+		base := filepath.Base(p.relPath)
+		tmpName := fmt.Sprintf(".%s.buddy-rename-%d.tmp", base, os.Getpid())
+		tmpRel := tmpName
+		if dir != "." && dir != "" {
+			tmpRel = filepath.Join(dir, tmpName)
+		}
+		tf, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, p.mode)
+		if err != nil {
+			return modified, fmt.Errorf("create temp file for %s: %w", p.relPath, err)
+		}
+		if _, err := tf.Write(p.content); err != nil {
+			_ = tf.Close()
+			_ = root.Remove(tmpRel)
+			return modified, fmt.Errorf("write temp file for %s: %w", p.relPath, err)
+		}
+		if err := tf.Sync(); err != nil {
+			_ = tf.Close()
+			_ = root.Remove(tmpRel)
+			return modified, fmt.Errorf("sync temp file for %s: %w", p.relPath, err)
+		}
+		if err := tf.Close(); err != nil {
+			_ = root.Remove(tmpRel)
+			return modified, fmt.Errorf("close temp file for %s: %w", p.relPath, err)
+		}
+		if err := root.Rename(tmpRel, p.relPath); err != nil {
+			_ = root.Remove(tmpRel)
+			return modified, fmt.Errorf("atomic rename for %s: %w", p.relPath, err)
+		}
+		modified = append(modified, filepath.ToSlash(p.relPath))
+	}
+	return modified, nil
+}
+
+func applyTextEdits(content string, edits []TextEdit) (string, error) {
+	// Precompute line start byte offsets (handling both \n and \r\n).
+	lineStarts := []int{0}
+	for i := 0; i < len(content); i++ {
+		if content[i] == '\n' {
+			lineStarts = append(lineStarts, i+1)
+		}
+	}
+	posToOffset := func(pos Position) (int, error) {
+		if pos.Line < 0 || pos.Line >= len(lineStarts) {
+			if pos.Line == len(lineStarts) && pos.Character == 0 {
+				return len(content), nil
+			}
+			return 0, fmt.Errorf("position line %d out of range (0..%d)", pos.Line, len(lineStarts)-1)
+		}
+		start := lineStarts[pos.Line]
+		end := len(content)
+		if pos.Line+1 < len(lineStarts) {
+			end = lineStarts[pos.Line+1]
+		}
+		line := content[start:end]
+		if pos.Character < 0 {
+			return 0, fmt.Errorf("position character %d out of range", pos.Character)
+		}
+		if pos.Character > len(line) {
+			return 0, fmt.Errorf("position %d:%d out of line bounds (%d)", pos.Line, pos.Character, len(line))
+		}
+		return start + pos.Character, nil
+	}
+
+	type byteEdit struct {
+		start   int
+		end     int
+		newText string
+	}
+	resolved := make([]byteEdit, len(edits))
+	for i, e := range edits {
+		s, err := posToOffset(e.Range.Start)
+		if err != nil {
+			return "", err
+		}
+		en, err := posToOffset(e.Range.End)
+		if err != nil {
+			return "", err
+		}
+		if en < s {
+			return "", fmt.Errorf("edit range inverted: %d..%d", s, en)
+		}
+		resolved[i] = byteEdit{start: s, end: en, newText: e.NewText}
+	}
+
+	sort.Slice(resolved, func(i, j int) bool {
+		if resolved[i].start != resolved[j].start {
+			return resolved[i].start > resolved[j].start
+		}
+		return resolved[i].end > resolved[j].end
+	})
+
+	out := content
+	for i := 0; i < len(resolved); i++ {
+		e := resolved[i]
+		if i > 0 && e.end > resolved[i-1].start {
+			return "", fmt.Errorf("overlapping text edits detected")
+		}
+		out = out[:e.start] + e.newText + out[e.end:]
+	}
+	return out, nil
 }
 
 // CodeActionsTool lists available code actions (fixes, refactors) via textDocument/codeAction.

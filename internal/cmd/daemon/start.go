@@ -136,6 +136,29 @@ func newCmdStart(f *cmdutil.Factory) *cobra.Command {
 			sessionMgr := daemon.NewSessionManager(engineFactory)
 			sessionMgr.SetStorePool(storePool)
 			sessionMgr.SetWorkspaceCatalog(workspaceCatalog)
+			if userHome != "" {
+				wd := ""
+				if f.WorkDir != nil {
+					wd, _ = f.WorkDir()
+				}
+				if wd == "" {
+					wd, _ = os.Getwd()
+				}
+				cfgLoader := f.MCPConfigLoader
+				if cfgLoader == nil {
+					cfgLoader = core.LoadConfig
+				}
+				if mcpCfg, mcpErr := cfgLoader(wd, userHome); mcpErr == nil && mcpCfg != nil && len(mcpCfg.MCPServers) > 0 {
+					var mcpMgr *core.ClientManager
+					if f.NewClientManager != nil {
+						mcpMgr = f.NewClientManager(mcpCfg)
+					} else {
+						mcpMgr = core.NewClientManager(mcpCfg)
+					}
+					_ = mcpMgr.StartAll(c.Context())
+					sessionMgr.SetMCPManager(mcpMgr)
+				}
+			}
 			server := daemon.NewServer(sockMgr, sessionMgr)
 			if home, homeErr := f.UserHome(); homeErr == nil && home != "" {
 				if sched, schedErr := cron.NewScheduler(filepath.Join(home, ".buddy", "cron.json")); schedErr == nil {

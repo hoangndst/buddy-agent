@@ -373,8 +373,21 @@ func (sm *SessionManager) MCPReconnect(ctx context.Context, params protocol.MCPR
 	if err != nil {
 		return nil, fmt.Errorf("load MCP config: %w", err)
 	}
+	if cfg.ProjectUntrusted {
+		return nil, fmt.Errorf("project MCP config in %s is untrusted; approve it before reconnecting", ws)
+	}
+	if len(cfg.MCPServers) == 0 {
+		sm.SetMCPManager(nil)
+		return &protocol.MCPReconnectResult{
+			Servers: []protocol.MCPServerStatus{},
+		}, nil
+	}
 	newMgr := mcp.NewClientManager(cfg)
 	errMap := newMgr.StartAll(ctx)
+	if err := ctx.Err(); err != nil {
+		_ = newMgr.Close()
+		return nil, err
+	}
 	sm.SetMCPManager(newMgr)
 	var errStrings map[string]string
 	if len(errMap) > 0 {

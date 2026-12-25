@@ -157,13 +157,44 @@ func TestLSPExtraTools(t *testing.T) {
 		t.Fatal("lsp_workspace_diagnostics must be ReadOnly and WorkspaceConfined")
 	}
 
-	// 1. Rename
+	// 1. Rename preview (default apply=false leaves file unchanged)
 	renOut, err := renameTool.Execute(context.Background(), json.RawMessage(`{"file":"main.go","line":2,"character":6,"new_name":"bar"}`))
 	if err != nil {
 		t.Fatalf("lsp_rename failed: %v", err)
 	}
-	if !strings.Contains(renOut, `"new_name": "bar"`) || !strings.Contains(renOut, `"file": "main.go"`) {
+	if !strings.Contains(renOut, `"new_name": "bar"`) || !strings.Contains(renOut, `"file": "main.go"`) || !strings.Contains(renOut, `"applied": false`) {
 		t.Fatalf("unexpected lsp_rename output:\n%s", renOut)
+	}
+	beforeApply, err := os.ReadFile(goFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(beforeApply), "func foo()") {
+		t.Fatalf("expected preview mode to leave file unchanged, got:\n%s", string(beforeApply))
+	}
+
+	// 1b. Rename apply=true atomically writes edits inside workspace
+	applyOut, err := renameTool.Execute(context.Background(), json.RawMessage(`{"file":"main.go","line":2,"character":6,"new_name":"bar","apply":true}`))
+	if err != nil {
+		t.Fatalf("lsp_rename apply=true failed: %v", err)
+	}
+	if !strings.Contains(applyOut, `"applied": true`) || !strings.Contains(applyOut, `"files_modified"`) {
+		t.Fatalf("unexpected lsp_rename apply output:\n%s", applyOut)
+	}
+	afterApply, err := os.ReadFile(goFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(afterApply), "func bar()") {
+		t.Fatalf("expected apply=true to rename foo->bar, got:\n%s", string(afterApply))
+	}
+
+	// 1c. applyWorkspaceEdits rejects paths outside workspace
+	outsideURI := FilePathToURI(filepath.Join(t.TempDir(), "escape.go"))
+	if _, err := applyWorkspaceEdits(ws, map[string][]TextEdit{
+		outsideURI: {{Range: Range{}, NewText: "hacked"}},
+	}); err == nil {
+		t.Fatal("expected applyWorkspaceEdits to reject path outside workspace")
 	}
 
 	// 2. Code actions

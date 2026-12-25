@@ -158,3 +158,54 @@ func TestRootCmd_PrintFromStdin(t *testing.T) {
 		t.Fatalf("unexpected headless result: %+v", res)
 	}
 }
+
+func TestRunHeadlessStream_MultiTurnAndToolArgDelta(t *testing.T) {
+	var out bytes.Buffer
+	ws := t.TempDir()
+	home := t.TempDir()
+	f := &cmdutil.Factory{
+		IOStreams: &cmdutil.IOStreams{
+			In:     strings.NewReader(""),
+			Out:    &out,
+			ErrOut: &bytes.Buffer{},
+		},
+		ConfigLoader: func() (*config.Config, error) {
+			return &config.Config{
+				Model:        "test-model",
+				MaxSteps:     3,
+				WorkspaceDir: ws,
+			}, nil
+		},
+		WorkDir:  func() (string, error) { return ws, nil },
+		UserHome: func() (string, error) { return home, nil },
+		NewModelProvider: func(_ *config.Config, _ *openai.Client) provider.ModelProvider {
+			return &headlessTestProvider{text: "reply"}
+		},
+	}
+
+	stdin := strings.NewReader("{\"prompt\":\"turn one\"}\n\n{\"prompt\":\"turn two\"}\n")
+	if err := RunHeadlessStream(t.Context(), f, stdin, outputFormatStreamJSON); err != nil {
+		t.Fatalf("RunHeadlessStream: %v", err)
+	}
+
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) < 3 {
+		t.Fatalf("expected init + 2 result lines, got %d: %s", len(lines), out.String())
+	}
+	var results []map[string]any
+	for _, ln := range lines {
+		var evt map[string]any
+		if err := json.Unmarshal([]byte(ln), &evt); err != nil {
+			t.Fatalf("decode event %q: %v", ln, err)
+		}
+		if evt["type"] == "result" {
+			results = append(results, evt)
+		}
+	}
+	if len(results) != 2 {
+		t.Fatalf("expected 2 result events, got %d (%s)", len(results), out.String())
+	}
+	if results[0]["session_id"] != results[1]["session_id"] {
+		t.Fatalf("expected shared session_id across turns, got %v vs %v", results[0]["session_id"], results[1]["session_id"])
+	}
+}
