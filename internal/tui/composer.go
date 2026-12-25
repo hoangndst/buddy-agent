@@ -2,7 +2,9 @@ package tui
 
 import (
 	"math"
+	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"charm.land/bubbles/v2/key"
 	"charm.land/bubbles/v2/textarea"
@@ -225,7 +227,11 @@ func (c *Composer) AcceptCompletion(enter bool) bool {
 		return false
 	}
 	if c.completionKind == "file" {
-		c.replaceCompletion(c.fileMatches[c.completionCursor])
+		match := c.fileMatches[c.completionCursor]
+		if isImageCompletionFile(match) {
+			match = "@" + match
+		}
+		c.replaceCompletion(match)
 		c.ClearCompletion()
 		return true
 	}
@@ -280,10 +286,30 @@ func (c *Composer) CompletionView(rows int) []string {
 	})
 }
 
+func isImageCompletionFile(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".png", ".jpg", ".jpeg", ".webp", ".gif":
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *Composer) replaceCompletion(value string) {
 	text := c.Editor.Value()
 	if c.completionStart <= c.completionEnd && c.completionEnd <= len(text) {
-		c.Editor.SetValue(text[:c.completionStart] + value + text[c.completionEnd:])
-		c.Editor.CursorEnd()
+		newText := text[:c.completionStart] + value + text[c.completionEnd:]
+		cursorByte := c.completionStart + len(value)
+		prefix := newText[:cursorByte]
+		targetLine := strings.Count(prefix, "\n")
+		lineStart := strings.LastIndexByte(prefix, '\n') + 1
+		targetCol := utf8.RuneCountInString(prefix[lineStart:])
+
+		c.Editor.SetValue(newText)
+		c.Editor.MoveToBegin()
+		for i := 0; i < len(newText)+1 && c.Editor.Line() < targetLine; i++ {
+			c.Editor.CursorDown()
+		}
+		c.Editor.SetCursorColumn(targetCol)
 	}
 }

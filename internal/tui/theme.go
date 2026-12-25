@@ -16,6 +16,8 @@ type colorPair struct {
 	dark  string
 }
 
+func (p colorPair) Color() color.Color { return pairColor(p) }
+
 // ThemePreset defines a complete named color skin with light and dark terminal values.
 type ThemePreset struct {
 	Name          string
@@ -39,6 +41,7 @@ type ThemePreset struct {
 	DiffAdd       colorPair
 	DiffDel       colorPair
 	DiffHunk      colorPair
+	Code          colorPair
 }
 
 var themeOrder = []string{"buddy", "tokyo-night", "catppuccin", "gruvbox", "mono"}
@@ -66,6 +69,7 @@ var themePresets = map[string]ThemePreset{
 		DiffAdd:       colorPair{"#23744D", "#78C79D"},
 		DiffDel:       colorPair{"#B42336", "#FF8088"},
 		DiffHunk:      colorPair{"#0E7490", "#67E8F9"},
+		Code:          colorPair{"#226639", "#9BDCA5"},
 	},
 	"tokyo-night": {
 		Name:          "tokyo-night",
@@ -89,6 +93,7 @@ var themePresets = map[string]ThemePreset{
 		DiffAdd:       colorPair{"#387068", "#9ECE6A"},
 		DiffDel:       colorPair{"#C64343", "#F7768E"},
 		DiffHunk:      colorPair{"#007197", "#7DCFFF"},
+		Code:          colorPair{"#587539", "#9ECE6A"},
 	},
 	"catppuccin": {
 		Name:          "catppuccin",
@@ -112,6 +117,7 @@ var themePresets = map[string]ThemePreset{
 		DiffAdd:       colorPair{"#40A02B", "#A6E3A1"},
 		DiffDel:       colorPair{"#D20F39", "#F38BA8"},
 		DiffHunk:      colorPair{"#04A5E5", "#89DCEB"},
+		Code:          colorPair{"#40A02B", "#A6E3A1"},
 	},
 	"gruvbox": {
 		Name:          "gruvbox",
@@ -135,6 +141,7 @@ var themePresets = map[string]ThemePreset{
 		DiffAdd:       colorPair{"#79740E", "#B8BB26"},
 		DiffDel:       colorPair{"#9D0006", "#FB4934"},
 		DiffHunk:      colorPair{"#076678", "#83A598"},
+		Code:          colorPair{"#79740E", "#B8BB26"},
 	},
 	"mono": {
 		Name:          "mono",
@@ -158,6 +165,7 @@ var themePresets = map[string]ThemePreset{
 		DiffAdd:       colorPair{"#111111", "#FFFFFF"},
 		DiffDel:       colorPair{"#555555", "#AAAAAA"},
 		DiffHunk:      colorPair{"#333333", "#CCCCCC"},
+		Code:          colorPair{"#222222", "#DDDDDD"},
 	},
 }
 

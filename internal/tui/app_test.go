@@ -199,8 +199,46 @@ func TestModelSanitizesActivityToolAndPathBeforeFormatting(t *testing.T) {
 	completed := *activity
 	completed.ExitCode = new(int)
 	updateEvent(m, Event{Kind: EventActivityCompleted, TurnID: "turn", Activity: &completed})
-	if got := StripHyperlinks(m.Transcript.Blocks[1].Header); got != "Done bash" {
+	if got := StripHyperlinks(m.Transcript.Blocks[1].Header); got != "Done bash safe.go:9" {
 		t.Fatalf("completed tool header was not sanitized: %q", got)
+	}
+	if !strings.Contains(m.Transcript.Blocks[1].Header, "file:///work/safe.go#L9") {
+		t.Fatalf("completed tool header lost its hyperlink: %q", m.Transcript.Blocks[1].Header)
+	}
+}
+
+func TestCtrlEAndEndRespectComposerText(t *testing.T) {
+	m := NewModel(Header{})
+	m.HasQueuedPrompts = true
+	m.Transcript.ScrollOffset = 5
+	m.Composer.SetValue("draft text", 80, 24)
+	m.Composer.Editor.MoveToBegin()
+
+	// Ctrl+E with text moves cursor to end-of-line instead of opening queued picker.
+	_, cmd := m.Update(tea.KeyPressMsg{Code: 'e', Mod: tea.ModCtrl})
+	if cmd != nil {
+		if msg, ok := cmd().(ActionMsg); ok && msg.Action.Kind == ActionOpenQueuedPicker {
+			t.Fatal("ctrl+e opened queued picker while composer had text")
+		}
+	}
+	// Alt+Q always opens queued picker even when composer has text.
+	_, cmd = m.Update(tea.KeyPressMsg{Code: 'q', Mod: tea.ModAlt})
+	if cmd == nil {
+		t.Fatal("alt+q did not emit ActionOpenQueuedPicker")
+	}
+	if msg, ok := cmd().(ActionMsg); !ok || msg.Action.Kind != ActionOpenQueuedPicker {
+		t.Fatalf("alt+q emitted %#v, want ActionOpenQueuedPicker", cmd())
+	}
+	// End with text does not hijack transcript scroll offset.
+	_, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnd})
+	if m.Transcript.ScrollOffset != 5 {
+		t.Fatalf("end hijacked transcript scroll while composer had text: offset=%d", m.Transcript.ScrollOffset)
+	}
+	// End with empty composer scrolls transcript to bottom.
+	m.Composer.Reset(80, 24)
+	_, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnd})
+	if m.Transcript.ScrollOffset != 0 {
+		t.Fatalf("end with empty composer did not scroll to bottom: offset=%d", m.Transcript.ScrollOffset)
 	}
 }
 

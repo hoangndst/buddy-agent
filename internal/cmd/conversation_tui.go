@@ -52,7 +52,6 @@ type conversationTUI struct {
 	databasePath            string
 	standalone              bool
 	state                   string
-	startedAt               time.Time
 	workerEpoch             string
 	lastSequence            uint64
 	ui                      *tui.Model
@@ -304,10 +303,19 @@ type gitBranchMsg struct {
 	branch    string
 }
 
-var (
-	uiUserStyle  = lipgloss.NewStyle().Bold(true).Foreground(tui.ThemeColor("#27609B", "#78B9EF"))
-	uiBuddyStyle = lipgloss.NewStyle().Bold(true).Foreground(tui.ThemeColor("#A94721", "#EFA276"))
-)
+func uiUserStyle() lipgloss.Style {
+	if p, ok := tui.ThemePresetByName(tui.ActiveTheme()); ok {
+		return lipgloss.NewStyle().Bold(true).Foreground(p.Info.Color())
+	}
+	return lipgloss.NewStyle().Bold(true).Foreground(tui.ThemeColor("#27609B", "#78B9EF"))
+}
+
+func uiBuddyStyle() lipgloss.Style {
+	if p, ok := tui.ThemePresetByName(tui.ActiveTheme()); ok {
+		return lipgloss.NewStyle().Bold(true).Foreground(p.Accent.Color())
+	}
+	return lipgloss.NewStyle().Bold(true).Foreground(tui.ThemeColor("#A94721", "#EFA276"))
+}
 
 func runConversationTUI(ctx context.Context, f *cmdutil.Factory, socketPath string, continueLatest, standalone bool) error {
 	params, workspace, err := buildConversationStartParams(f)
@@ -491,10 +499,10 @@ func runConversationLines(ctx context.Context, f *cmdutil.Factory, socketPath st
 		if syncResult, syncErr := readConversationSnapshot(cl, conversationID); syncErr == nil {
 			for _, entry := range syncResult.Transcript {
 				if entry.Role == "user" {
-					_, _ = fmt.Fprintf(f.IOStreams.Out, "\n%s\n", uiUserStyle.Render("You: ")+entry.Content)
+					_, _ = fmt.Fprintf(f.IOStreams.Out, "\n%s\n", uiUserStyle().Render("You: ")+entry.Content)
 				}
 				if entry.Role == "assistant" {
-					_, _ = fmt.Fprintf(f.IOStreams.Out, "\n%s\n", uiBuddyStyle.Render("Buddy: ")+entry.Content)
+					_, _ = fmt.Fprintf(f.IOStreams.Out, "\n%s\n", uiBuddyStyle().Render("Buddy: ")+entry.Content)
 				}
 			}
 		}
@@ -1907,15 +1915,9 @@ func (m *conversationTUI) handlePromptInput(input string) tea.Cmd {
 		return tui.EmitAction(tui.Action{Kind: tui.ActionInterruptTurn})
 	}
 	if text == "/copy" {
-		var full strings.Builder
-		for _, block := range m.ui.Transcript.Blocks {
-			if full.Len() > 0 {
-				full.WriteString("\n\n")
-			}
-			full.WriteString(block.Body)
-		}
+		formatted := formatTranscriptMarkdown(m.ui.Transcript.Blocks)
 		m.appendBlock(TranscriptBlock{ID: newConversationID("block"), Kind: BlockSystemStatus, Role: "system", Body: "Requested clipboard copy of full transcript.", CreatedAt: time.Now()})
-		return tea.SetClipboard(full.String())
+		return tea.SetClipboard(formatted)
 	}
 	if text == "/copy-last" {
 		return m.copyLatestResponse()
@@ -1938,6 +1940,7 @@ func (m *conversationTUI) handlePromptInput(input string) tea.Cmd {
 		}
 		m.ui.Transcript.Replace(retained)
 		m.ui.Transcript.ScrollOffset = 0
+		m.ui.Todos = nil
 		return nil
 	}
 	if strings.HasPrefix(text, "/steer ") {
@@ -2039,6 +2042,65 @@ func openExternalLink(raw string) tea.Cmd {
 		((scheme == "http" || scheme == "https") && parsed.Hostname() == "") ||
 		(scheme == "file" && parsed.Host != "" && parsed.Host != "localhost") {
 		return func() tea.Msg { return linkOpenedMsg{url: raw, err: fmt.Errorf("unsupported link")} }
+	}
+	if scheme == "file" {
+		editor := strings.TrimSpace(os.Getenv("VISUAL"))
+		if editor == "" {
+			editor = strings.TrimSpace(os.Getenv("EDITOR"))
+		}
+		if editor != "" {
+			line := 0
+			if strings.HasPrefix(parsed.Fragment, "L") {
+				if n, parseErr := strconv.Atoi(strings.TrimPrefix(parsed.Fragment, "L")); parseErr == nil && n > 0 {
+					line = n
+				}
+			}
+			parts := strings.Fields(editor)
+			bin := parts[0]
+			baseArgs := parts[1:]
+			base := strings.ToLower(filepath.Base(bin))
+			filePath := parsed.Path
+			switch base {
+			case "code", "code-insiders", "cursor", "windsurf":
+				target := filePath
+				if line > 0 {
+					target = fmt.Sprintf("%s:%d", filePath, line)
+				}
+				args := append(baseArgs, "-g", target)
+				return func() tea.Msg {
+					cmd := exec.Command(bin, args...)
+					if err := cmd.Start(); err != nil {
+						return linkOpenedMsg{url: raw, err: err}
+					}
+					go func() { _ = cmd.Wait() }()
+					return linkOpenedMsg{url: raw}
+				}
+			case "zed", "subl":
+				target := filePath
+				if line > 0 {
+					target = fmt.Sprintf("%s:%d", filePath, line)
+				}
+				args := append(baseArgs, target)
+				return func() tea.Msg {
+					cmd := exec.Command(bin, args...)
+					if err := cmd.Start(); err != nil {
+						return linkOpenedMsg{url: raw, err: err}
+					}
+					go func() { _ = cmd.Wait() }()
+					return linkOpenedMsg{url: raw}
+				}
+			default:
+				args := append([]string(nil), baseArgs...)
+				if line > 0 {
+					args = append(args, fmt.Sprintf("+%d", line))
+				}
+				args = append(args, filePath)
+				cmd := exec.Command(bin, args...)
+				return tea.ExecProcess(cmd, func(err error) tea.Msg {
+					return linkOpenedMsg{url: raw, err: err}
+				})
+			}
+		}
 	}
 	var command string
 	var args []string
@@ -2733,10 +2795,12 @@ func (m *conversationTUI) loadSync(result *protocol.ConversationSyncResult) {
 		}
 	} else {
 		m.ui.SelectedActivity = ""
+		m.ui.Todos = nil
 		m.inspectionGeneration++
 		m.outputPageStarts, m.outputPageIndex, m.outputLoading = nil, 0, false
 		_, _ = m.ui.Update(tui.Event{Kind: tui.EventInspectionClosed})
 	}
+	convChanged := m.conversation != "" && m.conversation != result.ConversationID
 	m.conversation, m.state = result.ConversationID, result.State
 	m.workerEpoch = result.WorkerEpoch
 	if result.ExecutionBlocked != "" {
@@ -2752,7 +2816,9 @@ func (m *conversationTUI) loadSync(result *protocol.ConversationSyncResult) {
 	m.queuedPromptOrder = nil
 	m.queuedPromptStatuses = make(map[string]string)
 	m.outputIncomplete = result.OutputIncomplete
-	m.noticeText = ""
+	if convChanged || m.copyNoticeUntil.IsZero() || !time.Now().Before(m.copyNoticeUntil) {
+		m.noticeText = ""
+	}
 	// Replace the canonical blocks together so recovery keeps the reading offset.
 	usedActivitySteps := make(map[string]bool)
 	for _, entry := range result.Transcript {
@@ -2974,7 +3040,8 @@ func (m *conversationTUI) viewportOverhead() int {
 	if !emergency {
 		footerHeight = 1
 	}
-	if (m.state == "running" || m.startPending) && width >= 10 && height >= 3 {
+	hasStatus := m.state == "running" || m.startPending || m.state == "awaiting_approval" || m.state == "restoring" || m.state == "failed" || m.state == "completed" || m.errorText != ""
+	if hasStatus && width >= 10 && height >= 3 {
 		footerHeight += 2
 	}
 	overhead := footerHeight
@@ -2986,6 +3053,13 @@ func (m *conversationTUI) viewportOverhead() int {
 		return lipgloss.Height(m.ui.ApprovalView(modalHeight))
 	}
 	overhead += composerHeight
+	if len(m.ui.Todos) > 0 && !emergency && height >= 5 && width >= 20 {
+		todoRows := 1 + min(len(m.ui.Todos), 4)
+		if len(m.ui.Todos) > 4 {
+			todoRows++
+		}
+		overhead += todoRows
+	}
 	if m.noticeText != "" {
 		overhead++
 	}

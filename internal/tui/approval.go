@@ -30,6 +30,8 @@ const (
 	ApprovalAllowOnce ApprovalDecision = iota
 	// ApprovalAllowSession approves eligible invocations for the session.
 	ApprovalAllowSession
+	// ApprovalAllowWorkspace persists an allow rule for the workspace.
+	ApprovalAllowWorkspace
 	// ApprovalDeny rejects the pending tool invocation.
 	ApprovalDeny
 )
@@ -190,7 +192,7 @@ func approvalChoices(request ApprovalRequest) []approvalOption {
 			keys:           "5",
 			label:          "Always allow '" + pat + "'",
 			detail:         "Save rule to .buddy/permissions.local.json",
-			decision:       ApprovalAllowSession,
+			decision:       ApprovalAllowWorkspace,
 			commandPattern: pat,
 			saveLocalRule:  true,
 		})
@@ -217,7 +219,7 @@ func (m *ApprovalModal) ActionRow(request ApprovalRequest, width int) string {
 	if width <= 0 {
 		return ""
 	}
-	return lipgloss.NewStyle().Foreground(lipgloss.Color("#D6A23D")).Render(ansi.Truncate("Resize terminal to decide", width, "…"))
+	return lipgloss.NewStyle().Foreground(pairColor(currentTheme().ToolRunning)).Render(ansi.Truncate("Resize terminal to decide", width, "…"))
 }
 
 // View renders the approval card within the given terminal rectangle.
@@ -232,7 +234,8 @@ func (m *ApprovalModal) View(request ApprovalRequest, width, height int) string 
 		}
 		return ansi.Truncate(approvalPreview(request), width, "…") + "\n" + resizeActions(width)
 	}
-	panel := lipgloss.NewStyle().Foreground(ThemeColor("#33251E", "#E8DCD2")).Width(width)
+	t := currentTheme()
+	panel := lipgloss.NewStyle().Foreground(pairColor(t.Text)).Width(width)
 	title := "Allow " + safeLine(request.Tool) + "?"
 	if request.Tool == "bash" {
 		title = "Would you like to run this command?"
@@ -308,7 +311,9 @@ func (m *ApprovalModal) View(request ApprovalRequest, width, height int) string 
 		label := choice.label
 		detail := choice.detail
 		if width < 24+lipgloss.Width(detail) {
-			if choice.decision == ApprovalAllowSession {
+			if choice.decision == ApprovalAllowWorkspace {
+				label = "Always allow"
+			} else if choice.decision == ApprovalAllowSession {
 				label = "Any path (sess)"
 				if request.Tool == "bash" {
 					label = "Same cmd (sess)"
@@ -324,7 +329,7 @@ func (m *ApprovalModal) View(request ApprovalRequest, width, height int) string 
 			pad := max(2, 24-lipgloss.Width(line))
 			line += strings.Repeat(" ", pad)
 			if i != m.selected {
-				detail = chatStyle.Foreground(ThemeColor("#505762", "#B1B5BD")).Render(detail)
+				detail = chatStyle.Foreground(pairColor(t.Muted)).Render(detail)
 			}
 			line += detail
 		}
@@ -370,12 +375,19 @@ func (m *ApprovalModal) editSurfaceVisible() bool {
 	return m.width >= 20 && modalHeight >= 6
 }
 
+func hasWorkspaceApprovalOption(request ApprovalRequest) bool {
+	return request.AllowSession && request.Tool == "bash" && strings.TrimSpace(request.SuggestedPattern) != ""
+}
+
 func fullApprovalActions(request ApprovalRequest) string {
 	actions := []string{"1 Allow once"}
 	if request.AllowSession {
 		actions = append(actions, "2 Allow session")
 	}
 	actions = append(actions, "3 Deny", "4 Edit")
+	if hasWorkspaceApprovalOption(request) {
+		actions = append(actions, "5 Always allow")
+	}
 	return strings.Join(actions, "  ")
 }
 
@@ -385,6 +397,9 @@ func compactApprovalActions(request ApprovalRequest) string {
 		actions = append(actions, "2")
 	}
 	actions = append(actions, "3", "4")
+	if hasWorkspaceApprovalOption(request) {
+		actions = append(actions, "5")
+	}
 	return strings.Join(actions, " ")
 }
 

@@ -56,7 +56,7 @@ func RenderFooter(f Footer) []string {
 	}
 	if f.Queued+f.Steering > 0 {
 		queueStatus := fmt.Sprintf("%d queued · %d steering", f.Queued, f.Steering)
-		queueStatus += " · Ctrl+E view pending"
+		queueStatus += " · Alt+Q view pending"
 		rows = append(rows, mutedStyle.Render(queueStatus))
 	}
 	if len(f.Todos) > 0 && !f.Emergency && f.Height >= 5 && f.Width >= 20 {
@@ -242,9 +242,13 @@ func renderCompactTodos(items []TodoItem, width int) []string {
 
 // renderShimmer adds a small moving highlight to the active status label.
 func renderShimmer(text string, phase int) string {
-	shades := []lipgloss.Style{}
-	for _, pair := range [][2]string{{"#111827", "#FFFFFF"}, {"#253247", "#E4EBF5"}, {"#404E61", "#C7D3E4"}, {"#58677A", "#AAB9CE"}, {"#707C8B", "#8996A8"}} {
-		shades = append(shades, lipgloss.NewStyle().Bold(true).Foreground(ThemeColor(pair[0], pair[1])))
+	t := currentTheme()
+	shades := []lipgloss.Style{
+		lipgloss.NewStyle().Bold(true).Foreground(pairColor(t.Accent)),
+		lipgloss.NewStyle().Bold(true).Foreground(pairColor(t.Text)),
+		lipgloss.NewStyle().Bold(true).Foreground(pairColor(t.Placeholder)),
+		lipgloss.NewStyle().Bold(true).Foreground(pairColor(t.Muted)),
+		lipgloss.NewStyle().Bold(true).Foreground(pairColor(t.Thought)),
 	}
 	runes := []rune(text)
 	center := float64(phase%32)*float64(len(runes)+8)/32 - 4

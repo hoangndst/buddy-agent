@@ -26,6 +26,7 @@ type Model struct {
 	State         string
 
 	deltaBuffer            strings.Builder
+	reasoningDeltaBuffer   strings.Builder
 	tickerActive           bool
 	activeBlockID          string
 	activeReasoningBlockID string
@@ -56,7 +57,9 @@ func (m *Model) ActiveBlockID() string { return m.activeBlockID }
 func (m *Model) TickerActive() bool { return m.tickerActive }
 
 // HasBufferedDelta reports whether unflushed stream text is pending.
-func (m *Model) HasBufferedDelta() bool { return m.deltaBuffer.Len() > 0 }
+func (m *Model) HasBufferedDelta() bool {
+	return m.deltaBuffer.Len() > 0 || m.reasoningDeltaBuffer.Len() > 0
+}
 
 // ClearActiveBlock forgets the current streaming block.
 func (m *Model) ClearActiveBlock() { m.activeBlockID = "" }
@@ -64,6 +67,7 @@ func (m *Model) ClearActiveBlock() { m.activeBlockID = "" }
 // ResetStreaming drops transient text and closes the active streaming block.
 func (m *Model) ResetStreaming() {
 	m.deltaBuffer.Reset()
+	m.reasoningDeltaBuffer.Reset()
 	m.streamingText = ""
 	m.finishStreaming()
 }
@@ -137,7 +141,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.HasInspection() {
 			return m.updateInspectionKey(msg)
 		}
-		if msg.String() == "ctrl+e" && m.HasQueuedPrompts {
+		if (msg.String() == "alt+q" || (msg.String() == "ctrl+e" && m.Composer.Editor.Value() == "")) && m.HasQueuedPrompts {
 			return m, EmitAction(Action{Kind: ActionOpenQueuedPicker})
 		}
 		if msg.String() == "ctrl+g" {
@@ -174,6 +178,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.Transcript.ScrollOffset += max(1, m.Height/2)
 			case "pgdown":
 				m.Transcript.ScrollOffset = max(0, m.Transcript.ScrollOffset-max(1, m.Height/2))
+			case "end":
+				m.Transcript.ScrollOffset = 0
 			}
 			return m, nil
 		}
@@ -237,8 +243,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.Transcript.ScrollOffset = max(0, m.Transcript.ScrollOffset-max(1, m.Height/2))
 			return m, nil
 		case "end":
-			m.Transcript.ScrollOffset = 0
-			return m, nil
+			if m.Composer.Editor.Value() == "" {
+				m.Transcript.ScrollOffset = 0
+				return m, nil
+			}
 		case "enter":
 			prompt := strings.TrimSpace(m.Composer.Editor.Value())
 			if prompt == "" {
@@ -689,30 +697,27 @@ func (m *Model) reduce(event Event) tea.Cmd {
 		if event.Text == "" {
 			return nil
 		}
-		if m.activeReasoningBlockID != "" {
-			if idx := m.Transcript.Index(m.activeReasoningBlockID); idx >= 0 {
-				m.Transcript.Update(idx, func(block *TranscriptBlock) {
-					block.Body += event.Text
-					block.Streaming = true
-				}, m.Width)
-				return nil
+		m.reasoningDeltaBuffer.WriteString(event.Text)
+		if m.activeReasoningBlockID == "" {
+			block := TranscriptBlock{
+				ID:        m.newBlockID(),
+				TurnID:    event.TurnID,
+				Kind:      BlockAssistantMessage,
+				Role:      "reasoning",
+				Header:    "Thinking…",
+				Streaming: true,
+				Collapsed: true,
+				CreatedAt: at,
 			}
-			m.activeReasoningBlockID = ""
+			m.Transcript.Append(block, m.Width)
+			m.activeReasoningBlockID = block.ID
 		}
-		block := TranscriptBlock{
-			ID:        m.newBlockID(),
-			TurnID:    event.TurnID,
-			Kind:      BlockAssistantMessage,
-			Role:      "reasoning",
-			Header:    "Thinking…",
-			Body:      event.Text,
-			Streaming: true,
-			Collapsed: true,
-			CreatedAt: at,
+		if !m.tickerActive {
+			m.tickerActive = true
+			return tea.Tick(33*time.Millisecond, func(time.Time) tea.Msg { return FlushMsg{} })
 		}
-		m.Transcript.Append(block, m.Width)
-		m.activeReasoningBlockID = block.ID
 	case EventReasoning:
+		m.flushDelta()
 		if strings.TrimSpace(event.Text) == "" {
 			m.finishReasoningStreaming()
 			return nil
@@ -850,6 +855,7 @@ func (m *Model) reduce(event Event) tea.Cmd {
 		m.foldFinishedTurn(event.TurnID, at, false)
 	case EventFailure:
 		m.deltaBuffer.Reset()
+		m.reasoningDeltaBuffer.Reset()
 		m.streamingText = ""
 		m.finishStreaming()
 		m.foldFinishedTurn(event.TurnID, at, true)
@@ -882,6 +888,16 @@ func (m *Model) setApprovals(approvals []ApprovalRequest) {
 }
 
 func (m *Model) flushDelta() {
+	if m.reasoningDeltaBuffer.Len() > 0 {
+		text := m.reasoningDeltaBuffer.String()
+		m.reasoningDeltaBuffer.Reset()
+		if idx := m.Transcript.Index(m.activeReasoningBlockID); idx >= 0 {
+			m.Transcript.Update(idx, func(block *TranscriptBlock) {
+				block.Body += text
+				block.Streaming = true
+			}, m.Width)
+		}
+	}
 	if m.deltaBuffer.Len() == 0 {
 		return
 	}
@@ -894,6 +910,7 @@ func (m *Model) flushDelta() {
 }
 
 func (m *Model) finishReasoningStreaming() {
+	m.flushDelta()
 	if m.activeReasoningBlockID == "" {
 		return
 	}
@@ -955,6 +972,12 @@ func (m *Model) completeActivity(index int, output string, activity Activity) {
 		if activity.Summary == "" {
 			activity.Summary = started.Summary
 		}
+		if activity.Path == "" {
+			activity.Path = started.Path
+		}
+		if activity.Line == 0 {
+			activity.Line = started.Line
+		}
 	}
 	if activity.Step == 0 {
 		activity.Step = m.Transcript.Blocks[index].Step
@@ -966,7 +989,11 @@ func (m *Model) completeActivity(index int, output string, activity Activity) {
 			mark = "Failed"
 		}
 		if name != "" {
-			block.Header = mark + " " + name
+			header := mark + " " + name
+			if activity.Path != "" {
+				header += " " + FormatWorkspaceFileHyperlink(m.Metadata.Workspace, activity.Path, activity.Line)
+			}
+			block.Header = header
 		}
 	}, m.Width)
 }

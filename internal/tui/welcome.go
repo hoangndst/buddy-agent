@@ -124,18 +124,19 @@ func welcomeTitle(version string) string {
 }
 
 func runtimeStatus(status string) string {
+	t := currentTheme()
 	if status == "Needs attention" {
-		return lipgloss.NewStyle().Foreground(ThemeColor("#B42318", "#F28B82")).Render("● " + status)
+		return lipgloss.NewStyle().Foreground(pairColor(t.InspectionErr)).Render("● " + status)
 	}
-	return lipgloss.NewStyle().Foreground(ThemeColor("#387E61", "#78B99A")).Render("● " + status)
+	return lipgloss.NewStyle().Foreground(pairColor(t.ToolSucceeded)).Render("● " + status)
 }
 
 func accentStyle() lipgloss.Style {
-	return lipgloss.NewStyle().Bold(true).Foreground(ThemeColor("#A94721", "#EFA276"))
+	return lipgloss.NewStyle().Bold(true).Foreground(accentColor)
 }
 
 func accentRule(width int) string {
-	return lipgloss.NewStyle().Foreground(ThemeColor("#A94721", "#EFA276")).Render(strings.Repeat("─", max(1, width)))
+	return lipgloss.NewStyle().Foreground(accentColor).Render(strings.Repeat("─", max(1, width)))
 }
 
 func padPane(lines []string, width, height int) []string {

@@ -79,3 +79,29 @@ func TestNewlinesGrowBeforeScrolling(t *testing.T) {
 		}
 	}
 }
+
+func TestComposerImageCompletionKeepsAtPrefixAndMidPromptCursor(t *testing.T) {
+	workspace := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workspace, "diagram.png"), []byte("png"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c := NewComposer(nil)
+	c.SetValue("check @dia please", 80, 24)
+	c.Editor.MoveToBegin()
+	c.Editor.SetCursorColumn(len("check @dia"))
+	c.UpdateCompletion(workspace)
+	if c.CompletionKind() != "file" || len(c.CompletionFiles()) != 1 || c.CompletionFiles()[0] != "diagram.png" {
+		t.Fatalf("unexpected file completion: kind=%q files=%v", c.CompletionKind(), c.CompletionFiles())
+	}
+	if !c.AcceptCompletion(false) {
+		t.Fatal("expected completion to be accepted")
+	}
+	want := "check @diagram.png please"
+	if got := c.Editor.Value(); got != want {
+		t.Fatalf("value = %q, want %q", got, want)
+	}
+	wantCol := len("check @diagram.png")
+	if gotCol := c.Editor.Column(); gotCol != wantCol {
+		t.Fatalf("cursor column = %d, want %d", gotCol, wantCol)
+	}
+}

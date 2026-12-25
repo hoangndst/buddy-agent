@@ -1,10 +1,7 @@
 package tui
 
 import (
-	"fmt"
 	"strings"
-
-	"github.com/charmbracelet/x/ansi"
 )
 
 // PolicyView summarizes the selected policy and the runtime's advertised capabilities.
@@ -21,22 +18,6 @@ func (p PolicyView) scope() string {
 		return "workspace-write"
 	}
 	return p.Sandbox
-}
-
-func (p PolicyView) summary(width int) string {
-	if p.Sandbox == "" {
-		return ""
-	}
-	network := "off"
-	if p.Network == "enabled" {
-		network = "on"
-	}
-	scope := p.scope()
-	full := fmt.Sprintf("%s · approval %s · tool net %s · /status", scope, p.Approval, network)
-	if ansi.StringWidth(full) > width {
-		full = fmt.Sprintf("%s · %s · net %s", scope, p.Approval, network)
-	}
-	return ansi.Truncate(full, width, "…")
 }
 
 // Status is local display text. No RPC, tool execution or model request is needed.

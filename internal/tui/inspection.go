@@ -269,10 +269,10 @@ func inspectionText(s string) string {
 	}, strings.ReplaceAll(s, "\t", "    "))
 }
 func inspectionTitle(s string) string {
-	return lipgloss.NewStyle().Bold(true).Foreground(ThemeColor("#A94721", "#EFA276")).Render(s)
+	return lipgloss.NewStyle().Bold(true).Foreground(accentColor).Render(s)
 }
 func inspectionMuted(s string) string {
-	return lipgloss.NewStyle().Foreground(ThemeColor("#62656D", "#9297A3")).Render(s)
+	return lipgloss.NewStyle().Foreground(pairColor(currentTheme().Muted)).Render(s)
 }
 func diffAttribution(f DiffFile) string {
 	if f.AttributionUnknown {

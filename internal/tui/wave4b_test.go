@@ -17,6 +17,11 @@ func TestReasoningDeltaStreamsLiveWithoutDuplication(t *testing.T) {
 	_, _ = m.Update(Event{Kind: EventReasoningDelta, TurnID: "t1", Text: "Checking "})
 	_, _ = m.Update(Event{Kind: EventReasoningDelta, TurnID: "t1", Text: "the code."})
 
+	if !m.HasBufferedDelta() {
+		t.Fatal("expected reasoning delta to be buffered before FlushMsg")
+	}
+	_, _ = m.Update(FlushMsg{})
+
 	if len(m.Transcript.Blocks) != 1 {
 		t.Fatalf("expected 1 reasoning block, got %d", len(m.Transcript.Blocks))
 	}
@@ -86,7 +91,7 @@ func TestApprovalModalBashPrefixPatternAndLocalRuleSave(t *testing.T) {
 	}
 
 	choice5, done5, _ := modal.HandleKey(tea.KeyPressMsg{Text: "5", Code: '5'}, req)
-	if !done5 || choice5 == nil || choice5.Decision != ApprovalAllowSession || choice5.CommandPattern != "go test *" || !choice5.SaveLocalRule {
+	if !done5 || choice5 == nil || choice5.Decision != ApprovalAllowWorkspace || choice5.CommandPattern != "go test *" || !choice5.SaveLocalRule {
 		t.Fatalf("unexpected choice for key 5: %+v done=%t", choice5, done5)
 	}
 }
