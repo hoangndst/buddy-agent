@@ -2537,3 +2537,80 @@ func TestCtrlCCopiesLastTranscriptSelection(t *testing.T) {
 		t.Fatalf("noticeText = %q, want Copied selection.", m.noticeText)
 	}
 }
+
+func TestInlineShellOutRunsInWorkspace(t *testing.T) {
+	ws := t.TempDir()
+	m := &conversationTUI{
+		ctx:       context.Background(),
+		workspace: ws,
+		ui:        testTUIModel(80, 24),
+	}
+	cmd := m.handlePromptInput("!echo buddy-shell-ok")
+	if cmd == nil {
+		t.Fatal("expected shell command tea.Cmd")
+	}
+	if len(m.ui.Transcript.Blocks) != 1 || m.ui.Transcript.Blocks[0].Kind != BlockToolActivity {
+		t.Fatalf("expected pending shell tool block, got %+v", m.ui.Transcript.Blocks)
+	}
+	resMsg := cmd()
+	_, _ = m.Update(resMsg)
+	block := m.ui.Transcript.Blocks[0]
+	if !block.Completed || !strings.Contains(block.Body, "buddy-shell-ok") {
+		t.Fatalf("shell block did not complete with output: %+v", block)
+	}
+	if block.Activity == nil || block.Activity.ExitCode == nil || *block.Activity.ExitCode != 0 {
+		t.Fatalf("expected exit code 0, got %+v", block.Activity)
+	}
+}
+
+func TestRichSlashCommandsThemePlanModelContextCompact(t *testing.T) {
+	t.Cleanup(func() { tui.SetTheme("buddy") })
+	m := &conversationTUI{
+		ctx:         context.Background(),
+		workspace:   t.TempDir(),
+		startParams: protocol.ConversationStartParams{Model: "gpt-5.4", MaxContextTokens: 1000},
+		ui:          testTUIModel(100, 24),
+	}
+	// /theme list & switch
+	m.handlePromptInput("/theme")
+	if !strings.Contains(m.ui.Transcript.Blocks[len(m.ui.Transcript.Blocks)-1].Body, "tokyo-night") {
+		t.Fatal("/theme listing missing tokyo-night")
+	}
+	m.handlePromptInput("/theme gruvbox")
+	if tui.ActiveTheme() != "gruvbox" {
+		t.Fatalf("expected active theme gruvbox, got %q", tui.ActiveTheme())
+	}
+	m.handlePromptInput("/theme bogus")
+	if !strings.Contains(m.errorText, "Unknown theme") {
+		t.Fatalf("expected unknown theme error, got %q", m.errorText)
+	}
+	// /plan toggle
+	m.handlePromptInput("/plan")
+	if !m.planMode {
+		t.Fatal("expected planMode true after /plan")
+	}
+	m.handlePromptInput("/plan")
+	if m.planMode {
+		t.Fatal("expected planMode false after second /plan")
+	}
+	// /model show & switch
+	m.handlePromptInput("/model")
+	if !strings.Contains(m.ui.Transcript.Blocks[len(m.ui.Transcript.Blocks)-1].Body, "gpt-5.4") {
+		t.Fatal("/model did not report current model")
+	}
+	m.handlePromptInput("/model o3-mini")
+	if m.startParams.Model != "o3-mini" {
+		t.Fatalf("expected model switched to o3-mini, got %q", m.startParams.Model)
+	}
+	// /context breakdown
+	m.handlePromptInput("/context")
+	ctxBody := m.ui.Transcript.Blocks[len(m.ui.Transcript.Blocks)-1].Body
+	if !strings.Contains(ctxBody, "o3-mini") || !strings.Contains(ctxBody, "gruvbox") || !strings.Contains(ctxBody, "/ 1000 tokens") {
+		t.Fatalf("unexpected /context output: %q", ctxBody)
+	}
+	// /compact notice
+	m.handlePromptInput("/compact")
+	if !strings.Contains(m.ui.Transcript.Blocks[len(m.ui.Transcript.Blocks)-1].Body, "compaction") {
+		t.Fatal("/compact did not append compaction notice")
+	}
+}

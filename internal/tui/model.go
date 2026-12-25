@@ -198,6 +198,7 @@ const (
 	ActionChangeOutputPage
 	ActionCloseInspection
 	ActionOpenQueuedPicker
+	ActionOpenSessions
 )
 
 // Action is a protocol-neutral runtime intent.

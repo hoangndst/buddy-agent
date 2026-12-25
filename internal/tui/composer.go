@@ -2,7 +2,6 @@ package tui
 
 import (
 	"math"
-	"os"
 	"strings"
 
 	"charm.land/bubbles/v2/key"
@@ -16,6 +15,7 @@ type Composer struct {
 	History  *InputHistoryRing
 	Commands SlashCommandRegistry
 
+	fileIndex        FileIndex
 	completionKind   string
 	commandMatches   []SlashCommand
 	fileMatches      []string
@@ -39,7 +39,7 @@ func NewComposer(history *InputHistoryRing) *Composer {
 	styles.Focused.Text = composerStyle
 	styles.Focused.CursorLine = composerStyle
 	styles.Focused.Prompt = composerStyle.Foreground(accentColor)
-	styles.Focused.Placeholder = chatStyle.Foreground(ThemeColor("#596675", "#AAB5C5"))
+	styles.Focused.Placeholder = chatStyle.Foreground(pairColor(currentTheme().Placeholder))
 	styles.Blurred = styles.Focused
 	input.SetStyles(styles)
 	input.Prompt = "› "
@@ -59,7 +59,7 @@ func (c *Composer) RefreshTheme() {
 	styles.Focused.Text = composerStyle
 	styles.Focused.CursorLine = composerStyle
 	styles.Focused.Prompt = composerStyle.Foreground(accentColor)
-	styles.Focused.Placeholder = chatStyle.Foreground(ThemeColor("#596675", "#AAB5C5"))
+	styles.Focused.Placeholder = chatStyle.Foreground(pairColor(currentTheme().Placeholder))
 	styles.Blurred = styles.Focused
 	c.Editor.SetStyles(styles)
 }
@@ -141,6 +141,25 @@ func (c *Composer) UpdateCompletion(workspace string) {
 	c.completionStart = lineStart + len(string(runes[:start]))
 	c.completionEnd = lineStart + len(string(runes[:end]))
 	c.completionCursor = 0
+	if strings.HasPrefix(current, "/theme ") && start > 0 {
+		prefix := strings.ToLower(word)
+		c.commandMatches = nil
+		for _, name := range ThemeNames() {
+			if strings.HasPrefix(name, prefix) {
+				desc := ""
+				if p, ok := ThemePresetByName(name); ok {
+					desc = p.Description
+				}
+				c.commandMatches = append(c.commandMatches, SlashCommand{Name: name, Description: desc})
+			}
+		}
+		c.fileMatches = nil
+		c.completionKind = "command"
+		if len(c.commandMatches) == 0 {
+			c.completionKind = ""
+		}
+		return
+	}
 	if strings.HasPrefix(word, "/") {
 		c.commandMatches = c.Commands.Match(word)
 		c.fileMatches = nil
@@ -151,18 +170,7 @@ func (c *Composer) UpdateCompletion(workspace string) {
 		return
 	}
 	if strings.HasPrefix(word, "@") {
-		c.fileMatches = nil
-		entries, err := os.ReadDir(workspace)
-		if err != nil {
-			c.completionKind = ""
-			return
-		}
-		prefix := strings.TrimPrefix(word, "@")
-		for _, entry := range entries {
-			if strings.HasPrefix(entry.Name(), prefix) && len(c.fileMatches) < 50 {
-				c.fileMatches = append(c.fileMatches, entry.Name())
-			}
-		}
+		c.fileMatches = c.fileIndex.Search(workspace, strings.TrimPrefix(word, "@"), 50)
 		c.commandMatches = nil
 		c.completionKind = "file"
 		if len(c.fileMatches) == 0 {

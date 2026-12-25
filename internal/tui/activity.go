@@ -25,7 +25,11 @@ func RenderBlock(block TranscriptBlock, blocks []TranscriptBlock, width int, str
 			body = streamingText
 		}
 		if block.Role == "reasoning" {
-			content = thoughtStyle.Render(cleanText(body))
+			if block.Collapsed {
+				content = thoughtStyle.Render("▸ Thinking…")
+			} else {
+				content = thoughtStyle.Render("▾ Thinking…") + "\n" + thoughtStyle.Render(cleanText(body))
+			}
 		} else if strings.TrimSpace(body) == "" {
 			if !block.Streaming {
 				return "", -1
@@ -55,7 +59,18 @@ func RenderBlock(block TranscriptBlock, blocks []TranscriptBlock, width int, str
 		if block.Collapsed || block.Body == "" {
 			content = label
 		} else {
-			content = label + "\n" + mutedStyle.Render(cleanText(block.Body))
+			body := cleanText(block.Body)
+			isDiff := (block.Activity != nil && isDiffTool(block.Activity.Tool)) || looksLikeUnifiedDiff(body)
+			if isDiff {
+				rawLines := strings.Split(body, "\n")
+				styled := make([]string, len(rawLines))
+				for i, line := range rawLines {
+					styled[i] = styleDiffLine(line, line)
+				}
+				content = label + "\n" + strings.Join(styled, "\n")
+			} else {
+				content = label + "\n" + mutedStyle.Render(body)
+			}
 		}
 		children := childActivities(block.ID, blocks)
 		if len(children) > 0 {

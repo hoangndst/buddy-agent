@@ -265,11 +265,17 @@ func TestModelDoesNotGuessMismatchedIdentityOrRenderReasoning(t *testing.T) {
 	updateEvent(m, Event{Kind: EventActivityStarted, TurnID: "turn", Activity: &Activity{Identity: "call-1", Tool: "read_file", Step: 1}})
 	updateEvent(m, Event{Kind: EventActivityCompleted, TurnID: "turn", Activity: &Activity{Identity: "other-call", Tool: "read_file", Step: 1, ExitCode: new(int)}, Text: "result"})
 	updateEvent(m, Event{Kind: EventReasoning, TurnID: "turn", Text: "private reasoning text"})
-	if len(m.Transcript.Blocks) != 3 || m.Transcript.Blocks[1].Completed || m.Transcript.Blocks[2].Header != "Done read_file" {
+	if len(m.Transcript.Blocks) != 4 || m.Transcript.Blocks[1].Completed || m.Transcript.Blocks[2].Header != "Done read_file" {
 		t.Fatalf("mismatched identity was guessed or orphan result was not labeled: %+v", m.Transcript.Blocks)
 	}
+	if m.Transcript.Blocks[3].Role != "reasoning" || !m.Transcript.Blocks[3].Collapsed {
+		t.Fatalf("expected collapsed reasoning block, got: %+v", m.Transcript.Blocks[3])
+	}
 	if strings.Contains(m.View().Content, "private reasoning text") {
-		t.Fatal("raw reasoning content appeared in the TUI")
+		t.Fatal("raw reasoning content appeared expanded in the TUI by default")
+	}
+	if !strings.Contains(m.View().Content, "▸ Thinking…") {
+		t.Fatalf("expected collapsed thinking indicator in view, got: %q", m.View().Content)
 	}
 }
 

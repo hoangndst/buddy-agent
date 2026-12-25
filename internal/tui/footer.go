@@ -29,6 +29,9 @@ type Footer struct {
 	StatusText                 string
 	ShimmerPhase               int
 	ElapsedSeconds             int
+	ContextTokensUsed          int
+	ContextTokensLimit         int
+	PlanMode                   bool
 }
 
 // RenderFooter lays out status, approvals, completions, and the composer.
@@ -102,11 +105,12 @@ func RenderFooter(f Footer) []string {
 }
 
 func statusLine(f Footer) string {
-	dot := ThemeColor("#23744D", "#78C79D")
+	t := currentTheme()
+	dot := pairColor(t.ToolSucceeded)
 	if f.State == "running" || f.State == "restoring" || f.State == "awaiting_approval" {
-		dot = ThemeColor("#916400", "#EFC36E")
+		dot = pairColor(t.ToolRunning)
 	}
-	red := ThemeColor("#B42336", "#FF8088")
+	red := pairColor(t.ToolFailed)
 	if f.HasError || f.State == "failed" {
 		dot = red
 	}
@@ -122,7 +126,7 @@ func statusLine(f Footer) string {
 		dir = "~" + strings.TrimPrefix(dir, home)
 	}
 	mode := f.Policy.Approval
-	color := ThemeColor("#2366A2", "#91BFFF")
+	color := pairColor(t.Info)
 	switch mode {
 	case "yolo":
 		color = red
@@ -131,16 +135,38 @@ func statusLine(f Footer) string {
 	case "always", "":
 		mode = "ask"
 	case "on-request":
-		color = ThemeColor("#946100", "#EFC36E")
+		color = pairColor(t.ToolRunning)
 	}
 	sep := mutedStyle.Render(" · ")
-	budget := max(1, f.Width-2-6-ansi.StringWidth(mode))
+	var extras []string
+	extraWidth := 0
+	if f.PlanMode {
+		extras = append(extras, lipgloss.NewStyle().Bold(true).Foreground(pairColor(t.DiffHunk)).Render("plan"))
+		extraWidth += 3 + ansi.StringWidth("plan")
+	}
+	if f.ContextTokensLimit > 0 {
+		pct := min(100, max(0, f.ContextTokensUsed*100/f.ContextTokensLimit))
+		ctxLabel := fmt.Sprintf("%d%% ctx", pct)
+		ctxStyle := mutedStyle
+		if pct >= 90 {
+			ctxStyle = toolFailed
+		} else if pct >= 75 {
+			ctxStyle = toolRunning
+		}
+		extras = append(extras, ctxStyle.Render(ctxLabel))
+		extraWidth += 3 + ansi.StringWidth(ctxLabel)
+	}
+	budget := max(1, f.Width-2-6-ansi.StringWidth(mode)-extraWidth)
 	if ansi.StringWidth(model)+ansi.StringWidth(dir) > budget {
 		dir = filepath.Base(dir)
 	}
 	model = ansi.Truncate(model, max(1, budget-min(8, ansi.StringWidth(dir))), "…")
 	dir = ansi.Truncate(dir, max(1, budget-ansi.StringWidth(model)), "…")
-	return lipgloss.NewStyle().Foreground(dot).Render("●") + " " + lipgloss.NewStyle().Bold(true).Foreground(ThemeColor("#785320", "#F5DEAF")).Render(model) + sep + lipgloss.NewStyle().Foreground(ThemeColor("#397237", "#A3DFA0")).Render(dir) + sep + lipgloss.NewStyle().Bold(true).Foreground(color).Render(mode)
+	line := lipgloss.NewStyle().Foreground(dot).Render("●") + " " + lipgloss.NewStyle().Bold(true).Foreground(pairColor(t.Model)).Render(model) + sep + lipgloss.NewStyle().Foreground(pairColor(t.Dir)).Render(dir) + sep + lipgloss.NewStyle().Bold(true).Foreground(color).Render(mode)
+	for _, extra := range extras {
+		line += sep + extra
+	}
+	return line
 }
 
 func fitFooterRows(rows []string, height int) []string {
