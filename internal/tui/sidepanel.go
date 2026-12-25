@@ -147,12 +147,17 @@ func (m *Model) SidePanelView(width, height int) []string {
 	return out
 }
 
+func sidePanelSplitWidths(width int) (mainW, panelW int) {
+	panelW = min(SidePanelWidth, max(24, width/4))
+	mainW = max(20, width-panelW-1)
+	return mainW, panelW
+}
+
 func (m *Model) composeSidePanelLayout(mainBody []string, width, height int) []string {
 	if height <= 0 {
 		return nil
 	}
-	panelW := min(SidePanelWidth, max(24, width/4))
-	mainW := max(20, width-panelW-1)
+	mainW, panelW := sidePanelSplitWidths(width)
 	panelLines := m.SidePanelView(panelW, height)
 	out := make([]string, height)
 	for i := 0; i < height; i++ {

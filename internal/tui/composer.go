@@ -294,7 +294,7 @@ func (c *Composer) HandleReverseSearchKey(msg tea.KeyPressMsg, width, terminalHe
 		}
 		return true
 	default:
-		if msg.Text != "" && msg.Mod == 0 {
+		if msg.Text != "" && (msg.Mod == 0 || msg.Mod == tea.ModShift) {
 			c.ReverseSearchQuery += msg.Text
 			c.refreshReverseSearchMatch()
 			return true

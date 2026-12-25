@@ -6,6 +6,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 )
 
 // FlushMsg asks the model to publish buffered streaming text.
@@ -56,6 +57,9 @@ type Model struct {
 	selection              transcriptSelection
 	hasUnreadBelow         bool
 	keybindings            map[string]string
+	streamingToolArgs      map[string]string
+	codeBlockCopyID        string
+	codeBlockCopyIndex     int
 }
 
 // SetKeybindings installs custom keybinding overrides keyed by action name.
@@ -331,7 +335,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, EmitAction(Action{Kind: kind, PickerKind: picker, PickerGeneration: generation, ChoiceID: choiceID})
 				}
 			default:
-				if msg.Text != "" && msg.Mod == 0 {
+				if msg.Text != "" && (msg.Mod == 0 || msg.Mod == tea.ModShift) {
 					m.PickerFilter += msg.Text
 					m.PickerCursor = 0
 					m.previewThemeChoice(filterChoices(m.Choices, m.PickerFilter))
@@ -389,7 +393,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.keyMatches(msg, "toggle_side_panel", "ctrl+b") {
 			m.ToggleSidePanel()
-			return m, EmitAction(Action{Kind: ActionToggleSidePanel})
+			state := "closed"
+			if m.sidePanelOpen {
+				state = "open"
+			}
+			return m, EmitAction(Action{Kind: ActionToggleSidePanel, Prompt: state})
 		}
 		if m.keyMatches(msg, "toggle_reasoning", "ctrl+t") {
 			m.toggleReasoningBlocks()
@@ -403,7 +411,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.OpenHelpModal()
 			return m, nil
 		}
-		if m.SearchQuery != "" && !m.SearchActive && (m.TranscriptFocused || (m.Composer != nil && m.Composer.Editor.Value() == "")) {
+		if m.SearchQuery != "" && !m.SearchActive && (m.TranscriptFocused || (m.Composer != nil && m.Composer.Editor.Value() == "" && (!m.Composer.VimMode() || m.Composer.VimInsertMode()))) {
 			if m.keyMatches(msg, "search_next", "n") {
 				m.jumpSearchMatch(1)
 				return m, nil
@@ -428,6 +436,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.keyMatches(msg, "copy_block", "c") {
 				if text := m.focusedBlockText(); text != "" {
 					return m, EmitAction(Action{Kind: ActionCopyFocusedBlock, Prompt: text})
+				}
+				return m, nil
+			}
+			if m.keyMatches(msg, "copy_code_block", "y") {
+				if code := m.nextFocusedCodeBlock(); code != "" {
+					return m, EmitAction(Action{Kind: ActionCopyCodeBlock, Prompt: code})
 				}
 				return m, nil
 			}
@@ -542,7 +556,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.approvalModal != nil && m.approvalModal.Editing() {
 			return m, m.approvalModal.UpdateEditor(msg)
 		}
-		if m.HasPicker() || m.HasInspection() || m.HasHelpModal() || m.HasAskUserModal() {
+		if m.HasPicker() || m.HasInspection() || m.HasHelpModal() {
+			return m, nil
+		}
+		if m.HasAskUserModal() {
+			if m.askUserModal.OtherActive {
+				m.askUserModal.OtherInput += msg.Content
+			}
 			return m, nil
 		}
 		if m.HasSideChat() {
@@ -604,20 +624,28 @@ func (m *Model) View() tea.View {
 				footer = combined
 			}
 			available := max(0, m.Height-len(content.Header)-len(footer))
+			mainW := m.Width
+			splitSideChat := m.HasSideChat() && !m.HasPendingApproval() && m.Width >= 120
+			splitSidePanel := !splitSideChat && m.sidePanelOpen && m.Width >= 120 && !m.HasPendingApproval()
+			if splitSideChat {
+				mainW, _ = sideChatSplitWidths(m.Width)
+			} else if splitSidePanel {
+				mainW, _ = sidePanelSplitWidths(m.Width)
+			}
 			if len(m.Transcript.Blocks) == 0 && m.streamingText == "" {
 				if m.State != "running" {
 					status := content.WelcomeStatus
 					if status == "" {
 						status = "Connected"
 					}
-					body = RenderWelcome(Welcome{Width: m.Width, Height: available, Model: m.Metadata.Model, Workspace: m.Metadata.Workspace, GitBranch: m.Metadata.GitBranch, Version: content.Version, Status: status})
+					body = RenderWelcome(Welcome{Width: mainW, Height: available, Model: m.Metadata.Model, Workspace: m.Metadata.Workspace, GitBranch: m.Metadata.GitBranch, Version: content.Version, Status: status})
 				}
 			} else {
-				body = m.renderTranscriptSelection(m.transcriptLines(available))
+				body = m.renderTranscriptSelection(m.transcriptLinesForWidth(available, mainW))
 			}
 			if m.HasSideChat() && !m.HasPendingApproval() {
 				body = m.composeSideChatLayout(body, m.Width, available)
-			} else if m.sidePanelOpen && m.Width >= 120 && !m.HasPendingApproval() {
+			} else if splitSidePanel {
 				body = m.composeSidePanelLayout(body, m.Width, available)
 			}
 		}
@@ -638,10 +666,18 @@ func (m *Model) View() tea.View {
 		})
 	}
 	bodyHeight := max(0, m.Height-2)
-	body := m.renderTranscriptSelection(m.transcriptLines(bodyHeight))
+	mainW := m.Width
+	splitSideChat := m.HasSideChat() && !m.HasPendingApproval() && m.Width >= 120
+	splitSidePanel := !splitSideChat && m.sidePanelOpen && m.Width >= 120 && !m.HasPendingApproval()
+	if splitSideChat {
+		mainW, _ = sideChatSplitWidths(m.Width)
+	} else if splitSidePanel {
+		mainW, _ = sidePanelSplitWidths(m.Width)
+	}
+	body := m.renderTranscriptSelection(m.transcriptLinesForWidth(bodyHeight, mainW))
 	if m.HasSideChat() && !m.HasPendingApproval() {
 		body = m.composeSideChatLayout(body, m.Width, bodyHeight)
-	} else if m.sidePanelOpen && m.Width >= 120 && !m.HasPendingApproval() {
+	} else if splitSidePanel {
 		body = m.composeSidePanelLayout(body, m.Width, bodyHeight)
 	}
 	var footer []string
@@ -713,6 +749,10 @@ func (m *Model) selectActivity(delta int) {
 	activities := make([]string, 0)
 	for _, block := range m.Transcript.Blocks {
 		if block.Kind == BlockActivityGroup || (block.Kind == BlockAssistantMessage && block.Role == "reasoning") {
+			activities = append(activities, block.ID)
+			continue
+		}
+		if block.Kind == BlockAssistantMessage && len(extractCodeBlocks(block.Body)) > 0 {
 			activities = append(activities, block.ID)
 			continue
 		}
@@ -989,7 +1029,7 @@ func (m *Model) updateTranscriptSearchKey(msg tea.KeyPressMsg) (tea.Model, tea.C
 			m.SearchMatchIndex = 0
 		}
 	default:
-		if msg.Text != "" && msg.Mod == 0 {
+		if msg.Text != "" && (msg.Mod == 0 || msg.Mod == tea.ModShift) {
 			m.SearchQuery += msg.Text
 			m.SearchMatchIndex = 0
 			if matches := m.Transcript.SearchMatches(m.SearchQuery); len(matches) > 0 {
@@ -1056,6 +1096,7 @@ func (m *Model) reduce(event Event) tea.Cmd {
 	case EventSnapshot:
 		m.flushDelta()
 		m.activeBlockID, m.streamingText, m.tickerActive = "", "", false
+		m.streamingToolArgs = nil
 		for i, b := range event.Blocks {
 			if b.Work != nil {
 				if old := m.Transcript.Index(b.ID); old >= 0 {
@@ -1260,6 +1301,48 @@ func (m *Model) reduce(event Event) tea.Cmd {
 		if a.Path != "" {
 			header += " " + FormatWorkspaceFileHyperlink(m.Metadata.Workspace, a.Path, a.Line)
 		}
+		// Reuse a pending streaming BlockToolActivity created by EventToolArgDelta.
+		if a.Identity != "" {
+			if existingIdx := m.activityBlock(a.Identity); existingIdx >= 0 && !m.Transcript.Blocks[existingIdx].Completed {
+				m.Transcript.Update(existingIdx, func(b *TranscriptBlock) {
+					if event.TurnID != "" {
+						b.TurnID = event.TurnID
+					}
+					if a.Step > 0 {
+						b.Step = a.Step
+					}
+					b.Header = "Running " + header
+					b.Streaming = true
+					if b.Activity == nil {
+						b.Activity = &a
+					} else {
+						if a.Tool != "" {
+							b.Activity.Tool = a.Tool
+						}
+						if a.Summary != "" {
+							b.Activity.Summary = a.Summary
+						}
+						if a.Path != "" {
+							b.Activity.Path = a.Path
+						}
+						if a.Line > 0 {
+							b.Activity.Line = a.Line
+						}
+						if a.AgentName != "" {
+							b.Activity.AgentName = a.AgentName
+						}
+						if a.ParentIdentity != "" {
+							b.Activity.ParentIdentity = a.ParentIdentity
+						}
+						if a.Step > 0 {
+							b.Activity.Step = a.Step
+						}
+					}
+				}, m.Width)
+				m.markUnreadIfScrolled()
+				return nil
+			}
+		}
 		groupID := ""
 		if a.ParentIdentity == "" {
 			groupID = m.activityGroup(event.TurnID, a.Step, at)
@@ -1284,6 +1367,9 @@ func (m *Model) reduce(event Event) tea.Cmd {
 		activity.Tool = cleanText(activity.Tool)
 		activity.Summary = cleanText(activity.Summary)
 		activity.Path = cleanText(activity.Path)
+		if activity.Identity != "" && m.streamingToolArgs != nil {
+			delete(m.streamingToolArgs, activity.Identity)
+		}
 		matched := false
 		for i := len(m.Transcript.Blocks) - 1; i >= 0; i-- {
 			block := m.Transcript.Blocks[i]
@@ -1334,11 +1420,13 @@ func (m *Model) reduce(event Event) tea.Cmd {
 		m.flushDelta()
 		m.finishStreaming()
 		m.streamingText = ""
+		m.streamingToolArgs = nil
 		m.foldFinishedTurn(event.TurnID, at, false)
 	case EventFailure:
 		m.deltaBuffer.Reset()
 		m.reasoningDeltaBuffer.Reset()
 		m.streamingText = ""
+		m.streamingToolArgs = nil
 		m.finishStreaming()
 		m.foldFinishedTurn(event.TurnID, at, true)
 	case EventCompactionStatus:
@@ -1468,7 +1556,7 @@ func (m *Model) completeActivity(index int, output string, activity Activity) {
 		activity.Step = m.Transcript.Blocks[index].Step
 	}
 	m.Transcript.Update(index, func(block *TranscriptBlock) {
-		block.Body, block.Activity, block.Completed, block.Collapsed = output, &activity, true, defaultActivityCollapsed(activity, output)
+		block.Body, block.Activity, block.Completed, block.Streaming, block.Collapsed = output, &activity, true, false, defaultActivityCollapsed(activity, output)
 		name, mark := activity.Tool, "Done"
 		if activity.ExitCode != nil && *activity.ExitCode != 0 {
 			mark = "Failed"
@@ -1553,6 +1641,21 @@ func (m *Model) focusedBlockText() string {
 	return b.Header
 }
 
+func (m *Model) nextFocusedCodeBlock() string {
+	text := m.focusedBlockText()
+	blocks := extractCodeBlocks(text)
+	if len(blocks) == 0 {
+		return ""
+	}
+	if m.codeBlockCopyID != m.SelectedActivity {
+		m.codeBlockCopyID = m.SelectedActivity
+		m.codeBlockCopyIndex = 0
+	}
+	code := blocks[m.codeBlockCopyIndex%len(blocks)]
+	m.codeBlockCopyIndex = (m.codeBlockCopyIndex + 1) % len(blocks)
+	return code
+}
+
 func (m *Model) applyToolArgDelta(event Event) {
 	id := ""
 	toolName := ""
@@ -1564,11 +1667,52 @@ func (m *Model) applyToolArgDelta(event Event) {
 	if id != "" {
 		targetIdx = m.activityBlock(id)
 	}
+	if targetIdx < 0 && id != "" {
+		// Auto-create a pending streaming BlockToolActivity when deltas arrive
+		// before EventActivityStarted.
+		at := event.At
+		if at.IsZero() {
+			at = time.Now()
+		}
+		headerTool := toolName
+		if headerTool == "" {
+			headerTool = "tool"
+		}
+		a := Activity{Identity: id, Tool: toolName}
+		if event.Activity != nil {
+			a.Step = event.Activity.Step
+			a.Path = cleanText(event.Activity.Path)
+			a.ParentIdentity = event.Activity.ParentIdentity
+		}
+		groupID := ""
+		if a.ParentIdentity == "" {
+			groupID = m.activityGroup(event.TurnID, a.Step, at)
+		}
+		block := TranscriptBlock{
+			ID:        m.newBlockID(),
+			TurnID:    event.TurnID,
+			GroupID:   groupID,
+			Step:      a.Step,
+			Kind:      BlockToolActivity,
+			Role:      "tool",
+			Header:    "Running " + headerTool,
+			Streaming: true,
+			Collapsed: false,
+			CreatedAt: at,
+			Activity:  &a,
+		}
+		m.Transcript.Append(block, m.Width)
+		targetIdx = len(m.Transcript.Blocks) - 1
+		m.markUnreadIfScrolled()
+	}
 	if targetIdx < 0 {
 		for i := len(m.Transcript.Blocks) - 1; i >= 0; i-- {
 			b := m.Transcript.Blocks[i]
 			if b.Kind == BlockToolActivity && !b.Completed {
 				targetIdx = i
+				if id == "" && b.Activity != nil {
+					id = b.Activity.Identity
+				}
 				if toolName == "" && b.Activity != nil {
 					toolName = b.Activity.Tool
 				}
@@ -1579,16 +1723,149 @@ func (m *Model) applyToolArgDelta(event Event) {
 	if targetIdx < 0 {
 		return
 	}
-	preview := toolArgPreview(toolName, event.Text)
-	if preview == "" {
+	if toolName == "" && m.Transcript.Blocks[targetIdx].Activity != nil {
+		toolName = m.Transcript.Blocks[targetIdx].Activity.Tool
+	}
+
+	// Accumulate JSON argument deltas per toolID.
+	accumulated := event.Text
+	if id != "" {
+		if m.streamingToolArgs == nil {
+			m.streamingToolArgs = make(map[string]string)
+		}
+		m.streamingToolArgs[id] += event.Text
+		accumulated = m.streamingToolArgs[id]
+	}
+
+	preview := toolArgPreview(toolName, accumulated)
+	diffPreview := streamingToolDiffPreview(toolName, accumulated)
+	if preview == "" && diffPreview == "" {
 		return
 	}
 	m.Transcript.Update(targetIdx, func(b *TranscriptBlock) {
 		if b.Activity == nil {
 			b.Activity = &Activity{Identity: id, Tool: toolName}
 		}
-		b.Activity.Summary = preview
+		if preview != "" {
+			b.Activity.Summary = preview
+		}
+		if diffPreview != "" {
+			b.Body = diffPreview
+			b.Streaming = true
+			b.Collapsed = false
+		}
 	}, m.Width)
+}
+
+func streamingToolDiffPreview(toolName, rawArgs string) string {
+	if toolName != "edit_file" && toolName != "apply_patch" {
+		return ""
+	}
+	target := extractJSONStringUnescaped(rawArgs, "target", "old_string", "old_text", "search", "old")
+	replacement := extractJSONStringUnescaped(rawArgs, "replacement", "new_string", "new_text", "replace", "new")
+	if target == "" && replacement == "" && toolName == "apply_patch" {
+		if synth := synthesizeToolDiff(toolName, rawArgs); synth != "" {
+			return formatStreamingDiffLines(strings.Split(synth, "\n"))
+		}
+		patch := extractJSONStringUnescaped(rawArgs, "patch", "diff")
+		if patch == "" {
+			return ""
+		}
+		return formatStreamingDiffLines(strings.Split(patch, "\n"))
+	}
+	if target == "" && replacement == "" {
+		return ""
+	}
+	var lines []string
+	if target != "" {
+		for _, l := range strings.Split(strings.TrimSuffix(target, "\n"), "\n") {
+			lines = append(lines, "- "+l)
+		}
+	}
+	if replacement != "" {
+		for _, l := range strings.Split(strings.TrimSuffix(replacement, "\n"), "\n") {
+			lines = append(lines, "+ "+l)
+		}
+	}
+	return formatStreamingDiffLines(lines)
+}
+
+func formatStreamingDiffLines(lines []string) string {
+	const maxLines = 8
+	truncated := 0
+	if len(lines) > maxLines {
+		truncated = len(lines) - maxLines
+		lines = lines[:maxLines]
+	}
+	t := currentTheme()
+	addStyle := lipgloss.NewStyle().Foreground(pairColor(t.DiffAdd))
+	delStyle := lipgloss.NewStyle().Foreground(pairColor(t.DiffDel))
+	out := make([]string, 0, len(lines)+1)
+	for _, l := range lines {
+		cl := cleanText(l)
+		switch {
+		case strings.HasPrefix(cl, "+") && !strings.HasPrefix(cl, "+++"):
+			out = append(out, "  "+addStyle.Render(cl))
+		case strings.HasPrefix(cl, "-") && !strings.HasPrefix(cl, "---"):
+			out = append(out, "  "+delStyle.Render(cl))
+		default:
+			out = append(out, "  "+mutedStyle.Render(cl))
+		}
+	}
+	if truncated > 0 {
+		out = append(out, fmt.Sprintf("  %s", mutedStyle.Render(fmt.Sprintf("… +%d more lines", truncated))))
+	}
+	return strings.Join(out, "\n")
+}
+
+func extractJSONStringUnescaped(s string, keys ...string) string {
+	for _, k := range keys {
+		needle := `"` + k + `"`
+		idx := strings.Index(s, needle)
+		if idx < 0 {
+			continue
+		}
+		rest := strings.TrimLeft(s[idx+len(needle):], " \t\n\r")
+		if !strings.HasPrefix(rest, ":") {
+			continue
+		}
+		rest = strings.TrimLeft(rest[1:], " \t\n\r")
+		if !strings.HasPrefix(rest, `"`) {
+			continue
+		}
+		rest = rest[1:]
+		var out strings.Builder
+		escaped := false
+		for i := 0; i < len(rest); i++ {
+			ch := rest[i]
+			if escaped {
+				switch ch {
+				case 'n':
+					out.WriteByte('\n')
+				case 'r':
+					out.WriteByte('\r')
+				case 't':
+					out.WriteByte('\t')
+				default:
+					out.WriteByte(ch)
+				}
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				break
+			}
+			out.WriteByte(ch)
+		}
+		if val := out.String(); val != "" {
+			return val
+		}
+	}
+	return ""
 }
 
 func toolArgPreview(toolName, rawDelta string) string {

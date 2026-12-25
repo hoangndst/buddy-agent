@@ -69,8 +69,12 @@ func TestSideChatLifecycleAndActions(t *testing.T) {
 		t.Fatalf("unexpected latest answer: %q", got)
 	}
 
-	// Copy latest answer with 'c' on empty input.
-	_, cmd = m.Update(tea.KeyPressMsg{Code: 'c', Text: "c"})
+	// Copy latest answer with Alt+C on empty input (typing 'c' inserts text).
+	m.Update(tea.KeyPressMsg{Code: 'c', Text: "c"})
+	if m.SideChat().Input != "c" {
+		t.Fatalf("expected typing 'c' to append to side chat input, got %q", m.SideChat().Input)
+	}
+	_, cmd = m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModAlt})
 	if cmd == nil {
 		t.Fatal("expected copy action")
 	}

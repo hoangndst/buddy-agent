@@ -13,12 +13,12 @@ import (
 
 // StatuslineConfig controls which optional footer statusline badges are shown.
 type StatuslineConfig struct {
-	HideTokensPerSec bool
-	HideCost         bool
-	HideEffort       bool
-	HideVim          bool
-	HideContext      bool
-	HidePlan         bool
+	HideTokensPerSec bool `json:"hide_tokens_per_sec,omitempty"`
+	HideCost         bool `json:"hide_cost,omitempty"`
+	HideEffort       bool `json:"hide_effort,omitempty"`
+	HideVim          bool `json:"hide_vim,omitempty"`
+	HideContext      bool `json:"hide_context,omitempty"`
+	HidePlan         bool `json:"hide_plan,omitempty"`
 }
 
 // Footer contains pre-rendered UI data for the transcript's bottom region.

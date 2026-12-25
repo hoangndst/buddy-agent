@@ -180,7 +180,13 @@ func (m *Model) AskUserModalView(width, height int) []string {
 		var row string
 		if i == len(a.Options) {
 			if a.OtherActive {
-				row = marker + "Other: " + cleanText(a.OtherInput) + "▌"
+				prefix := marker + "Other: "
+				availInput := max(1, width-ansi.StringWidth(prefix)-1) // reserve 1 col for cursor block
+				shown := strings.ReplaceAll(cleanText(a.OtherInput), "\n", " ")
+				if w := ansi.StringWidth(shown); w > availInput {
+					shown = ansi.Cut(shown, w-availInput, w)
+				}
+				row = prefix + shown + "▌"
 			} else {
 				row = marker + askUserOtherLabel
 			}
@@ -285,7 +291,7 @@ func (m *Model) updateAskUserModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) 
 			a.OtherInput += " "
 			return m, nil
 		default:
-			if msg.Text != "" && msg.Mod == 0 {
+			if msg.Text != "" && (msg.Mod == 0 || msg.Mod == tea.ModShift) {
 				a.OtherInput += msg.Text
 			}
 			return m, nil

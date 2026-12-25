@@ -1558,8 +1558,9 @@ func (e *Engine) executeLoop(
 
 					batchLen := j - i
 					type parallelToolOutcome struct {
-						result   string
-						duration time.Duration
+						result    string
+						rawResult string
+						duration  time.Duration
 					}
 					outcomes := make([]parallelToolOutcome, batchLen)
 					activityIDs := make([]ActivityID, batchLen)
@@ -1599,6 +1600,7 @@ func (e *Engine) executeLoop(
 
 							startTool := time.Now()
 							var res string
+							var rawRes string
 							func() {
 								defer func() {
 									if r := recover(); r != nil {
@@ -1624,6 +1626,7 @@ func (e *Engine) executeLoop(
 									}
 								}
 								res = e.registry.Dispatch(toolCtx, tc.Name, rawArgs)
+								rawRes = res
 								if e.hookRunner != nil {
 									postPayload := hooks.Payload{
 										Event:      hooks.EventPostToolUse,
@@ -1651,8 +1654,9 @@ func (e *Engine) executeLoop(
 								}
 							}()
 							outcomes[offset] = parallelToolOutcome{
-								result:   res,
-								duration: time.Since(startTool),
+								result:    res,
+								rawResult: rawRes,
+								duration:  time.Since(startTool),
 							}
 						}()
 					}
@@ -1663,7 +1667,11 @@ func (e *Engine) executeLoop(
 						outcome := outcomes[offset]
 						exitCode := parseToolExitCode(outcome.result)
 						if exitCode == 0 {
-							e.maybeAttachReadImage(tc.Name, json.RawMessage(tc.Arguments), outcome.result)
+							imgSource := outcome.rawResult
+							if imgSource == "" {
+								imgSource = outcome.result
+							}
+							e.maybeAttachReadImage(tc.Name, json.RawMessage(tc.Arguments), imgSource)
 						}
 						if exitCode != 0 {
 							session.RecordError(fmt.Sprintf("%s: %s", tc.Name, outcome.result))
@@ -1794,6 +1802,9 @@ func (e *Engine) executeLoop(
 				}
 				if !blockedByHook {
 					result = e.registry.Dispatch(toolCtx, tc.Name, args)
+					if parseToolExitCode(result) == 0 {
+						e.maybeAttachReadImage(tc.Name, args, result)
+					}
 					if e.hookRunner != nil {
 						postPayload := hooks.Payload{
 							Event:      hooks.EventPostToolUse,
@@ -1829,7 +1840,6 @@ func (e *Engine) executeLoop(
 				}
 			}
 			if !blockedByPlanMode && denied == nil && !blockedByHook && exitCode == 0 {
-				e.maybeAttachReadImage(tc.Name, args, result)
 				result = e.maybeAppendPostEditDiagnostics(ctx, tc.Name, args, exitCode, result)
 			}
 
@@ -2114,6 +2124,7 @@ func (e *Engine) callProviderWithRetry(ctx context.Context, step int, req provid
 						ToolName:   toolName,
 						ToolArgs:   argDelta,
 						Protocol:   prov.Protocol(),
+						ActivityID: ActivityID{Step: step, ToolCallID: toolID},
 					})
 				}
 			},
@@ -2500,7 +2511,7 @@ func extractModifiedToolPaths(workspaceDir, toolName string, args json.RawMessag
 	}
 
 	switch toolName {
-	case "edit_file", "write_file":
+	case "edit_file", "write_file", "notebook_edit":
 		var fileArgs struct {
 			Path string `json:"path"`
 		}

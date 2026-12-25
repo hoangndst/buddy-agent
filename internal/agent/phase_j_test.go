@@ -105,11 +105,21 @@ func TestEngineStreamsToolArgDeltaAndAttachesReadImage(t *testing.T) {
 	if argDeltas[0].ToolCallID != "tc_1" || argDeltas[0].ToolName != "read_file" || argDeltas[0].ToolArgs != `{"path":` {
 		t.Fatalf("unexpected first arg delta: %+v", argDeltas[0])
 	}
+	if argDeltas[0].ActivityID.ToolCallID != "tc_1" || argDeltas[0].ActivityID.Step != 1 {
+		t.Fatalf("expected ActivityID to be populated on EventToolArgDelta, got %+v", argDeltas[0].ActivityID)
+	}
 	if len(prov.reqs) != 2 {
 		t.Fatalf("expected 2 LLM calls, got %d", len(prov.reqs))
 	}
 	if len(prov.reqs[1].PendingImages) != 1 || prov.reqs[1].PendingImages[0].MIMEType != "image/png" {
 		b, _ := json.Marshal(prov.reqs[1].PendingImages)
 		t.Fatalf("expected image/png attached on next turn, got %s", string(b))
+	}
+}
+
+func TestExtractModifiedToolPaths_IncludesNotebookEdit(t *testing.T) {
+	paths := extractModifiedToolPaths("/repo", "notebook_edit", json.RawMessage(`{"path":"analysis/demo.ipynb"}`))
+	if len(paths) != 1 || paths[0] != "analysis/demo.ipynb" {
+		t.Fatalf("expected notebook_edit path tracked, got %v", paths)
 	}
 }

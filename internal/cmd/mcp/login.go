@@ -12,7 +12,9 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -123,9 +125,21 @@ func NewCmdLogin(f *cmdutil.Factory) *cobra.Command {
 				opts.registrationEndpoint = discoveredMeta.RegistrationEndpoint
 			}
 
-			tok, err := performOAuthPKCELogin(cmd.Context(), opts)
+			tok, regClientID, regClientSecret, err := performOAuthPKCELoginWithDCR(cmd.Context(), opts)
 			if err != nil {
 				return err
+			}
+
+			if regClientID != "" {
+				opts.ClientID = regClientID
+			}
+			if regClientSecret != "" {
+				opts.ClientSecret = regClientSecret
+			}
+			if regClientID != "" || discoveredMeta != nil {
+				if err := persistOAuthClientConfig(dir, home, srv.Source, opts.Server, opts.AuthURL, opts.TokenURL, opts.ClientID, opts.ClientSecret, opts.Scopes); err != nil {
+					return fmt.Errorf("persist OAuth client config: %w", err)
+				}
 			}
 
 			tokens, err := core.LoadOAuthTokens(opts.TokenPath)
@@ -178,6 +192,11 @@ type callbackResult struct {
 }
 
 func performOAuthPKCELogin(ctx context.Context, opts oauthLoginOptions) (*oauth2.Token, error) {
+	tok, _, _, err := performOAuthPKCELoginWithDCR(ctx, opts)
+	return tok, err
+}
+
+func performOAuthPKCELoginWithDCR(ctx context.Context, opts oauthLoginOptions) (*oauth2.Token, string, string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -190,27 +209,30 @@ func performOAuthPKCELogin(ctx context.Context, opts oauthLoginOptions) (*oauth2
 
 	verifier, challenge, err := generatePKCE()
 	if err != nil {
-		return nil, err
+		return nil, "", "", err
 	}
 	state, err := generateState()
 	if err != nil {
-		return nil, err
+		return nil, "", "", err
 	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return nil, fmt.Errorf("start loopback callback listener: %w", err)
+		return nil, "", "", fmt.Errorf("start loopback callback listener: %w", err)
 	}
 	redirectURI := fmt.Sprintf("http://%s/callback", ln.Addr().String())
 
+	var registeredClientID, registeredClientSecret string
 	if opts.ClientID == "" && opts.registrationEndpoint != "" {
 		cid, csec, regErr := core.RegisterOAuthClient(loginCtx, opts.HTTPClient, opts.registrationEndpoint, "buddy-agent", redirectURI, opts.Scopes)
 		if regErr != nil {
-			return nil, fmt.Errorf("dynamic client registration: %w", regErr)
+			return nil, "", "", fmt.Errorf("dynamic client registration: %w", regErr)
 		}
 		opts.ClientID = cid
+		registeredClientID = cid
 		if opts.ClientSecret == "" {
 			opts.ClientSecret = csec
+			registeredClientSecret = csec
 		}
 	}
 
@@ -259,7 +281,7 @@ func performOAuthPKCELogin(ctx context.Context, opts oauthLoginOptions) (*oauth2
 
 	authURL, err := buildAuthURL(opts.AuthURL, opts.ClientID, redirectURI, state, challenge, opts.Scopes)
 	if err != nil {
-		return nil, err
+		return nil, "", "", err
 	}
 
 	if opts.Out != nil {
@@ -279,13 +301,109 @@ func performOAuthPKCELogin(ctx context.Context, opts oauthLoginOptions) (*oauth2
 	select {
 	case res = <-resultCh:
 	case <-loginCtx.Done():
-		return nil, fmt.Errorf("oauth login timed out or canceled: %w", loginCtx.Err())
+		return nil, "", "", fmt.Errorf("oauth login timed out or canceled: %w", loginCtx.Err())
 	}
 	if res.err != nil {
-		return nil, res.err
+		return nil, "", "", res.err
 	}
 
-	return exchangeAuthCode(loginCtx, opts.HTTPClient, opts.TokenURL, opts.ClientID, opts.ClientSecret, redirectURI, res.code, verifier)
+	tok, err := exchangeAuthCode(loginCtx, opts.HTTPClient, opts.TokenURL, opts.ClientID, opts.ClientSecret, redirectURI, res.code, verifier)
+	if err != nil {
+		return nil, "", "", err
+	}
+	return tok, registeredClientID, registeredClientSecret, nil
+}
+
+// persistOAuthClientConfig atomically persists OAuth2 client credentials and endpoints
+// into the server's MCP config file with 0600 permissions so token refresh works after expiry.
+func persistOAuthClientConfig(projectDir, userHome, source, serverName, authURL, tokenURL, clientID, clientSecret string, scopes []string) error {
+	var cfgPath string
+	isProject := source == "project"
+	if isProject {
+		cfgPath = filepath.Join(projectDir, ".buddy", "mcp.json")
+	} else {
+		cfgPath = filepath.Join(userHome, ".buddy", "mcp.json")
+	}
+
+	var rawDoc core.Config
+	data, err := os.ReadFile(cfgPath)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return err
+		}
+		rawDoc.MCPServers = make(map[string]core.ServerConfig)
+	} else {
+		if err := json.Unmarshal(data, &rawDoc); err != nil {
+			return fmt.Errorf("parse %s: %w", cfgPath, err)
+		}
+		if rawDoc.MCPServers == nil {
+			rawDoc.MCPServers = make(map[string]core.ServerConfig)
+		}
+	}
+
+	srv, ok := rawDoc.MCPServers[serverName]
+	if !ok {
+		return nil
+	}
+	if srv.OAuth == nil {
+		srv.OAuth = &core.OAuthConfig{}
+	}
+	if authURL != "" {
+		srv.OAuth.AuthURL = authURL
+	}
+	if tokenURL != "" {
+		srv.OAuth.TokenURL = tokenURL
+	}
+	if clientID != "" {
+		srv.OAuth.ClientID = clientID
+	}
+	if clientSecret != "" {
+		srv.OAuth.ClientSecret = clientSecret
+	}
+	if len(scopes) > 0 && len(srv.OAuth.Scopes) == 0 {
+		srv.OAuth.Scopes = append([]string(nil), scopes...)
+	}
+	rawDoc.MCPServers[serverName] = srv
+
+	dir := filepath.Dir(cfgPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	encoded, err := json.MarshalIndent(core.Config{MCPServers: rawDoc.MCPServers}, "", "  ")
+	if err != nil {
+		return err
+	}
+	encoded = append(encoded, '\n')
+
+	tmp, err := os.CreateTemp(dir, ".mcp-oauth-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(encoded); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp.Name(), cfgPath); err != nil {
+		return err
+	}
+	if isProject {
+		if err := core.TrustProject(projectDir, userHome); err != nil {
+			return fmt.Errorf("refresh project MCP trust after saving OAuth config: %w", err)
+		}
+	}
+	return nil
 }
 
 func buildAuthURL(rawAuthURL, clientID, redirectURI, state, codeChallenge string, scopes []string) (string, error) {

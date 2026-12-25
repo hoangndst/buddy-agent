@@ -135,25 +135,21 @@ func (m *Model) updateSideChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			Kind:   ActionSendSideChat,
 			Prompt: prompt,
 		})
-	case "c":
-		if sc.Input == "" {
-			if ans := m.LatestSideChatAnswer(); ans != "" {
-				sc.Copied = true
-				return m, EmitAction(Action{
-					Kind:   ActionCopyFocusedBlock,
-					Prompt: ans,
-				})
-			}
-			return m, nil
+	case "alt+c", "ctrl+y":
+		if ans := m.LatestSideChatAnswer(); ans != "" {
+			sc.Copied = true
+			return m, EmitAction(Action{
+				Kind:   ActionCopyFocusedBlock,
+				Prompt: ans,
+			})
 		}
-		sc.Input += "c"
 		return m, nil
 	case "space", " ":
 		sc.Input += " "
 		sc.Copied = false
 		return m, nil
 	default:
-		if msg.Text != "" && msg.Mod == 0 {
+		if msg.Text != "" && (msg.Mod == 0 || msg.Mod == tea.ModShift) {
 			sc.Input += msg.Text
 			sc.Copied = false
 		}
@@ -209,7 +205,7 @@ func (m *Model) SideChatView(width, height int) []string {
 	if ansi.StringWidth(inputLine) > innerW {
 		inputLine = ansi.Cut(inputLine, ansi.StringWidth(inputLine)-innerW, ansi.StringWidth(inputLine))
 	}
-	hintLine := mutedStyle.Render(ansi.Truncate("Enter send · ↑/↓ scroll · c copy · Esc close", innerW, "…"))
+	hintLine := mutedStyle.Render(ansi.Truncate("Enter send · ↑/↓ scroll · Alt+C copy · Esc close", innerW, "…"))
 
 	reserved := 4 // header + blank + input + hint
 	availMsg := max(0, innerH-reserved)
@@ -256,6 +252,12 @@ func (m *Model) SideChatView(width, height int) []string {
 	return lines
 }
 
+func sideChatSplitWidths(width int) (mainW, sideW int) {
+	sideW = min(max(36, width*38/100), width-50)
+	mainW = max(20, width-sideW-1)
+	return mainW, sideW
+}
+
 // composeSideChatLayout renders the side chat as a right-hand split pane when width >= 120,
 // or as a centered floating drawer overlay on narrower terminals.
 func (m *Model) composeSideChatLayout(mainBody []string, width, height int) []string {
@@ -263,8 +265,7 @@ func (m *Model) composeSideChatLayout(mainBody []string, width, height int) []st
 		return nil
 	}
 	if width >= 120 {
-		sideW := min(max(36, width*38/100), width-50)
-		mainW := max(20, width-sideW-1)
+		mainW, sideW := sideChatSplitWidths(width)
 		sideLines := m.SideChatView(sideW, height)
 		out := make([]string, height)
 		for i := 0; i < height; i++ {

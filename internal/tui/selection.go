@@ -241,10 +241,14 @@ func (m *Model) transcriptBody() (int, int, []string) {
 }
 
 func (m *Model) transcriptLines(height int) []string {
+	return m.transcriptLinesForWidth(height, m.Width)
+}
+
+func (m *Model) transcriptLinesForWidth(height, width int) []string {
 	if m.TranscriptSelectionInProgress() {
 		return m.selection.pinnedLines[:min(height, len(m.selection.pinnedLines))]
 	}
-	return m.Transcript.VisibleLines(height, m.Width)
+	return m.Transcript.VisibleLines(height, width)
 }
 
 func (m *Model) transcriptBodyHeight() int {

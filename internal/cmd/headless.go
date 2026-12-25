@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -85,6 +86,16 @@ func (e *headlessEmitter) handleEvent(ev agent.Event) {
 			"tool_name":    ev.ToolName,
 			"tool_args":    ev.ToolArgs,
 		})
+	case agent.EventToolArgDelta:
+		if ev.ToolArgs != "" {
+			e.emit(map[string]any{
+				"type":         "tool_arg_delta",
+				"step":         ev.Step,
+				"tool_call_id": ev.ToolCallID,
+				"tool_name":    ev.ToolName,
+				"delta":        ev.ToolArgs,
+			})
+		}
 	case agent.EventToolResult:
 		e.emit(map[string]any{
 			"type":         "tool_result",
@@ -183,4 +194,147 @@ func runHeadlessTask(ctx context.Context, f *cmdutil.Factory, task, format strin
 	}
 	emitter.writeJSON(resultPayload)
 	return runErr
+}
+
+// RunHeadlessStream reads NDJSON lines of {"prompt":"..."} from stdin and executes
+// multi-turn headless sessions continuously until EOF, preserving conversation context.
+func RunHeadlessStream(ctx context.Context, f *cmdutil.Factory, stdin io.Reader, outputFormat string) error {
+	if err := validateOutputFormat(outputFormat); err != nil {
+		return err
+	}
+	if stdin == nil {
+		return fmt.Errorf("stdin reader is required for stream-json input")
+	}
+	cfg, err := f.ConfigLoader()
+	if err != nil {
+		return fmt.Errorf("failed to load configuration: %w", err)
+	}
+	workspace := "."
+	model := ""
+	if cfg != nil {
+		if cfg.WorkspaceDir != "" {
+			workspace = cfg.WorkspaceDir
+		}
+		model = cfg.Model
+	}
+
+	emitter := &headlessEmitter{
+		w:      f.IOStreams.Out,
+		stream: outputFormat == outputFormatStreamJSON,
+	}
+
+	var maxStepMu sync.Mutex
+	maxStep := 0
+	eventHandler := func(ev agent.Event) {
+		if ev.Step > 0 {
+			maxStepMu.Lock()
+			if ev.Step > maxStep {
+				maxStep = ev.Step
+			}
+			maxStepMu.Unlock()
+		}
+		emitter.handleEvent(ev)
+	}
+
+	sessionID := generateHeadlessSessionID()
+	engine, cleanup, err := setupEngineWithEventHandlerAndSessionID(ctx, f, eventHandler, sessionID)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	emitter.emit(map[string]any{
+		"type":       "init",
+		"session_id": sessionID,
+		"model":      model,
+		"workspace":  workspace,
+	})
+
+	scanner := bufio.NewScanner(stdin)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+
+	turnIndex := 0
+	var cumulativeUsage persistence.TokenUsage
+	for scanner.Scan() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var req struct {
+			Prompt string `json:"prompt"`
+		}
+		if err := json.Unmarshal([]byte(line), &req); err != nil {
+			err = fmt.Errorf("invalid stream-json input line: %w", err)
+			emitter.writeJSON(map[string]any{
+				"type":       "result",
+				"session_id": sessionID,
+				"is_error":   true,
+				"error":      err.Error(),
+			})
+			return err
+		}
+		prompt := strings.TrimSpace(req.Prompt)
+		if prompt == "" {
+			err := fmt.Errorf("stream-json input line missing non-empty \"prompt\"")
+			emitter.writeJSON(map[string]any{
+				"type":       "result",
+				"session_id": sessionID,
+				"is_error":   true,
+				"error":      err.Error(),
+			})
+			return err
+		}
+
+		turnIndex++
+		var finalText string
+		var runErr error
+		if turnIndex == 1 {
+			finalText, runErr = engine.Run(ctx, prompt)
+		} else {
+			active := engine.ActiveSession()
+			if active == nil {
+				finalText, runErr = engine.Run(ctx, prompt)
+			} else if appendErr := active.AppendUserPrompt(prompt); appendErr != nil {
+				runErr = appendErr
+			} else {
+				turnID := fmt.Sprintf("turn_%d", turnIndex)
+				maxStepMu.Lock()
+				startStep := maxStep + 1
+				maxStepMu.Unlock()
+				finalText, runErr = engine.RunConversationTurn(ctx, sessionID, turnID, active, startStep, engine.MaxSteps(), cumulativeUsage)
+			}
+		}
+
+		if execRes := engine.LastExecutionResult(); execRes != nil {
+			if execRes.SessionID != "" {
+				sessionID = execRes.SessionID
+			}
+			cumulativeUsage = execRes.TokenUsage
+		}
+
+		resultPayload := map[string]any{
+			"type":       "result",
+			"session_id": sessionID,
+			"turn":       turnIndex,
+			"text":       finalText,
+			"usage": headlessUsage{
+				PromptTokens:     cumulativeUsage.PromptTokens,
+				CompletionTokens: cumulativeUsage.CompletionTokens,
+				ReasoningTokens:  cumulativeUsage.ReasoningTokens,
+				TotalTokens:      cumulativeUsage.TotalTokens,
+			},
+			"is_error": runErr != nil,
+		}
+		if runErr != nil {
+			resultPayload["error"] = runErr.Error()
+		}
+		emitter.writeJSON(resultPayload)
+		if runErr != nil {
+			return runErr
+		}
+	}
+	return scanner.Err()
 }

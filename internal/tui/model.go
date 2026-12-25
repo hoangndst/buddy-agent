@@ -248,6 +248,7 @@ const (
 	ActionSendSideChat
 	ActionToggleSidePanel
 	ActionCopyFocusedBlock
+	ActionCopyCodeBlock
 	ActionRemoveImageChip
 )
 

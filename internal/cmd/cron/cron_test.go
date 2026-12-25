@@ -47,12 +47,13 @@ func TestCronCmd_Workflow(t *testing.T) {
 	fields := strings.Fields(got)
 	jobID := fields[2]
 
-	// List shows active job.
-	got, err = run("list")
+	// List shows active job and daemon status columns (gracefully '-' when daemon is not running).
+	got, err = run("list", "--socket", workDir+"/no-such-daemon.sock")
 	if err != nil {
 		t.Fatalf("list failed: %v", err)
 	}
-	if !strings.Contains(got, jobID) || !strings.Contains(got, "active") || !strings.Contains(got, "nightly") {
+	if !strings.Contains(got, jobID) || !strings.Contains(got, "active") || !strings.Contains(got, "nightly") ||
+		!strings.Contains(got, "LAST RUN") || !strings.Contains(got, "ERROR") {
 		t.Fatalf("unexpected list output: %q", got)
 	}
 

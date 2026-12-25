@@ -71,6 +71,8 @@ func RenderBlock(block TranscriptBlock, blocks []TranscriptBlock, width int, str
 		label := statusStyle.Render(icon) + " " + toolStyle.Render(header+elapsed)
 		if block.Collapsed || block.Body == "" {
 			content = label
+		} else if !block.Completed && block.Streaming {
+			content = label + "\n" + block.Body
 		} else {
 			content = label + "\n" + renderToolBody(block)
 		}

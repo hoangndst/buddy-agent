@@ -8,7 +8,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/hoangndst/buddy-agent/internal/tools"
 	"github.com/openai/openai-go"
@@ -21,7 +24,46 @@ const (
 	DefaultAnthropicVersion = "2023-06-01"
 	// DefaultAnthropicMaxTokens is used when GenerateRequest.MaxTokens is unset.
 	DefaultAnthropicMaxTokens = 8192
+	// DefaultCacheKeepaliveInterval is the recommended idle ping interval for Anthropic prompt caches (~5m TTL).
+	DefaultCacheKeepaliveInterval = 4 * time.Minute
 )
+
+// StartCacheKeepalive starts an optional background goroutine that invokes pingFn
+// every interval while ctx is active to keep Anthropic ephemeral prompt caches warm.
+// It is gated on BUDDY_CACHE_KEEPALIVE=true and returns a stop function safe to call multiple times.
+func StartCacheKeepalive(ctx context.Context, interval time.Duration, pingFn func(context.Context) error) func() {
+	if !strings.EqualFold(strings.TrimSpace(os.Getenv("BUDDY_CACHE_KEEPALIVE")), "true") {
+		return func() {}
+	}
+	if pingFn == nil || interval <= 0 {
+		return func() {}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	keepaliveCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-keepaliveCtx.Done():
+				return
+			case <-ticker.C:
+				_ = pingFn(keepaliveCtx)
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			cancel()
+			<-done
+		})
+	}
+}
 
 // AnthropicConfig configures AnthropicProvider.
 type AnthropicConfig struct {
