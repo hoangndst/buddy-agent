@@ -121,3 +121,32 @@ func TestDiffFileListOwnsMouseWheelSelection(t *testing.T) {
 		t.Fatalf("diff list wheel did not select files locally: selected=%d", m.inspection.SelectedFile)
 	}
 }
+
+func TestStyleDiffLineColorsAndRespectsNoColor(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("TERM", "xterm-256color")
+	lines := []string{
+		"diff --git a/foo.go b/foo.go",
+		"--- a/foo.go",
+		"+++ b/foo.go",
+		"@@ -1,2 +1,2 @@",
+		"-old line",
+		"+new line",
+		" context line",
+	}
+	for i, line := range lines {
+		styled := styleDiffLine(line, line)
+		if i < 6 && styled == line {
+			t.Fatalf("expected ANSI styling for diff line %q", line)
+		}
+		if i == 6 && styled != line {
+			t.Fatalf("context line should stay unstyled: %q", styled)
+		}
+	}
+	t.Setenv("NO_COLOR", "1")
+	for _, line := range lines {
+		if got := styleDiffLine(line, line); got != line {
+			t.Fatalf("NO_COLOR should disable diff styling for %q, got %q", line, got)
+		}
+	}
+}

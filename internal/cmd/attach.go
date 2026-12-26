@@ -1,9 +1,7 @@
 package cmd
 
 import (
-	"bufio"
 	"fmt"
-	"os"
 	"os/signal"
 	"strings"
 	"syscall"
@@ -24,7 +22,7 @@ func NewCmdAttach(f *cmdutil.Factory) *cobra.Command {
 		Use:   "attach <session_id>",
 		Short: "Attach to an active or historical daemon session",
 		Args:  cobra.ExactArgs(1),
-		RunE: func(_ *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) error {
 			sessionID := args[0]
 			if socketPath == "" {
 				socketPath = daemon.GetDefaultSocketPath()
@@ -49,16 +47,14 @@ func NewCmdAttach(f *cmdutil.Factory) *cobra.Command {
 			_, _ = fmt.Fprintln(f.IOStreams.Out, "Press Ctrl+C to detach (task continues executing in background).")
 
 			// Handle Ctrl+C for clean detach
-			sigCh := make(chan os.Signal, 1)
-			signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-
-			inputScanner := bufio.NewScanner(f.IOStreams.In)
+			ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
+			defer stop()
 			permCh := cl.Permissions()
 			eventsCh := cl.Events()
 
 			for {
 				select {
-				case <-sigCh:
+				case <-ctx.Done():
 					_, _ = fmt.Fprintf(f.IOStreams.Out, "\nDetaching from session %s. Task continues in background.\n", sessionID)
 					_ = cl.DetachSession(sessionID)
 					return nil
@@ -68,16 +64,13 @@ func NewCmdAttach(f *cmdutil.Factory) *cobra.Command {
 						permCh = nil
 						continue
 					}
-					_, _ = fmt.Fprintf(f.IOStreams.Out, "\n%s Tool %s requests permission with arguments: %+v\nAllow? [y/N]: ",
-						toolStyle.Render("⚡ [PERMISSION REQUIRED]"), req.Tool, req.Arguments)
-					decision := "deny"
-					if inputScanner.Scan() {
-						text := strings.TrimSpace(strings.ToLower(inputScanner.Text()))
-						if text == "y" || text == "yes" {
-							decision = "allow"
-						}
+					decision := terminalDecision(ctx, f.IOStreams, req.Tool, req.Arguments)
+					if ctx.Err() != nil {
+						continue
 					}
-					_ = cl.RespondPermission(req.RequestID, decision)
+					if err := cl.RespondPermission(req.RequestID, string(decision)); err != nil {
+						return fmt.Errorf("respond to tool approval: %w", err)
+					}
 
 				case evt, ok := <-eventsCh:
 					if !ok {

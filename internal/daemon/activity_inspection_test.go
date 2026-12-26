@@ -61,7 +61,7 @@ func TestInspectWorkspaceDiffAttribution(t *testing.T) {
 		}
 	}
 	git("add", ".")
-	git("commit", "-qm", "base")
+	git("commit", "--no-gpg-sign", "-qm", "base")
 	for _, path := range []string{"dirty.txt", "buddy.txt", "unknown.txt"} {
 		if err := os.WriteFile(filepath.Join(workspace, path), []byte("changed\n"), 0600); err != nil {
 			t.Fatal(err)
@@ -126,7 +126,7 @@ func TestInspectWorkspaceDiffFromRepositorySubdirectory(t *testing.T) {
 	write(inside, "before")
 	write(outside, "before")
 	git("add", ".")
-	git("commit", "-qm", "base")
+	git("commit", "--no-gpg-sign", "-qm", "base")
 	write(inside, "dirty at start")
 	write(outside, "outside change")
 	paths, omitted, err := gitChangedPaths(context.Background(), workspace)
@@ -168,7 +168,7 @@ func TestInspectWorkspaceDiffIncludesBothSidesOfStagedRename(t *testing.T) {
 		t.Fatal(err)
 	}
 	git("add", "source.txt")
-	git("commit", "-qm", "base")
+	git("commit", "--no-gpg-sign", "-qm", "base")
 	git("mv", "source.txt", "destination.txt")
 	if err := os.WriteFile(filepath.Join(workspace, "destination.txt"), []byte("++counter;\n++ value\n"+common), 0600); err != nil {
 		t.Fatal(err)
@@ -245,7 +245,7 @@ func TestInspectWorkspaceDiffShowsStagedDeletionAndUntrackedReplacement(t *testi
 		t.Fatal(err)
 	}
 	git("add", "file.txt")
-	git("commit", "-qm", "base")
+	git("commit", "--no-gpg-sign", "-qm", "base")
 	git("rm", "--cached", "file.txt")
 	if err := os.WriteFile(path, []byte("untracked replacement\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -348,7 +348,7 @@ func TestDiffPathTruncatesAtUTF8Boundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	git("add", "unicode.txt")
-	git("commit", "-qm", "base")
+	git("commit", "--no-gpg-sign", "-qm", "base")
 	if err := os.WriteFile(path, []byte(strings.Repeat("界", 100000)), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -377,7 +377,7 @@ func TestGitChangedPathsAndSafeDiffPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	git("add", "tracked.txt")
-	git("commit", "-qm", "initial")
+	git("commit", "--no-gpg-sign", "-qm", "initial")
 	if err := os.WriteFile(filepath.Join(workspace, "tracked.txt"), []byte("Binary files a and b differ\n"), 0600); err != nil {
 		t.Fatal(err)
 	}

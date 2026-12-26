@@ -149,12 +149,24 @@ func TestConversationActionMessagesReachExistingRuntimeCalls(t *testing.T) {
 		syncResult:  &protocol.ConversationSyncResult{ConversationID: "conv-1", ActiveTurnID: "turn-1"},
 	}
 	model := &conversationTUI{client: api, conversation: "conv-1", ui: testTUIModel(80, 24)}
+	model.state = "failed"
+	model.errorText = "previous failure"
 	updated, submit := model.Update(tui.ActionMsg{Action: tui.Action{Kind: tui.ActionSubmitPrompt, Prompt: "queue me", Mode: string(persistence.SubmissionQueue)}})
 	model = updated.(*conversationTUI)
 	if submit == nil {
 		t.Fatal("submit action did not reach the runtime adapter")
 	}
-	if _, ok := submit().(conversationSubmittedMsg); !ok {
+	if model.state != "running" || model.errorText != "" {
+		t.Fatalf("new submission should immediately clear stale status: state=%q error=%q", model.state, model.errorText)
+	}
+	if batch, ok := submit().(tea.BatchMsg); ok {
+		if len(batch) == 0 {
+			t.Fatal("submit action returned empty command batch")
+		}
+		if _, ok := batch[0]().(conversationSubmittedMsg); !ok {
+			t.Fatalf("submit command returned unexpected message")
+		}
+	} else if _, ok := submit().(conversationSubmittedMsg); !ok {
 		t.Fatal("submit action did not call the existing conversation API")
 	}
 	params := <-api.submissions
@@ -202,7 +214,11 @@ func TestConversationTUIBuffersPromptsWhileStartIsPending(t *testing.T) {
 	if model.conversation != "conversation-1" || len(model.pendingStart) != 2 {
 		t.Fatalf("start result did not attach and retain buffered prompts for serialized submission: conversation=%q pending=%+v", model.conversation, model.pendingStart)
 	}
-	batchMsg := followup()
+	scheduled, ok := followup().(tea.BatchMsg)
+	if !ok || len(scheduled) != 2 || !model.shimmerPending {
+		t.Fatal("expected startup commands alongside a working indicator")
+	}
+	batchMsg := scheduled[0]()
 	batch, ok := batchMsg.(tea.BatchMsg)
 	if !ok || len(batch) < 3 {
 		t.Fatalf("start completion did not schedule buffered submission: %T", batchMsg)
@@ -265,7 +281,7 @@ func TestWaitConversationSubmissionTerminalIgnoresPriorTurn(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	err := waitConversationSubmissionEvents(ctx, factory, "conversation-1", "queued-submission", "", events, nil, snapshot,
+	err := waitConversationSubmissionEvents(ctx, factory, "conversation-1", "queued-submission", "", events, nil, nil, snapshot,
 		func() (*protocol.ConversationSyncResult, error) { return &protocol.ConversationSyncResult{}, nil }, func() error { return nil })
 	if err != nil {
 		t.Fatalf("wait for queued target turn: %v", err)
@@ -301,7 +317,7 @@ func TestWaitConversationSubmissionDoesNotTreatUnresolvedTerminalErrorAsSuccess(
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	err := waitConversationSubmissionEvents(ctx, factory, "conversation-1", "failed-submission", "", events, nil,
+	err := waitConversationSubmissionEvents(ctx, factory, "conversation-1", "failed-submission", "", events, nil, nil,
 		snapshot, func() (*protocol.ConversationSyncResult, error) { return &protocol.ConversationSyncResult{}, nil }, func() error { return nil })
 	if err == nil || !strings.Contains(err.Error(), "model failed") || snapshotCalls < 2 {
 		t.Fatalf("terminal event without a targeted status completed the wait: err=%v syncs=%d", err, snapshotCalls)
@@ -317,7 +333,7 @@ func TestWaitConversationSubmissionTerminalReturnsWhenSyncShowsCompletion(t *tes
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	err := waitConversationSubmissionEvents(ctx, factory, "conversation-1", "target-submission", "", nil, nil,
+	err := waitConversationSubmissionEvents(ctx, factory, "conversation-1", "target-submission", "", nil, nil, nil,
 		func(_, _ string) (*protocol.ConversationSyncResult, error) { return completed, nil },
 		func() (*protocol.ConversationSyncResult, error) {
 			return &protocol.ConversationSyncResult{Transcript: []protocol.ConversationTranscriptEntry{{
@@ -358,7 +374,7 @@ func TestWaitConversationSteerResolvesAttachedTurnFromTranscript(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	err := waitConversationSubmissionEvents(ctx, factory, "conversation-1", "steer-submission", "",
-		nil, nil, snapshot, fullSnapshot, func() error { return nil })
+		nil, nil, nil, snapshot, fullSnapshot, func() error { return nil })
 	if err != nil {
 		t.Fatalf("wait for completed turn receiving the steer: %v", err)
 	}
@@ -395,7 +411,7 @@ func TestWaitConversationSubmissionDoesNotDuplicateRenderedFinalText(t *testing.
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	err := waitConversationSubmissionEvents(ctx, factory, "conversation-1", "target-submission", "target-turn",
-		events, nil, snapshot, fullSnapshot, func() error { return nil })
+		events, nil, nil, snapshot, fullSnapshot, func() error { return nil })
 	if err != nil {
 		t.Fatalf("wait for target completion after final text: %v", err)
 	}
@@ -430,7 +446,7 @@ func TestWaitConversationSubmissionRecoversFinalAfterCommentaryTextComplete(t *t
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	err := waitConversationSubmissionEvents(ctx, factory, "conversation-1", "target-submission", "target-turn",
-		events, nil, snapshot, fullSnapshot, func() error { return nil })
+		events, nil, nil, snapshot, fullSnapshot, func() error { return nil })
 	if err != nil {
 		t.Fatalf("wait for final answer after commentary: %v", err)
 	}
@@ -608,19 +624,19 @@ func TestConversationTUIWelcomeResizesToNarrowFallback(t *testing.T) {
 	updated, _ := standard.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	standard = updated.(*conversationTUI)
 	standardView := ansi.Strip(standard.View().Content)
-	if !strings.Contains(standardView, "╭─ Buddy Agent") || !strings.Contains(standardView, "Tips for getting started") || !strings.Contains(standardView, "╰") {
+	if !strings.Contains(standardView, "╭─ Buddy") || !strings.Contains(standardView, "Start anywhere") || !strings.Contains(standardView, "How I work") || !strings.Contains(standardView, "╰") {
 		t.Fatalf("standard welcome panel was clipped: %q", standardView)
 	}
 	rows := strings.Split(standardView, "\n")
 	if len(rows) > 24 {
 		t.Fatalf("standard welcome has %d rows for a 24-row terminal", len(rows))
 	}
-	if !strings.HasPrefix(rows[0], "╭─ Buddy Agent") {
+	if !strings.HasPrefix(rows[0], "╭─ Buddy") {
 		t.Fatalf("welcome panel should start at the top without a duplicate header: %q", rows[:min(3, len(rows))])
 	}
 	standard.appendBlock(TranscriptBlock{ID: "user-prompt", Kind: BlockUserMessage, Body: "Start a conversation"})
 	transcriptView := ansi.Strip(standard.View().Content)
-	if strings.Contains(transcriptView, "Welcome back!") || strings.Contains(transcriptView, "Tips for getting started") {
+	if strings.Contains(transcriptView, "Hey, I'm Buddy.") || strings.Contains(transcriptView, "Start anywhere") {
 		t.Fatalf("welcome panel remained after transcript content appeared: %q", transcriptView)
 	}
 
@@ -803,21 +819,24 @@ func TestConversationTUIMouseDragCopiesTranscriptSelection(t *testing.T) {
 	model := &conversationTUI{ui: testTUIModel(80, 8)}
 	model.ui.SetScreenContent(tui.ScreenContent{Header: []string{"header"}, Footer: []string{"footer"}})
 	model.appendBlock(TranscriptBlock{Kind: BlockUserMessage, Body: "copy this text"})
-	if _, cmd := model.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: 2, Y: 1}); cmd != nil {
+	if _, cmd := model.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: 2, Y: 2}); cmd != nil {
 		t.Fatal("mouse press unexpectedly ran a command")
 	}
-	if _, cmd := model.Update(tea.MouseMotionMsg{Button: tea.MouseLeft, X: 5, Y: 1}); cmd != nil {
+	if _, cmd := model.Update(tea.MouseMotionMsg{Button: tea.MouseLeft, X: 5, Y: 2}); cmd != nil {
 		t.Fatal("mouse drag unexpectedly ran a command")
 	}
-	_, cmd := model.Update(tea.MouseReleaseMsg{Button: tea.MouseLeft, X: 5, Y: 1})
+	_, cmd := model.Update(tea.MouseReleaseMsg{Button: tea.MouseLeft, X: 5, Y: 2})
 	if cmd == nil || fmt.Sprint(cmd()) != "copy" {
 		t.Fatalf("mouse release clipboard command = %v", cmd)
 	}
-	for _, mod := range []tea.KeyMod{tea.ModCtrl, tea.ModSuper} {
-		_, cmd := model.Update(tea.KeyPressMsg{Code: 'c', Mod: mod})
-		if cmd == nil || fmt.Sprint(cmd()) != "copy" {
-			t.Fatalf("copy shortcut with modifier %v did not copy the selection", mod)
-		}
+
+	_, cmd = model.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModSuper})
+	if cmd == nil || fmt.Sprint(cmd()) != "copy" {
+		t.Fatalf("Super+C should copy selected text, got %v", cmd)
+	}
+	_, cmd = model.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	if cmd == nil || cmd() != (tea.QuitMsg{}) {
+		t.Fatalf("Ctrl+C without selected text should quit, got %v", cmd)
 	}
 }
 
@@ -829,8 +848,8 @@ func TestConversationTUICopyNoticeClearsSelectionWhenViewportShrinks(t *testing.
 	}
 	m.appendBlock(TranscriptBlock{Kind: BlockUserMessage, Body: strings.Join(lines, "\n")})
 	m.View()
-	m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: 2, Y: 2})
-	_, cmd := m.Update(tea.MouseReleaseMsg{Button: tea.MouseLeft, X: 8, Y: 2})
+	m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: 4, Y: 2})
+	_, cmd := m.Update(tea.MouseReleaseMsg{Button: tea.MouseLeft, X: 10, Y: 2})
 	if cmd == nil {
 		t.Fatal("mouse release did not copy the selected text")
 	}
@@ -845,10 +864,17 @@ func TestConversationTUICopyNoticeClearsSelectionWhenViewportShrinks(t *testing.
 	}
 	_, cmd = m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
 	if cmd == nil {
-		t.Fatal("Ctrl+C without a selection did not return a command")
+		t.Fatal("Ctrl+C with recent selection did not return a command")
+	}
+	if got := fmt.Sprint(cmd()); !strings.HasPrefix(got, "line ") {
+		t.Fatalf("first Ctrl+C returned %q, want last transcript selection", got)
+	}
+	_, cmd = m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	if cmd == nil {
+		t.Fatal("second Ctrl+C without a selection did not return a command")
 	}
 	if msg := cmd(); msg != (tea.QuitMsg{}) {
-		t.Fatalf("Ctrl+C without a selection returned %T (%v), want quit", msg, msg)
+		t.Fatalf("second Ctrl+C without a selection returned %T (%v), want quit", msg, msg)
 	}
 }
 
@@ -896,7 +922,7 @@ func TestConversationTUICopyCommandInAlternateScreen(t *testing.T) {
 	enteredAltScreen := sync.OnceFunc(func() { close(altScreen) })
 	var clipboardOnce sync.Once
 	var clipboardOutput string
-	expected := ansi.SetClipboard(ansi.SystemClipboard, "Hello\n\nHi there 👋")
+	expected := ansi.SetClipboard(ansi.SystemClipboard, "# Buddy Conversation Transcript\n\n## You\n\nHello\n\n## Buddy\n\nHi there 👋\n\n")
 	output := terminalOutputFunc(func(p []byte) (int, error) {
 		data := string(p)
 		if strings.Contains(data, ansi.SetModeAltScreenSaveCursor) {
@@ -947,8 +973,9 @@ func TestConversationTUICopyLastAfterCopyingTranscript(t *testing.T) {
 	model := &conversationTUI{ui: testTUIModel(80, 24)}
 	model.appendBlock(TranscriptBlock{Kind: BlockUserMessage, Body: "question"})
 	model.appendBlock(TranscriptBlock{Kind: BlockAssistantMessage, Body: "answer"})
-	if cmd := model.handlePromptInput("/copy"); cmd == nil || fmt.Sprint(cmd()) != "question\n\nanswer" {
-		t.Fatal("/copy did not include the full transcript")
+	wantCopy := "# Buddy Conversation Transcript\n\n## You\n\nquestion\n\n## Buddy\n\nanswer\n\n"
+	if cmd := model.handlePromptInput("/copy"); cmd == nil || fmt.Sprint(cmd()) != wantCopy {
+		t.Fatalf("/copy = %q, want %q", fmt.Sprint(cmd()), wantCopy)
 	}
 	if cmd := model.handlePromptInput("/copy-last"); cmd == nil || fmt.Sprint(cmd()) != "answer" {
 		t.Fatal("/copy-last did not copy the answer after /copy")
@@ -1058,7 +1085,9 @@ func TestConversationTUIKeepsCompletedOutputAcrossSyncs(t *testing.T) {
 	api.syncResult = &protocol.ConversationSyncResult{ConversationID: "conv-1", WorkerEpoch: "worker-1", EventWatermark: 5,
 		Transcript: []protocol.ConversationTranscriptEntry{firstPrompt, answer, nextPrompt}}
 	_, sync = m.Update(m.submit(nextPrompt.Content, persistence.SubmissionQueue)())
-	m.Update(sync())
+	for _, msg := range runBatchCommand(sync) {
+		m.Update(msg)
+	}
 	openOutput("next prompt", 5)
 }
 
@@ -1078,13 +1107,13 @@ func TestConversationTUIRestoresToolActivityFromHistory(t *testing.T) {
 		},
 	})
 	blocks := m.ui.Transcript.Blocks
-	if len(blocks) != 5 {
-		t.Fatalf("expected five transcript blocks, got %+v", blocks)
+	if len(blocks) != 4 {
+		t.Fatalf("expected four transcript blocks, got %+v", blocks)
 	}
 	answer, group, call := blocks[0], blocks[1], blocks[2]
 	if answer.Body != entry.Content || group.Kind != BlockActivityGroup || !group.Collapsed || call.Kind != BlockToolActivity ||
 		call.Activity == nil || call.Activity.Summary != "git status --short" || call.Body != "On branch main" ||
-		blocks[3].Kind != BlockActivityGroup || blocks[3].OmittedActivities != 1 || blocks[4].Body != "All done." {
+		group.OmittedActivities != 1 || blocks[3].Body != "All done." {
 		t.Fatalf("history activity was not restored in transcript order: %+v", blocks)
 	}
 }
@@ -1137,6 +1166,27 @@ func TestReadConversationSnapshotTargetsLatestAttachedTurnWithoutAssistantRows(t
 	}
 	if len(api.syncParams) != 2 || api.syncParams[1].TargetTurnID != "interrupted-turn" {
 		t.Fatalf("snapshot targeted stale assistant turn instead of latest associated turn: %+v", api.syncParams)
+	}
+	if api.syncParams[0].OmitTurns {
+		t.Fatal("snapshot omitted persisted turn timing data")
+	}
+}
+
+func TestRestoredTurnTimingsKeepsFinishedTurnsOnly(t *testing.T) {
+	turns := []protocol.ConversationTurnState{
+		{TurnID: "done", Status: string(persistence.StatusCompleted), StartedAt: "2026-01-02T03:04:05Z", FinishedAt: "2026-01-02T03:04:08Z"},
+		{TurnID: "failed", Status: string(persistence.StatusFailed), StartedAt: "2026-01-02T03:04:05Z", FinishedAt: "2026-01-02T03:04:09Z"},
+		{TurnID: "active", Status: string(persistence.StatusRunning), StartedAt: "2026-01-02T03:04:05Z"},
+	}
+	got := restoredTurnTimings(turns)
+	if len(got) != 2 {
+		t.Fatalf("timings=%+v, want two finished turns", got)
+	}
+	if got["done"].StartedAt.Format(time.RFC3339) != "2026-01-02T03:04:05Z" || got["done"].FinishedAt.Format(time.RFC3339) != "2026-01-02T03:04:08Z" || got["done"].Failed {
+		t.Fatalf("completed turn timing=%+v", got["done"])
+	}
+	if !got["failed"].Failed {
+		t.Fatalf("failed turn timing=%+v", got["failed"])
 	}
 }
 
@@ -1876,11 +1926,11 @@ func TestConversationTUIEmptyAssistantRendering(t *testing.T) {
 		t.Fatalf("empty completed assistant rendered %q", got)
 	}
 	got, _ := model.renderBlock(TranscriptBlock{Kind: BlockAssistantMessage, Role: "assistant", Streaming: true}, 80)
-	if !strings.Contains(got, "Working…") {
+	if !strings.Contains(got, "Thinking through it…") || !strings.Contains(got, "◆") {
 		t.Fatalf("empty streaming assistant rendered %q", got)
 	}
 	model.state = "running"
-	if got := model.View().Content; !strings.Contains(got, "Working…") {
+	if got := model.View().Content; !strings.Contains(got, "esc to interrupt") {
 		t.Fatalf("empty running conversation rendered %q", got)
 	}
 }
@@ -1926,7 +1976,7 @@ func TestConversationTUIApprovalTakesPrecedenceOverInspection(t *testing.T) {
 			if overlay == "loading diff" {
 				m.Update(diffInspectMsg{generation: m.inspectionGeneration, result: &protocol.DiffInspectResult{}})
 			}
-			if view := m.View().Content; !strings.Contains(view, "bash · turn-1") || !strings.Contains(view, "echo approval details") ||
+			if view := m.View().Content; !strings.Contains(view, "Would you like to run this command?") || !strings.Contains(view, "echo approval details") ||
 				strings.Contains(view, "Working tree diff") || strings.Contains(view, "Tool output") {
 				t.Fatalf("approval request did not take precedence: %q", view)
 			}
@@ -2261,8 +2311,8 @@ func TestConversationTUICompletionReservesViewportRows(t *testing.T) {
 	if got := model.completionRows(); got != 8 {
 		t.Fatalf("completion rows = %d, want 8", got)
 	}
-	if got := model.viewportHeight(); got != 8 {
-		t.Fatalf("transcript viewport height = %d, want 8 after reserving completion rows", got)
+	if got := model.viewportHeight(); got != 9 {
+		t.Fatalf("transcript viewport height = %d, want 9 after reserving completion rows", got)
 	}
 	visible := 0
 	for _, line := range strings.Split(model.View().Content, "\n") {
@@ -2289,7 +2339,7 @@ func TestConversationTUIResponsiveLayoutsStayWithinTerminal(t *testing.T) {
 			if !view.AltScreen {
 				t.Fatal("interactive view did not enable alternate screen")
 			}
-			if size.width == 80 && size.height == 24 && !strings.Contains(ansi.Strip(view.Content), "Tips for getting started") {
+			if size.width == 80 && size.height == 24 && !strings.Contains(ansi.Strip(view.Content), "Start anywhere") {
 				t.Fatal("empty conversation did not show its ready state")
 			}
 			lines := strings.Split(view.Content, "\n")
@@ -2319,10 +2369,335 @@ func TestConversationTUIOneRowPrioritizesComposerOrApproval(t *testing.T) {
 		Tool: "bash", Arguments: map[string]any{"command": "go test ./..."},
 	}})
 	view = model.View()
-	if strings.TrimSpace(view.Content) != "1 2 3 4" {
+	if strings.TrimSpace(view.Content) != "3 Deny · Resize to inspect" {
 		t.Fatalf("one-row approval view = %q, want only actionable keys", view.Content)
 	}
 	if model.ui.Composer.Editor.Value() != "keep this draft" {
 		t.Fatalf("approval layout changed the composer draft: %q", model.ui.Composer.Editor.Value())
+	}
+}
+
+func TestConversationSyncCannotEraseNewApprovalOrReopenResolvedOne(t *testing.T) {
+	req := protocol.PermissionRequestNotification{ConversationID: "conversation", TurnID: "turn", RequestID: "request", Tool: "bash", Arguments: map[string]any{"command": "pwd"}}
+	api := &conversationAPITestDouble{syncResult: &protocol.ConversationSyncResult{ConversationID: req.ConversationID}}
+	m := &conversationTUI{client: api, ui: testTUIModel(80, 24), conversation: req.ConversationID}
+	beforeRequest := m.syncConversation()()
+	m.Update(permissionRequestMsg(req))
+	_, refresh := m.Update(beforeRequest)
+	if refresh == nil || m.activeApproval() == nil {
+		t.Fatal("stale initial sync erased the live permission request")
+	}
+	api.syncResult = &protocol.ConversationSyncResult{ConversationID: req.ConversationID, PendingApprovals: []protocol.PermissionRequestNotification{req}}
+	beforeReply := refresh()
+	m.Update(permissionRespondedMsg{requestID: req.RequestID, generation: m.activeApproval().generation})
+	_, refresh = m.Update(beforeReply)
+	if refresh == nil || m.activeApproval() != nil {
+		t.Fatal("stale sync reopened a resolved request")
+	}
+	api.syncResult = &protocol.ConversationSyncResult{ConversationID: req.ConversationID, WorkerEpoch: "current"}
+	m.Update(refresh())
+	if m.workerEpoch != "current" || m.activeApproval() != nil {
+		t.Fatal("fresh sync failed to restore the conversation")
+	}
+}
+
+func TestEscapeInterruptsRunningTurnAndKeepsDraft(t *testing.T) {
+	api := &conversationAPITestDouble{syncResult: &protocol.ConversationSyncResult{ConversationID: "conv", ActiveTurnID: "turn"}}
+	m := &conversationTUI{client: api, conversation: "conv", state: "running", shimmerPending: true, ui: testTUIModel(80, 24)}
+	m.ui.Composer.SetValue("draft", 80, 24)
+	_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	if cmd == nil {
+		t.Fatal("Esc did not request interruption")
+	}
+	cmd()
+	if len(api.interrupts) != 1 || api.interrupts[0].TurnID != "turn" || m.ui.Composer.Editor.Value() != "draft" {
+		t.Fatal("Esc must interrupt only the active turn and preserve the draft")
+	}
+}
+
+type queuedUpdateTestDouble struct {
+	conversationAPITestDouble
+	updates []protocol.ConversationUpdateQueuedParams
+}
+
+func (q *queuedUpdateTestDouble) UpdateQueuedConversation(params protocol.ConversationUpdateQueuedParams) (*protocol.ConversationUpdateQueuedResult, error) {
+	q.updates = append(q.updates, params)
+	return &protocol.ConversationUpdateQueuedResult{
+		ConversationID: params.ConversationID,
+		SubmissionID:   params.SubmissionID,
+		Prompt:         params.Prompt,
+	}, nil
+}
+
+func execTUICmds(m *conversationTUI, cmd tea.Cmd) {
+	if cmd == nil {
+		return
+	}
+	msg := cmd()
+	if batch, ok := msg.(tea.BatchMsg); ok {
+		for _, sub := range batch {
+			execTUICmds(m, sub)
+		}
+		return
+	}
+	if _, isTick := msg.(shimmerTickMsg); isTick {
+		return
+	}
+	_, next := m.Update(msg)
+	execTUICmds(m, next)
+}
+
+func TestQueuedPromptEditPickerSubmitAndCancel(t *testing.T) {
+	api := &queuedUpdateTestDouble{
+		conversationAPITestDouble: conversationAPITestDouble{
+			syncResult: &protocol.ConversationSyncResult{ConversationID: "conv-1"},
+		},
+	}
+	m := &conversationTUI{
+		client:               api,
+		conversation:         "conv-1",
+		state:                "running",
+		shimmerPending:       true,
+		ui:                   testTUIModel(80, 24),
+		queued:               []string{"original prompt"},
+		queuedPrompts:        map[string]string{"sub-1": "original prompt"},
+		queuedPromptOrder:    []string{"sub-1"},
+		queuedPromptStatuses: map[string]string{"sub-1": string(persistence.SubmissionQueued)},
+	}
+	m.ui.Composer.SetValue("in-progress draft", 80, 24)
+
+	// Alt+Q emits ActionOpenQueuedPicker even when composer has a draft.
+	_, cmd := m.Update(tea.KeyPressMsg{Code: 'q', Mod: tea.ModAlt})
+	if cmd == nil {
+		t.Fatal("alt+q did not emit ActionOpenQueuedPicker")
+	}
+	execTUICmds(m, cmd)
+	if m.ui.Picker != tui.PickerQueuedPrompt {
+		t.Fatalf("picker = %v, want PickerQueuedPrompt", m.ui.Picker)
+	}
+
+	// Select queued prompt -> loads into composer edit mode.
+	_, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatal("Enter in queued picker did not emit selection")
+	}
+	execTUICmds(m, cmd)
+	if m.editingSubmissionID != "sub-1" || m.ui.Composer.Editor.Value() != "original prompt" {
+		t.Fatalf("edit mode state = id:%q val:%q", m.editingSubmissionID, m.ui.Composer.Editor.Value())
+	}
+
+	// Esc cancels edit mode, restores draft, and does NOT interrupt running turn.
+	_, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	if cmd != nil || len(api.interrupts) != 0 {
+		t.Fatalf("Esc during queued edit interrupted running turn: cmd=%v interrupts=%d", cmd, len(api.interrupts))
+	}
+	if m.editingSubmissionID != "" || m.ui.Composer.Editor.Value() != "in-progress draft" {
+		t.Fatalf("Esc did not restore draft: id=%q val=%q", m.editingSubmissionID, m.ui.Composer.Editor.Value())
+	}
+
+	// Re-open, select, modify, and submit -> calls UpdateQueuedConversation.
+	_, cmd = m.Update(tea.KeyPressMsg{Code: 'q', Mod: tea.ModAlt})
+	execTUICmds(m, cmd)
+	_, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	execTUICmds(m, cmd)
+	m.ui.Composer.SetValue("updated prompt", 80, 24)
+	_, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatal("Enter in queued edit mode did not emit ActionSubmitPrompt")
+	}
+	actionMsg := cmd()
+	_, updateCmd := m.Update(actionMsg)
+	if updateCmd == nil {
+		t.Fatal("ActionSubmitPrompt during edit mode did not trigger UpdateQueuedConversation")
+	}
+	updatedMsg := updateCmd()
+	if len(api.updates) != 1 || api.updates[0].SubmissionID != "sub-1" || api.updates[0].Prompt != "updated prompt" {
+		t.Fatalf("UpdateQueuedConversation calls = %#v", api.updates)
+	}
+	_, _ = m.Update(updatedMsg)
+	if m.queuedPrompts["sub-1"] != "updated prompt" {
+		t.Fatalf("queuedPrompts not updated: %#v", m.queuedPrompts)
+	}
+}
+
+func TestCtrlCCopiesLastTranscriptSelection(t *testing.T) {
+	m := &conversationTUI{
+		ui:                      testTUIModel(80, 24),
+		lastTranscriptSelection: "copied text",
+		copyNoticeUntil:         time.Now().Add(2 * time.Second),
+	}
+	_, cmd := m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	if cmd == nil {
+		t.Fatal("ctrl+c did not emit clipboard copy for lastTranscriptSelection")
+	}
+	msg := cmd()
+	if _, isQuit := msg.(tea.QuitMsg); isQuit {
+		t.Fatal("ctrl+c quit instead of copying lastTranscriptSelection")
+	}
+	if m.noticeText != "Copied selection." {
+		t.Fatalf("noticeText = %q, want Copied selection.", m.noticeText)
+	}
+}
+
+func TestInlineShellOutRunsInWorkspace(t *testing.T) {
+	ws := t.TempDir()
+	m := &conversationTUI{
+		ctx:       context.Background(),
+		workspace: ws,
+		ui:        testTUIModel(80, 24),
+	}
+	cmd := m.handlePromptInput("!echo buddy-shell-ok")
+	if cmd == nil {
+		t.Fatal("expected shell command tea.Cmd")
+	}
+	if len(m.ui.Transcript.Blocks) != 1 || m.ui.Transcript.Blocks[0].Kind != BlockToolActivity {
+		t.Fatalf("expected pending shell tool block, got %+v", m.ui.Transcript.Blocks)
+	}
+	resMsg := cmd()
+	_, _ = m.Update(resMsg)
+	block := m.ui.Transcript.Blocks[0]
+	if !block.Completed || !strings.Contains(block.Body, "buddy-shell-ok") {
+		t.Fatalf("shell block did not complete with output: %+v", block)
+	}
+	if block.Activity == nil || block.Activity.ExitCode == nil || *block.Activity.ExitCode != 0 {
+		t.Fatalf("expected exit code 0, got %+v", block.Activity)
+	}
+	// Verify capped output writer truncates large output without buffering past inlineShellMaxBytes.
+	var cb cappedBuffer
+	cb.maxBytes = 10
+	n, err := cb.Write([]byte("0123456789abcdef"))
+	if err != nil || n != 16 {
+		t.Fatalf("cappedBuffer.Write = (%d, %v), want (16, nil)", n, err)
+	}
+	got := cb.String()
+	if !strings.HasPrefix(got, "0123456789") || !strings.Contains(got, "truncated") {
+		t.Fatalf("unexpected cappedBuffer output: %q", got)
+	}
+}
+
+func TestRichSlashCommandsThemePlanModelContextCompact(t *testing.T) {
+	t.Cleanup(func() { tui.SetTheme("buddy") })
+	m := &conversationTUI{
+		ctx:         context.Background(),
+		workspace:   t.TempDir(),
+		startParams: protocol.ConversationStartParams{Model: "gpt-5.4", MaxContextTokens: 1000},
+		ui:          testTUIModel(100, 24),
+	}
+	// /theme picker & switch
+	m.handlePromptInput("/theme")
+	if m.ui.Picker != tui.PickerTheme {
+		t.Fatalf("expected PickerTheme, got %v", m.ui.Picker)
+	}
+	foundTokyo := false
+	for _, c := range m.ui.Choices {
+		if c.ID == "tokyo-night" {
+			foundTokyo = true
+		}
+	}
+	if !foundTokyo {
+		t.Fatal("/theme picker missing tokyo-night")
+	}
+	_, _ = m.ui.Update(tui.Event{Kind: tui.EventPickerClosed})
+	m.handlePromptInput("/theme gruvbox")
+	if tui.ActiveTheme() != "gruvbox" {
+		t.Fatalf("expected active theme gruvbox, got %q", tui.ActiveTheme())
+	}
+	m.handlePromptInput("/theme bogus")
+	if !strings.Contains(m.errorText, "Unknown theme") {
+		t.Fatalf("expected unknown theme error, got %q", m.errorText)
+	}
+	// /plan toggle
+	m.handlePromptInput("/plan")
+	if !m.planMode {
+		t.Fatal("expected planMode true after /plan")
+	}
+	m.handlePromptInput("/plan")
+	if m.planMode {
+		t.Fatal("expected planMode false after second /plan")
+	}
+	// /model picker & switch
+	m.handlePromptInput("/model")
+	if m.ui.Picker != tui.PickerModel {
+		t.Fatalf("expected PickerModel, got %v", m.ui.Picker)
+	}
+	foundActive := false
+	for _, c := range m.ui.Choices {
+		if c.ID == "gpt-5.4" {
+			foundActive = true
+		}
+	}
+	if !foundActive {
+		t.Fatal("/model picker missing active model gpt-5.4")
+	}
+	_, _ = m.ui.Update(tui.Event{Kind: tui.EventPickerClosed})
+	m.handlePromptInput("/model o3-mini")
+	if m.startParams.Model != "o3-mini" {
+		t.Fatalf("expected model switched to o3-mini, got %q", m.startParams.Model)
+	}
+	// /context breakdown
+	m.handlePromptInput("/context")
+	ctxBody := m.ui.Transcript.Blocks[len(m.ui.Transcript.Blocks)-1].Body
+	if !strings.Contains(ctxBody, "o3-mini") || !strings.Contains(ctxBody, "gruvbox") || !strings.Contains(ctxBody, "/ 1000 tokens") {
+		t.Fatalf("unexpected /context output: %q", ctxBody)
+	}
+	// /compact notice
+	m.handlePromptInput("/compact")
+	if !strings.Contains(m.ui.Transcript.Blocks[len(m.ui.Transcript.Blocks)-1].Body, "compaction") {
+		t.Fatal("/compact did not append compaction notice")
+	}
+}
+
+func TestLoadSyncNoticeTodosAndViewportOverhead(t *testing.T) {
+	m := &conversationTUI{
+		conversation:    "conv-1",
+		workerEpoch:     "ep-1",
+		state:           "ready",
+		ui:              testTUIModel(80, 24),
+		noticeText:      "Copied selection.",
+		copyNoticeUntil: time.Now().Add(5 * time.Second),
+	}
+	m.ui.Todos = []tui.TodoItem{
+		{ID: "1", Content: "Task one", Status: "pending"},
+		{ID: "2", Content: "Task two", Status: "in_progress"},
+	}
+
+	// Same-conversation sync preserves active notice and todos.
+	m.loadSync(&protocol.ConversationSyncResult{
+		ConversationID: "conv-1",
+		WorkerEpoch:    "ep-1",
+		State:          "completed",
+	})
+	if m.noticeText != "Copied selection." {
+		t.Fatalf("loadSync cleared active noticeText: %q", m.noticeText)
+	}
+	if len(m.ui.Todos) != 2 {
+		t.Fatalf("same-conversation loadSync cleared todos: %+v", m.ui.Todos)
+	}
+
+	// viewportOverhead counts non-running status rows and todo rows.
+	base := &conversationTUI{state: "ready", ui: testTUIModel(80, 24)}
+	if diff := m.viewportOverhead() - base.viewportOverhead(); diff < 5 {
+		t.Fatalf("viewportOverhead delta = %d (got %d vs %d), want >= 5 (status+notice+todos)", diff, m.viewportOverhead(), base.viewportOverhead())
+	}
+
+	// /clear clears todos.
+	m.handlePromptInput("/clear")
+	if len(m.ui.Todos) != 0 {
+		t.Fatalf("/clear did not clear todos: %+v", m.ui.Todos)
+	}
+
+	// Conversation switch clears todos and expired/old notice.
+	m.ui.Todos = []tui.TodoItem{{ID: "3", Content: "Old task", Status: "pending"}}
+	m.noticeText = "Stale notice"
+	m.loadSync(&protocol.ConversationSyncResult{
+		ConversationID: "conv-2",
+		WorkerEpoch:    "ep-2",
+		State:          "ready",
+	})
+	if len(m.ui.Todos) != 0 {
+		t.Fatalf("conversation switch did not clear todos: %+v", m.ui.Todos)
+	}
+	if m.noticeText != "" {
+		t.Fatalf("conversation switch did not clear notice: %q", m.noticeText)
 	}
 }

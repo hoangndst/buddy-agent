@@ -1,6 +1,8 @@
 package tui
 
 import (
+	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 	"os"
 	"path/filepath"
 	"strings"
@@ -61,5 +63,45 @@ func TestComposerHistoryRestoresDraft(t *testing.T) {
 	}
 	if got, ok := composer.Next(); !ok || got != "draft" {
 		t.Fatalf("history next = %q, %t; want restored draft", got, ok)
+	}
+}
+
+func TestNewlinesGrowBeforeScrolling(t *testing.T) {
+	c := NewComposer(nil)
+	c.SetValue("first", 172, 52)
+	for i := 1; i <= 15; i++ {
+		c.Update(tea.KeyPressMsg{Code: tea.KeyEnter, Mod: tea.ModShift}, 172, 52, "")
+		if c.Editor.LineCount() != i+1 || c.Editor.ScrollYOffset() != max(0, i+1-12) {
+			t.Fatalf("newline %d: lines %d offset %d", i, c.Editor.LineCount(), c.Editor.ScrollYOffset())
+		}
+		if i < 12 && !strings.HasPrefix(ansi.Strip(c.Editor.View()), "› first") {
+			t.Fatal("lost first row")
+		}
+	}
+}
+
+func TestComposerImageCompletionKeepsAtPrefixAndMidPromptCursor(t *testing.T) {
+	workspace := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workspace, "diagram.png"), []byte("png"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c := NewComposer(nil)
+	c.SetValue("check @dia please", 80, 24)
+	c.Editor.MoveToBegin()
+	c.Editor.SetCursorColumn(len("check @dia"))
+	c.UpdateCompletion(workspace)
+	if c.CompletionKind() != "file" || len(c.CompletionFiles()) != 1 || c.CompletionFiles()[0] != "diagram.png" {
+		t.Fatalf("unexpected file completion: kind=%q files=%v", c.CompletionKind(), c.CompletionFiles())
+	}
+	if !c.AcceptCompletion(false) {
+		t.Fatal("expected completion to be accepted")
+	}
+	want := "check @diagram.png please"
+	if got := c.Editor.Value(); got != want {
+		t.Fatalf("value = %q, want %q", got, want)
+	}
+	wantCol := len("check @diagram.png")
+	if gotCol := c.Editor.Column(); gotCol != wantCol {
+		t.Fatalf("cursor column = %d, want %d", gotCol, wantCol)
 	}
 }

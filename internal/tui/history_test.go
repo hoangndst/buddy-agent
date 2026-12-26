@@ -8,6 +8,28 @@ import (
 	"testing"
 )
 
+func TestInputHistorySkipsCorruptAndOversizedRecords(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.jsonl")
+	valid := func(prompt string) string {
+		return fmt.Sprintf(`{"prompt":%q,"timestamp":1}`+"\n", prompt)
+	}
+	content := valid("before") + "not-json\n" + `{"prompt":"` + strings.Repeat("x", inputHistoryEntryMaxBytes+1) + `"}` + "\n" + valid("after")
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	history, err := NewInputHistoryRing(path)
+	if err != nil {
+		t.Fatalf("load history with malformed records: %v", err)
+	}
+	if len(history.entries) != 2 {
+		t.Fatalf("loaded %d entries, want valid records around corrupt lines", len(history.entries))
+	}
+	if history.entries[0].Prompt != "before" || history.entries[1].Prompt != "after" {
+		t.Fatalf("loaded prompts = %#v, want before and after", history.entries)
+	}
+}
+
 func TestInputHistoryRingPersistenceNavigationAndLimit(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "nested", "history.jsonl")
 	h, err := NewInputHistoryRing(path)

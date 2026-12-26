@@ -379,8 +379,162 @@ func (s *SQLiteStore) Migrate(ctx context.Context) error {
 			return fmt.Errorf("failed to bump PRAGMA user_version to 5: %w", err)
 		}
 	}
+	if currentVersion < 6 {
+		tx, err := s.writerDB.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin migration 006: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		if _, err := tx.ExecContext(ctx, `
+ ALTER TABLE conversation_provider_profiles ADD COLUMN policy_sandbox TEXT NOT NULL DEFAULT '';
+ ALTER TABLE conversation_provider_profiles ADD COLUMN policy_approval TEXT NOT NULL DEFAULT '';
+ ALTER TABLE conversation_provider_profiles ADD COLUMN policy_network TEXT NOT NULL DEFAULT '';
+ PRAGMA user_version = 6;`); err != nil {
+			return fmt.Errorf("apply migration 006: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit migration 006: %w", err)
+		}
+	}
+
+	if currentVersion < 7 {
+		migration007 := `
+		CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(
+			session_id UNINDEXED,
+			conversation_id UNINDEXED,
+			role UNINDEXED,
+			content,
+			tokenize='unicode61'
+		);
+
+		CREATE TRIGGER IF NOT EXISTS trg_turns_fts_insert
+		AFTER INSERT ON turns
+		BEGIN
+			INSERT INTO turns_fts(rowid, session_id, conversation_id, role, content)
+			VALUES (
+				NEW.rowid,
+				NEW.session_id,
+				COALESCE((SELECT id FROM sessions WHERE id = NEW.session_id AND interaction_kind = 'conversation'), ''),
+				NEW.role,
+				NEW.content
+			);
+		END;
+
+		CREATE TRIGGER IF NOT EXISTS trg_turns_fts_delete
+		AFTER DELETE ON turns
+		BEGIN
+			DELETE FROM turns_fts WHERE rowid = OLD.rowid;
+		END;
+
+		CREATE TRIGGER IF NOT EXISTS trg_turns_fts_update
+		AFTER UPDATE ON turns
+		BEGIN
+			DELETE FROM turns_fts WHERE rowid = OLD.rowid;
+			INSERT INTO turns_fts(rowid, session_id, conversation_id, role, content)
+			VALUES (
+				NEW.rowid,
+				NEW.session_id,
+				COALESCE((SELECT id FROM sessions WHERE id = NEW.session_id AND interaction_kind = 'conversation'), ''),
+				NEW.role,
+				NEW.content
+			);
+		END;
+
+		DELETE FROM turns_fts;
+		INSERT INTO turns_fts(rowid, session_id, conversation_id, role, content)
+		SELECT t.rowid, t.session_id, COALESCE(s.id, ''), t.role, t.content
+		FROM turns t
+		LEFT JOIN sessions s ON s.id = t.session_id AND s.interaction_kind = 'conversation';
+		`
+
+		tx, err := s.writerDB.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin migration 007: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		if _, err := tx.ExecContext(ctx, migration007); err != nil {
+			return fmt.Errorf("apply migration 007: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit migration 007: %w", err)
+		}
+		if _, err := s.writerDB.ExecContext(ctx, "PRAGMA user_version = 7;"); err != nil {
+			return fmt.Errorf("bump PRAGMA user_version to 7: %w", err)
+		}
+	}
+
+	if currentVersion < 8 {
+		tx, err := s.writerDB.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin migration 008: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		for _, col := range []struct {
+			table string
+			name  string
+			def   string
+		}{
+			{table: "sessions", name: "cache_read_tokens", def: "INTEGER NOT NULL DEFAULT 0"},
+			{table: "sessions", name: "cache_write_tokens", def: "INTEGER NOT NULL DEFAULT 0"},
+			{table: "turns", name: "cache_read_tokens", def: "INTEGER NOT NULL DEFAULT 0"},
+			{table: "turns", name: "cache_write_tokens", def: "INTEGER NOT NULL DEFAULT 0"},
+		} {
+			if err := ensureColumnTx(ctx, tx, col.table, col.name, col.def); err != nil {
+				return fmt.Errorf("apply migration 008 (%s.%s): %w", col.table, col.name, err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit migration 008: %w", err)
+		}
+		if _, err := s.writerDB.ExecContext(ctx, "PRAGMA user_version = 8;"); err != nil {
+			return fmt.Errorf("bump PRAGMA user_version to 8: %w", err)
+		}
+	}
+
+	if currentVersion < 9 {
+		tx, err := s.writerDB.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin migration 009: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		if err := ensureColumnTx(ctx, tx, "sessions", "title", "TEXT NOT NULL DEFAULT ''"); err != nil {
+			return fmt.Errorf("apply migration 009 (sessions.title): %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit migration 009: %w", err)
+		}
+		if _, err := s.writerDB.ExecContext(ctx, "PRAGMA user_version = 9;"); err != nil {
+			return fmt.Errorf("bump PRAGMA user_version to 9: %w", err)
+		}
+	}
 
 	return nil
+}
+
+func ensureColumnTx(ctx context.Context, tx *sql.Tx, table, column, definition string) error {
+	rows, err := tx.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s);", table))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull int
+		var dfltValue sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			return err
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s;", table, column, definition))
+	return err
 }
 
 // Close flushes open WAL transactions, runs incremental vacuum, and closes database handles.
@@ -423,10 +577,11 @@ func (s *SQLiteStore) CreateSession(ctx context.Context, session *SessionRecord)
 
 	query := `
 	INSERT INTO sessions (
-		id, created_at, updated_at, status, task, model, working_dir,
-		max_steps, total_steps, prompt_tokens, completion_tokens, reasoning_tokens, total_tokens, error_message,
+		id, created_at, updated_at, status, task, title, model, working_dir,
+		max_steps, total_steps, prompt_tokens, completion_tokens, reasoning_tokens,
+		cache_read_tokens, cache_write_tokens, total_tokens, error_message,
 		parent_session_id, role, depth, interaction_kind
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`
 
 	errMsg := ""
@@ -435,6 +590,8 @@ func (s *SQLiteStore) CreateSession(ctx context.Context, session *SessionRecord)
 	}
 	redactedTask := RedactSecrets(session.Task)
 	session.Task = redactedTask
+	redactedTitle := RedactSecrets(session.Title)
+	session.Title = redactedTitle
 
 	role := session.Role
 	if role == "" {
@@ -461,6 +618,7 @@ func (s *SQLiteStore) CreateSession(ctx context.Context, session *SessionRecord)
 		session.UpdatedAt.UTC(),
 		string(session.Status),
 		redactedTask,
+		redactedTitle,
 		session.Model,
 		session.WorkingDir,
 		session.MaxSteps,
@@ -468,6 +626,8 @@ func (s *SQLiteStore) CreateSession(ctx context.Context, session *SessionRecord)
 		session.TokenUsage.PromptTokens,
 		session.TokenUsage.CompletionTokens,
 		session.TokenUsage.ReasoningTokens,
+		session.TokenUsage.CacheReadTokens,
+		session.TokenUsage.CacheWriteTokens,
 		session.TokenUsage.TotalTokens,
 		sql.NullString{String: errMsg, Valid: session.ErrorMessage != nil},
 		parentID,
@@ -543,19 +703,22 @@ func (s *SQLiteStore) CreateConversation(ctx context.Context, request *Conversat
 		session.UpdatedAt = session.CreatedAt
 	}
 	redactedTask := RedactSecrets(session.Task)
+	redactedTitle := RedactSecrets(session.Title)
 	var parentID sql.NullString
 	if session.ParentSessionID != nil && *session.ParentSessionID != "" {
 		parentID = sql.NullString{String: *session.ParentSessionID, Valid: true}
 	}
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO sessions (
-			id, created_at, updated_at, status, task, model, working_dir,
-			max_steps, total_steps, prompt_tokens, completion_tokens, reasoning_tokens, total_tokens, error_message,
+			id, created_at, updated_at, status, task, title, model, working_dir,
+			max_steps, total_steps, prompt_tokens, completion_tokens, reasoning_tokens,
+			cache_read_tokens, cache_write_tokens, total_tokens, error_message,
 			parent_session_id, role, depth, interaction_kind, history_revision
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1);
-	`, session.ID, session.CreatedAt.UTC(), session.UpdatedAt.UTC(), string(session.Status), redactedTask,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1);
+	`, session.ID, session.CreatedAt.UTC(), session.UpdatedAt.UTC(), string(session.Status), redactedTask, redactedTitle,
 		session.Model, session.WorkingDir, session.MaxSteps, session.TotalSteps,
 		session.TokenUsage.PromptTokens, session.TokenUsage.CompletionTokens, session.TokenUsage.ReasoningTokens,
+		session.TokenUsage.CacheReadTokens, session.TokenUsage.CacheWriteTokens,
 		session.TokenUsage.TotalTokens, sql.NullString{}, parentID, session.Role, session.Depth, string(InteractionConversation))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create conversation session %s: %w", session.ID, err)
@@ -625,9 +788,9 @@ func insertConversationProviderProfile(ctx context.Context, tx *sql.Tx, conversa
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO conversation_provider_profiles (
 		conversation_id, base_url, api_type, model, reasoning_effort, max_steps, max_context_tokens,
-		max_output_chars, working_tail_size, requires_mcp_config, requires_env, credential_source
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`, conversationID, profile.BaseURL, profile.APIType, profile.Model,
-		profile.ReasoningEffort, profile.MaxSteps, profile.MaxContextTokens, profile.MaxOutputChars, profile.WorkingTailSize, profile.RequiresMCPConfig, profile.RequiresEnv, profile.CredentialSource)
+		max_output_chars, working_tail_size, requires_mcp_config, requires_env, credential_source, policy_sandbox, policy_approval, policy_network
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`, conversationID, profile.BaseURL, profile.APIType, profile.Model,
+		profile.ReasoningEffort, profile.MaxSteps, profile.MaxContextTokens, profile.MaxOutputChars, profile.WorkingTailSize, profile.RequiresMCPConfig, profile.RequiresEnv, profile.CredentialSource, profile.Policy.Sandbox, profile.Policy.Approval, profile.Policy.Network)
 	return err
 }
 
@@ -635,10 +798,10 @@ func insertConversationProviderProfile(ctx context.Context, tx *sql.Tx, conversa
 func (s *SQLiteStore) GetConversationProviderProfile(ctx context.Context, conversationID string) (*ConversationProviderProfile, error) {
 	var profile ConversationProviderProfile
 	err := s.readerDB.QueryRowContext(ctx, `SELECT base_url, api_type, model, reasoning_effort, max_steps,
-		max_context_tokens, max_output_chars, working_tail_size, requires_mcp_config, requires_env, credential_source
+		max_context_tokens, max_output_chars, working_tail_size, requires_mcp_config, requires_env, credential_source, policy_sandbox, policy_approval, policy_network
 		FROM conversation_provider_profiles WHERE conversation_id = ?;`, conversationID).Scan(
 		&profile.BaseURL, &profile.APIType, &profile.Model, &profile.ReasoningEffort, &profile.MaxSteps,
-		&profile.MaxContextTokens, &profile.MaxOutputChars, &profile.WorkingTailSize, &profile.RequiresMCPConfig, &profile.RequiresEnv, &profile.CredentialSource)
+		&profile.MaxContextTokens, &profile.MaxOutputChars, &profile.WorkingTailSize, &profile.RequiresMCPConfig, &profile.RequiresEnv, &profile.CredentialSource, &profile.Policy.Sandbox, &profile.Policy.Approval, &profile.Policy.Network)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -660,15 +823,16 @@ func (s *SQLiteStore) SaveConversationProviderProfile(ctx context.Context, conve
 	defer s.mu.Unlock()
 	_, err := s.writerDB.ExecContext(ctx, `INSERT INTO conversation_provider_profiles (
 		conversation_id, base_url, api_type, model, reasoning_effort, max_steps, max_context_tokens,
-		max_output_chars, working_tail_size, requires_mcp_config, requires_env, credential_source
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		max_output_chars, working_tail_size, requires_mcp_config, requires_env, credential_source, policy_sandbox, policy_approval, policy_network
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(conversation_id) DO UPDATE SET base_url=excluded.base_url, api_type=excluded.api_type,
 	model=excluded.model, reasoning_effort=excluded.reasoning_effort, max_steps=excluded.max_steps,
 	max_context_tokens=excluded.max_context_tokens, max_output_chars=excluded.max_output_chars,
 	working_tail_size=excluded.working_tail_size, requires_mcp_config=excluded.requires_mcp_config,
-	requires_env=excluded.requires_env, credential_source=excluded.credential_source;`,
+	requires_env=excluded.requires_env, credential_source=excluded.credential_source,
+ policy_sandbox=excluded.policy_sandbox, policy_approval=excluded.policy_approval, policy_network=excluded.policy_network;`,
 		conversationID, profile.BaseURL, profile.APIType, profile.Model, profile.ReasoningEffort, profile.MaxSteps,
-		profile.MaxContextTokens, profile.MaxOutputChars, profile.WorkingTailSize, profile.RequiresMCPConfig, profile.RequiresEnv, profile.CredentialSource)
+		profile.MaxContextTokens, profile.MaxOutputChars, profile.WorkingTailSize, profile.RequiresMCPConfig, profile.RequiresEnv, profile.CredentialSource, profile.Policy.Sandbox, profile.Policy.Approval, profile.Policy.Network)
 	if err != nil {
 		return fmt.Errorf("save conversation provider profile: %w", err)
 	}
@@ -880,6 +1044,50 @@ func (s *SQLiteStore) GetSubmission(ctx context.Context, conversationID, submiss
 		return nil, fmt.Errorf("failed to get conversation submission: %w", err)
 	}
 	return record, nil
+}
+
+// UpdateQueuedSubmissionPrompt atomically replaces a prompt while its submission is still editable.
+func (s *SQLiteStore) UpdateQueuedSubmissionPrompt(ctx context.Context, conversationID, submissionID, prompt string) (*SubmissionRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.writerDB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to begin queued submission update: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	current, err := scanSubmission(tx.QueryRowContext(ctx, `
+		SELECT conversation_id, submission_id, prompt, mode, payload_fingerprint, sequence, turn_id, status, created_at, history_revision,
+		       applied_after_step, applied_history_revision
+		FROM conversation_submissions WHERE conversation_id = ? AND submission_id = ?;
+	`, conversationID, submissionID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrSubmissionNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to load queued submission: %w", err)
+	}
+	if current.Status != SubmissionQueued && current.Status != SubmissionSteerPending {
+		return nil, ErrSubmissionNotEditable
+	}
+	fingerprint := SubmissionFingerprint(prompt, current.Mode)
+	result, err := tx.ExecContext(ctx, `UPDATE conversation_submissions SET prompt = ?, payload_fingerprint = ? WHERE conversation_id = ? AND submission_id = ? AND status IN (?, ?)`,
+		prompt, fingerprint, conversationID, submissionID, string(SubmissionQueued), string(SubmissionSteerPending))
+	if err != nil {
+		return nil, fmt.Errorf("failed to update queued submission prompt: %w", err)
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return nil, fmt.Errorf("failed to verify queued submission update: %w", err)
+	}
+	if changed != 1 {
+		return nil, ErrSubmissionNotEditable
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("failed to commit queued submission update: %w", err)
+	}
+	current.Prompt = prompt
+	current.PayloadFingerprint = fingerprint
+	return current, nil
 }
 
 // ListSubmissions returns accepted user inputs in their durable FIFO order.
@@ -1111,10 +1319,10 @@ func (s *SQLiteStore) ListConversations(ctx context.Context, workingDir string, 
 		limit = 20
 	}
 	rows, err := s.readerDB.QueryContext(ctx, `
-		SELECT id, created_at, updated_at, status, task, model, working_dir, max_steps, total_steps,
-		       prompt_tokens, completion_tokens, reasoning_tokens, total_tokens, error_message,
+		SELECT id, created_at, updated_at, status, task, title, model, working_dir, max_steps, total_steps,
+		       prompt_tokens, completion_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, total_tokens, error_message,
 		       parent_session_id, role, depth, interaction_kind
-		FROM sessions WHERE working_dir = ? AND depth = 0 AND interaction_kind = ?
+		FROM sessions WHERE working_dir = ? AND depth = 0 AND interaction_kind = ? AND status != 'archived'
 		ORDER BY updated_at DESC LIMIT ?;
 	`, workingDir, string(InteractionConversation), limit)
 	if err != nil {
@@ -1317,8 +1525,8 @@ func (s *SQLiteStore) GetSession(ctx context.Context, idOrPrefix string) (*Sessi
 	}
 
 	query := `
-	SELECT id, created_at, updated_at, status, task, model, working_dir, max_steps, total_steps,
-	       prompt_tokens, completion_tokens, reasoning_tokens, total_tokens, error_message,
+	SELECT id, created_at, updated_at, status, task, title, model, working_dir, max_steps, total_steps,
+	       prompt_tokens, completion_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, total_tokens, error_message,
 	       parent_session_id, role, depth, interaction_kind
 	FROM sessions
 	WHERE id LIKE ? || '%'
@@ -1368,8 +1576,8 @@ func (s *SQLiteStore) GetSession(ctx context.Context, idOrPrefix string) (*Sessi
 // GetLatestResumableSession fetches the most recent interrupted, failed, or running root session in workingDir.
 func (s *SQLiteStore) GetLatestResumableSession(ctx context.Context, workingDir string) (*SessionRecord, error) {
 	query := `
-	SELECT id, created_at, updated_at, status, task, model, working_dir, max_steps, total_steps,
-	       prompt_tokens, completion_tokens, reasoning_tokens, total_tokens, error_message,
+	SELECT id, created_at, updated_at, status, task, title, model, working_dir, max_steps, total_steps,
+	       prompt_tokens, completion_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, total_tokens, error_message,
 	       parent_session_id, role, depth, interaction_kind
 	FROM sessions
 	WHERE working_dir = ? AND depth = 0 AND status IN ('interrupted', 'failed', 'running')
@@ -1395,11 +1603,11 @@ func (s *SQLiteStore) ListSessions(ctx context.Context, workingDir string, limit
 	}
 
 	query := `
-	SELECT id, created_at, updated_at, status, task, model, working_dir, max_steps, total_steps,
-	       prompt_tokens, completion_tokens, reasoning_tokens, total_tokens, error_message,
+	SELECT id, created_at, updated_at, status, task, title, model, working_dir, max_steps, total_steps,
+	       prompt_tokens, completion_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, total_tokens, error_message,
 	       parent_session_id, role, depth, interaction_kind
 	FROM sessions
-	WHERE working_dir = ? AND depth = 0
+	WHERE working_dir = ? AND depth = 0 AND status != 'archived'
 	ORDER BY updated_at DESC
 	LIMIT ?;
 	`
@@ -1428,8 +1636,8 @@ func (s *SQLiteStore) ListAllSessions(ctx context.Context, workingDir string, li
 	}
 
 	query := `
-	SELECT id, created_at, updated_at, status, task, model, working_dir, max_steps, total_steps,
-	       prompt_tokens, completion_tokens, reasoning_tokens, total_tokens, error_message,
+	SELECT id, created_at, updated_at, status, task, title, model, working_dir, max_steps, total_steps,
+	       prompt_tokens, completion_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, total_tokens, error_message,
 	       parent_session_id, role, depth, interaction_kind
 	FROM sessions
 	WHERE working_dir = ?
@@ -1457,8 +1665,8 @@ func (s *SQLiteStore) ListAllSessions(ctx context.Context, workingDir string, li
 // GetChildSessions returns all child sessions belonging to the specified parent session ID ordered by created_at ASC.
 func (s *SQLiteStore) GetChildSessions(ctx context.Context, parentID string) ([]*SessionRecord, error) {
 	query := `
-	SELECT id, created_at, updated_at, status, task, model, working_dir, max_steps, total_steps,
-	       prompt_tokens, completion_tokens, reasoning_tokens, total_tokens, error_message,
+	SELECT id, created_at, updated_at, status, task, title, model, working_dir, max_steps, total_steps,
+	       prompt_tokens, completion_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, total_tokens, error_message,
 	       parent_session_id, role, depth, interaction_kind
 	FROM sessions
 	WHERE parent_session_id = ?
@@ -1492,6 +1700,8 @@ func (s *SQLiteStore) IncrementSessionTokens(ctx context.Context, sessionID stri
 		prompt_tokens = prompt_tokens + ?,
 		completion_tokens = completion_tokens + ?,
 		reasoning_tokens = reasoning_tokens + ?,
+		cache_read_tokens = cache_read_tokens + ?,
+		cache_write_tokens = cache_write_tokens + ?,
 		total_tokens = total_tokens + ?,
 		updated_at = ?
 	WHERE id = ?;
@@ -1503,6 +1713,8 @@ func (s *SQLiteStore) IncrementSessionTokens(ctx context.Context, sessionID stri
 		usage.PromptTokens,
 		usage.CompletionTokens,
 		usage.ReasoningTokens,
+		usage.CacheReadTokens,
+		usage.CacheWriteTokens,
 		usage.TotalTokens,
 		time.Now().UTC(),
 		sessionID,
@@ -1528,7 +1740,8 @@ func (s *SQLiteStore) UpdateSessionStatus(
 	query := `
 	UPDATE sessions
 	SET status = ?, total_steps = ?, prompt_tokens = ?, completion_tokens = ?,
-	    reasoning_tokens = ?, total_tokens = ?, error_message = ?, updated_at = ?
+	    reasoning_tokens = ?, cache_read_tokens = ?, cache_write_tokens = ?,
+	    total_tokens = ?, error_message = ?, updated_at = ?
 	WHERE id = ?;
 	`
 
@@ -1545,6 +1758,8 @@ func (s *SQLiteStore) UpdateSessionStatus(
 		usage.PromptTokens,
 		usage.CompletionTokens,
 		usage.ReasoningTokens,
+		usage.CacheReadTokens,
+		usage.CacheWriteTokens,
 		usage.TotalTokens,
 		sql.NullString{String: redactedErrMsg, Valid: errMsg != ""},
 		time.Now().UTC(),
@@ -1552,6 +1767,162 @@ func (s *SQLiteStore) UpdateSessionStatus(
 	)
 	if err != nil {
 		return fmt.Errorf("failed to update session status for %s: %w", id, err)
+	}
+	return nil
+}
+
+// UpdateConversationTitle updates the user-facing title of a session or conversation.
+func (s *SQLiteStore) UpdateConversationTitle(ctx context.Context, id, title string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	trimmedID := strings.TrimSpace(id)
+	if trimmedID == "" {
+		return ErrSessionNotFound
+	}
+	redactedTitle := RedactSecrets(strings.TrimSpace(title))
+	res, err := s.writerDB.ExecContext(ctx,
+		`UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?;`,
+		redactedTitle, time.Now().UTC(), trimmedID,
+	)
+	if err != nil {
+		return fmt.Errorf("failed to update conversation title for %s: %w", trimmedID, err)
+	}
+	affected, err := res.RowsAffected()
+	if err == nil && affected == 0 {
+		return ErrSessionNotFound
+	}
+	return nil
+}
+
+// UpdateConversationModel updates the stored model name for a session or conversation.
+func (s *SQLiteStore) UpdateConversationModel(ctx context.Context, id, model string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	trimmedID := strings.TrimSpace(id)
+	if trimmedID == "" {
+		return ErrSessionNotFound
+	}
+	res, err := s.writerDB.ExecContext(ctx,
+		`UPDATE sessions SET model = ?, updated_at = ? WHERE id = ?;`,
+		strings.TrimSpace(model), time.Now().UTC(), trimmedID,
+	)
+	if err != nil {
+		return fmt.Errorf("failed to update conversation model for %s: %w", trimmedID, err)
+	}
+	affected, err := res.RowsAffected()
+	if err == nil && affected == 0 {
+		return ErrSessionNotFound
+	}
+	return nil
+}
+
+// ArchiveConversation marks a session or conversation as archived.
+func (s *SQLiteStore) ArchiveConversation(ctx context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	trimmedID := strings.TrimSpace(id)
+	if trimmedID == "" {
+		return ErrSessionNotFound
+	}
+	res, err := s.writerDB.ExecContext(ctx,
+		`UPDATE sessions SET status = ?, updated_at = ? WHERE id = ?;`,
+		string(StatusArchived), time.Now().UTC(), trimmedID,
+	)
+	if err != nil {
+		return fmt.Errorf("failed to archive conversation %s: %w", trimmedID, err)
+	}
+	affected, err := res.RowsAffected()
+	if err == nil && affected == 0 {
+		return ErrSessionNotFound
+	}
+	return nil
+}
+
+// DeleteConversation atomically deletes a conversation/session and all its associated records.
+func (s *SQLiteStore) DeleteConversation(ctx context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	trimmedID := strings.TrimSpace(id)
+	if trimmedID == "" {
+		return ErrSessionNotFound
+	}
+
+	tx, err := s.writerDB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin delete conversation transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Collect the target conversation and any descendant subagent sessions so
+	// all associated records are cleaned up atomically within this transaction.
+	descRows, err := tx.QueryContext(ctx, `
+		WITH RECURSIVE descendants(id) AS (
+			SELECT id FROM sessions WHERE id = ?
+			UNION ALL
+			SELECT s.id FROM sessions s JOIN descendants d ON s.parent_session_id = d.id
+		)
+		SELECT id FROM descendants;
+	`, trimmedID)
+	if err != nil {
+		return fmt.Errorf("failed to find descendant sessions for %s: %w", trimmedID, err)
+	}
+	var ids []string
+	for descRows.Next() {
+		var descID string
+		if scanErr := descRows.Scan(&descID); scanErr != nil {
+			_ = descRows.Close()
+			return fmt.Errorf("failed to scan descendant session for %s: %w", trimmedID, scanErr)
+		}
+		ids = append(ids, descID)
+	}
+	if err := descRows.Err(); err != nil {
+		_ = descRows.Close()
+		return fmt.Errorf("failed to iterate descendant sessions for %s: %w", trimmedID, err)
+	}
+	_ = descRows.Close()
+
+	if len(ids) == 0 {
+		return ErrSessionNotFound
+	}
+
+	placeholders := sqlPlaceholders(len(ids))
+	args := make([]any, len(ids))
+	for i, descID := range ids {
+		args[i] = descID
+	}
+
+	stmts := []struct {
+		query string
+		label string
+	}{
+		{query: `DELETE FROM turns WHERE session_id IN (` + placeholders + `);`, label: "turns"},
+		{query: `DELETE FROM conversation_turns WHERE conversation_id IN (` + placeholders + `);`, label: "conversation_turns"},
+		{query: `DELETE FROM conversation_submissions WHERE conversation_id IN (` + placeholders + `);`, label: "conversation_submissions"},
+		{query: `DELETE FROM episodic_snapshots WHERE session_id IN (` + placeholders + `);`, label: "episodic_snapshots"},
+		{query: `DELETE FROM conversation_provider_profiles WHERE conversation_id IN (` + placeholders + `);`, label: "conversation_provider_profiles"},
+		{query: `DELETE FROM conversation_starts WHERE conversation_id IN (` + placeholders + `);`, label: "conversation_starts"},
+	}
+	for _, stmt := range stmts {
+		if _, err := tx.ExecContext(ctx, stmt.query, args...); err != nil {
+			return fmt.Errorf("failed to delete %s for %s: %w", stmt.label, trimmedID, err)
+		}
+	}
+
+	res, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE id IN (`+placeholders+`);`, args...)
+	if err != nil {
+		return fmt.Errorf("failed to delete session %s: %w", trimmedID, err)
+	}
+	affected, err := res.RowsAffected()
+	if err == nil && affected == 0 {
+		return ErrSessionNotFound
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit delete conversation %s: %w", trimmedID, err)
 	}
 	return nil
 }
@@ -1629,8 +2000,9 @@ func (s *SQLiteStore) CommitTurn(
 	turnQuery := `
 	INSERT INTO turns (
 		session_id, conversation_turn_id, step_number, role, content, reasoning_content, tool_calls,
-		prompt_tokens, completion_tokens, reasoning_tokens, total_tokens, duration_ms, created_at, history_revision
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+		prompt_tokens, completion_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens,
+		total_tokens, duration_ms, created_at, history_revision
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`
 	var conversationTurnID sql.NullString
 	if turn.ConversationTurnID != "" {
@@ -1650,6 +2022,8 @@ func (s *SQLiteStore) CommitTurn(
 		turn.TokenUsage.PromptTokens,
 		turn.TokenUsage.CompletionTokens,
 		turn.TokenUsage.ReasoningTokens,
+		turn.TokenUsage.CacheReadTokens,
+		turn.TokenUsage.CacheWriteTokens,
 		turn.TokenUsage.TotalTokens,
 		turn.DurationMs,
 		turn.CreatedAt.UTC(),
@@ -1662,7 +2036,8 @@ func (s *SQLiteStore) CommitTurn(
 	sessionQuery := `
 	UPDATE sessions
 	SET total_steps = ?, prompt_tokens = ?, completion_tokens = ?,
-	    reasoning_tokens = ?, total_tokens = ?, updated_at = ?, history_revision = ?
+	    reasoning_tokens = ?, cache_read_tokens = ?, cache_write_tokens = ?,
+	    total_tokens = ?, updated_at = ?, history_revision = ?
 	WHERE id = ?;
 	`
 
@@ -1673,6 +2048,8 @@ func (s *SQLiteStore) CommitTurn(
 		sessionUsage.PromptTokens,
 		sessionUsage.CompletionTokens,
 		sessionUsage.ReasoningTokens,
+		sessionUsage.CacheReadTokens,
+		sessionUsage.CacheWriteTokens,
 		sessionUsage.TotalTokens,
 		time.Now().UTC(),
 		turn.HistoryRevision,
@@ -1689,7 +2066,7 @@ func (s *SQLiteStore) CommitTurn(
 func (s *SQLiteStore) GetTurnsAfterStep(ctx context.Context, sessionID string, afterStep int) ([]*TurnRecord, error) {
 	query := `
 	SELECT session_id, conversation_turn_id, step_number, role, content, reasoning_content, tool_calls,
-	       prompt_tokens, completion_tokens, reasoning_tokens, total_tokens, duration_ms, created_at, history_revision
+	       prompt_tokens, completion_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, total_tokens, duration_ms, created_at, history_revision
 	FROM turns
 	WHERE session_id = ? AND step_number > ?
 	ORDER BY step_number ASC;
@@ -1717,11 +2094,60 @@ func (s *SQLiteStore) GetAllTurns(ctx context.Context, sessionID string) ([]*Tur
 	return s.GetTurnsAfterStep(ctx, sessionID, 0)
 }
 
+// TruncateConversationToStep atomically deletes turns and episodic snapshots after step
+// and bumps the conversation's history_revision inside a single write transaction.
+func (s *SQLiteStore) TruncateConversationToStep(ctx context.Context, conversationID string, step int) error {
+	if conversationID == "" {
+		return errors.New("conversation ID is required")
+	}
+	if step < 0 {
+		step = 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.writerDB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin conversation truncation transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var currentRev int64
+	if err := tx.QueryRowContext(ctx, `SELECT history_revision FROM sessions WHERE id = ?`, conversationID).Scan(&currentRev); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrSessionNotFound
+		}
+		return fmt.Errorf("failed to load session %s for truncation: %w", conversationID, err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM turns WHERE session_id = ? AND step_number > ?`, conversationID, step); err != nil {
+		return fmt.Errorf("failed to delete turns after step %d: %w", step, err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM episodic_snapshots WHERE session_id = ? AND step_number > ?`, conversationID, step); err != nil {
+		return fmt.Errorf("failed to delete snapshots after step %d: %w", step, err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE sessions
+		SET history_revision = ?,
+		    total_steps = COALESCE((SELECT MAX(step_number) FROM turns WHERE session_id = ?), 0),
+		    updated_at = ?
+		WHERE id = ?
+	`, currentRev+1, conversationID, time.Now().UTC(), conversationID); err != nil {
+		return fmt.Errorf("failed to update session revision after truncation: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit conversation truncation: %w", err)
+	}
+	return nil
+}
+
 // GetTurnsThroughRevision returns committed steps visible at a durable history revision.
 func (s *SQLiteStore) GetTurnsThroughRevision(ctx context.Context, conversationID string, revision int64) ([]*TurnRecord, error) {
 	rows, err := s.readerDB.QueryContext(ctx, `
 		SELECT session_id, conversation_turn_id, step_number, role, content, reasoning_content, tool_calls,
-		       prompt_tokens, completion_tokens, reasoning_tokens, total_tokens, duration_ms, created_at, history_revision
+		       prompt_tokens, completion_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, total_tokens, duration_ms, created_at, history_revision
 		FROM turns WHERE session_id = ? AND history_revision <= ? ORDER BY step_number ASC;
 	`, conversationID, revision)
 	if err != nil {
@@ -1855,6 +2281,7 @@ func scanSession(scanner interface{ Scan(...interface{}) error }) (*SessionRecor
 		&sess.UpdatedAt,
 		&status,
 		&sess.Task,
+		&sess.Title,
 		&sess.Model,
 		&sess.WorkingDir,
 		&sess.MaxSteps,
@@ -1862,6 +2289,8 @@ func scanSession(scanner interface{ Scan(...interface{}) error }) (*SessionRecor
 		&sess.TokenUsage.PromptTokens,
 		&sess.TokenUsage.CompletionTokens,
 		&sess.TokenUsage.ReasoningTokens,
+		&sess.TokenUsage.CacheReadTokens,
+		&sess.TokenUsage.CacheWriteTokens,
 		&sess.TokenUsage.TotalTokens,
 		&errMsg,
 		&parentSessionID,
@@ -1907,6 +2336,8 @@ func scanTurn(rows *sql.Rows) (*TurnRecord, error) {
 		&turn.TokenUsage.PromptTokens,
 		&turn.TokenUsage.CompletionTokens,
 		&turn.TokenUsage.ReasoningTokens,
+		&turn.TokenUsage.CacheReadTokens,
+		&turn.TokenUsage.CacheWriteTokens,
 		&turn.TokenUsage.TotalTokens,
 		&turn.DurationMs,
 		&turn.CreatedAt,
@@ -1933,4 +2364,111 @@ func derefString(s *string) string {
 		return ""
 	}
 	return *s
+}
+
+const (
+	defaultSearchLimit = 20
+	maxSearchLimit     = 100
+)
+
+// SearchTurns performs an FTS5 full-text search over recorded turns ordered by BM25 rank.
+// Invalid FTS5 query syntax gracefully falls back to a quoted literal search rather than
+// returning a SQL error.
+func (s *SQLiteStore) SearchTurns(ctx context.Context, query string, limit int) ([]SearchResult, error) {
+	return searchTurnsWithQuery(ctx, s.readerDB, query, limit)
+}
+
+func searchTurnsWithQuery(ctx context.Context, db *sql.DB, query string, limit int) ([]SearchResult, error) {
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = defaultSearchLimit
+	}
+	if limit > maxSearchLimit {
+		limit = maxSearchLimit
+	}
+
+	results, err := runFTSQuery(ctx, db, trimmed, limit)
+	if err == nil {
+		return results, nil
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+
+	quoted := quoteFTS5Query(trimmed)
+	if quoted == "" {
+		return nil, nil
+	}
+	results, err = runFTSQuery(ctx, db, quoted, limit)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		// Gracefully return empty results if the query still cannot be parsed by FTS5.
+		return nil, nil
+	}
+	return results, nil
+}
+
+func runFTSQuery(ctx context.Context, db *sql.DB, ftsQuery string, limit int) ([]SearchResult, error) {
+	const sqlQuery = `
+	SELECT t.session_id,
+	       turns_fts.conversation_id,
+	       t.step_number,
+	       t.role,
+	       snippet(turns_fts, 3, '[', ']', '...', 24),
+	       t.created_at,
+	       bm25(turns_fts)
+	FROM turns_fts
+	JOIN turns t ON t.rowid = turns_fts.rowid
+	WHERE turns_fts MATCH ?
+	ORDER BY bm25(turns_fts) ASC, t.created_at DESC
+	LIMIT ?;
+	`
+	rows, err := db.QueryContext(ctx, sqlQuery, ftsQuery, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var results []SearchResult
+	for rows.Next() {
+		var r SearchResult
+		if err := rows.Scan(
+			&r.SessionID,
+			&r.ConversationID,
+			&r.StepNumber,
+			&r.Role,
+			&r.Snippet,
+			&r.CreatedAt,
+			&r.Rank,
+		); err != nil {
+			return nil, err
+		}
+		results = append(results, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+func quoteFTS5Query(raw string) string {
+	fields := strings.Fields(raw)
+	if len(fields) == 0 {
+		return ""
+	}
+	quoted := make([]string, 0, len(fields))
+	for _, f := range fields {
+		cleaned := strings.ReplaceAll(f, `"`, "")
+		cleaned = strings.TrimSpace(cleaned)
+		if cleaned == "" {
+			continue
+		}
+		quoted = append(quoted, `"`+cleaned+`"`)
+	}
+	return strings.Join(quoted, " ")
 }

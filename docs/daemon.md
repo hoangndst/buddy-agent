@@ -5,10 +5,18 @@ The `buddy-agent` background daemon manages long-running sessions, multi-turn co
 ## Daemon Lifecycle & Spawning
 
 ### Socket Management & Locking
-* **Socket Location**: Defaults to `~/.buddy/daemon.sock` (configurable via `--socket` or `BUDDY_SOCKET_PATH`).
-* **Single-Instance Exclusion**: Uses a companion advisory lock file (`~/.buddy/daemon.sock.lock`). The daemon acquires an exclusive, non-blocking file lock (`flock`) on this file before binding the socket.
-* **Inode Preservation**: The lock file is retained permanently on disk across reboots and shutdowns. The daemon releases the file lock and closes the file descriptor without unlinking the file, preventing inode recreation races.
-* **Auto-Spawning**: If an interactive CLI invocation (`buddy`) detects that no daemon is listening, it detaches a new background daemon process (`buddy daemon start --socket ...`) and waits up to 2.5 seconds for the socket to become active.
+On Linux, Buddy uses `$XDG_RUNTIME_DIR/buddy/buddy.sock` when that variable is set. Otherwise it uses `~/.buddy/buddy.sock`. Override the path with `--socket` or `BUDDY_SOCKET_PATH`.
+
+On Linux and macOS, choose a socket directory owned by your account with no group or other write access. Buddy creates missing directories with mode `0700`. The immediate parent must be a real directory. The companion `.lock` file must be a private regular file with one link. Buddy keeps the lock file after shutdown so subsequent instances lock the same inode. It replaces an existing socket only when the account owns it and the connection is refused. A regular file or symbolic link at that path blocks startup.
+
+The daemon sets the socket to `0600`. Both ends check the peer's effective user ID through the kernel before exchanging RPC messages. The client can start a daemon automatically if none is listening.
+
+### Local trust boundary
+
+Treat every process running under your account as a trusted RPC client. It can supply credentials, workspace paths and explicit MCP definitions. Buddy checks the user ID and cannot establish which application sent those settings. Use separate accounts for mutually untrusted processes.
+
+The CLI loads repository MCP definitions only after [project approval](mcp.md#project-approval). The daemon rechecks the approved workspace and file snapshot before discovery. An explicit RPC configuration without a project snapshot is a trusted client input. Restricted policies exclude external MCP servers.
+
 
 ---
 

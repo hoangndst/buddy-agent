@@ -14,6 +14,8 @@ import (
 
 	"github.com/hoangndst/buddy-agent/internal/daemon"
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
+	"github.com/hoangndst/buddy-agent/internal/daemon/security"
+	"github.com/hoangndst/buddy-agent/internal/policy"
 )
 
 // Client coordinates communication with a local buddy-agent background daemon over Unix domain socket.
@@ -30,8 +32,11 @@ type Client struct {
 	conversationEventGaps chan struct{}
 	conversationEvictions chan string
 	permissionCh          chan protocol.PermissionRequestNotification
+	askUserCh             chan protocol.AskUserRequestNotification
 	closed                atomic.Bool
 }
+
+var errUntrustedDaemon = errors.New("cannot verify daemon identity")
 
 // Connect attempts to establish a connection to an active daemon at sockPath.
 func Connect(sockPath string) (*Client, error) {
@@ -44,6 +49,11 @@ func Connect(sockPath string) (*Client, error) {
 		return nil, fmt.Errorf("failed to connect to daemon at %s: %w", sockPath, err)
 	}
 
+	if err := security.VerifyPeerCredentials(conn); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("%w: %v", errUntrustedDaemon, err)
+	}
+
 	c := &Client{
 		sockPath:              sockPath,
 		conn:                  conn,
@@ -54,6 +64,7 @@ func Connect(sockPath string) (*Client, error) {
 		conversationEventGaps: make(chan struct{}, 1),
 		conversationEvictions: make(chan string, 16),
 		permissionCh:          make(chan protocol.PermissionRequestNotification, 128),
+		askUserCh:             make(chan protocol.AskUserRequestNotification, 32),
 	}
 
 	go c.readPump()
@@ -72,6 +83,9 @@ func ConnectOrSpawn(sockPath string) (*Client, error) {
 		return c, nil
 	}
 
+	if errors.Is(err, errUntrustedDaemon) {
+		return nil, err
+	}
 	// 2. Spawn daemon process in detached background mode
 	execPath, err := os.Executable()
 	if err != nil {
@@ -98,6 +112,9 @@ func ConnectOrSpawn(sockPath string) (*Client, error) {
 		if err == nil {
 			return c, nil
 		}
+		if errors.Is(err, errUntrustedDaemon) {
+			return nil, err
+		}
 		if sleepInterval < 100*time.Millisecond {
 			sleepInterval *= 2
 		}
@@ -119,6 +136,7 @@ func (c *Client) readPump() {
 		close(c.conversationEventsCh)
 		close(c.conversationEventGaps)
 		close(c.permissionCh)
+		close(c.askUserCh)
 	}()
 
 	for {
@@ -201,6 +219,14 @@ func (c *Client) readPump() {
 				default:
 				}
 			}
+		case protocol.NotifyAskUserRequested:
+			var req protocol.AskUserRequestNotification
+			if err := json.Unmarshal(msg.Params, &req); err == nil {
+				select {
+				case c.askUserCh <- req:
+				default:
+				}
+			}
 		}
 	}
 }
@@ -278,6 +304,9 @@ func (c *Client) StopDaemon() error {
 
 // StartSession initiates a new agent task.
 func (c *Client) StartSession(params protocol.SessionStartParams) (string, error) {
+	if err := c.validatePolicy(params.Policy); err != nil {
+		return "", err
+	}
 	resp, err := c.call(protocol.MethodSessionStart, params)
 	if err != nil {
 		return "", err
@@ -291,6 +320,9 @@ func (c *Client) StartSession(params protocol.SessionStartParams) (string, error
 
 // StartConversation creates a durable interactive conversation.
 func (c *Client) StartConversation(params protocol.ConversationStartParams) (*protocol.ConversationStartResult, error) {
+	if err := c.validatePolicy(params.Policy); err != nil {
+		return nil, err
+	}
 	resp, err := c.call(protocol.MethodConversationStart, params)
 	if err != nil {
 		return nil, err
@@ -304,6 +336,9 @@ func (c *Client) StartConversation(params protocol.ConversationStartParams) (*pr
 
 // ResumeConversation attaches to a conversation and returns its current state.
 func (c *Client) ResumeConversation(params protocol.ConversationResumeParams) (*protocol.ConversationResumeResult, error) {
+	if err := c.validatePolicy(params.Policy); err != nil {
+		return nil, err
+	}
 	resp, err := c.call(protocol.MethodConversationResume, params)
 	if err != nil {
 		return nil, err
@@ -313,6 +348,23 @@ func (c *Client) ResumeConversation(params protocol.ConversationResumeParams) (*
 		return nil, fmt.Errorf("failed to unmarshal conversation.resume result: %w", err)
 	}
 	return &result, nil
+}
+
+func (c *Client) validatePolicy(p policy.Policy) error {
+	if err := p.Validate(); err != nil {
+		return err
+	}
+	if p == (policy.Policy{}) {
+		return nil
+	}
+	caps, err := c.Capabilities()
+	if err != nil {
+		return err
+	}
+	if !caps.ExecutionPolicy {
+		return errors.New("the connected daemon does not support execution policies; restart Buddy to update the daemon")
+	}
+	return nil
 }
 
 // SyncConversation reads a durable transcript page and synchronization watermark.
@@ -425,6 +477,19 @@ func (c *Client) SubmitConversation(params protocol.ConversationSubmitParams) (*
 	return &result, nil
 }
 
+// UpdateQueuedConversation edits an accepted prompt without changing its queue position.
+func (c *Client) UpdateQueuedConversation(params protocol.ConversationUpdateQueuedParams) (*protocol.ConversationUpdateQueuedResult, error) {
+	resp, err := c.call(protocol.MethodConversationUpdateQueued, params)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.ConversationUpdateQueuedResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal conversation.updateQueued result: %w", err)
+	}
+	return &result, nil
+}
+
 // InterruptTurn cancels only the specified active conversation turn.
 func (c *Client) InterruptTurn(params protocol.TurnInterruptParams) (*protocol.TurnInterruptResult, error) {
 	resp, err := c.call(protocol.MethodTurnInterrupt, params)
@@ -436,6 +501,225 @@ func (c *Client) InterruptTurn(params protocol.TurnInterruptParams) (*protocol.T
 		return nil, fmt.Errorf("failed to unmarshal turn.interrupt result: %w", err)
 	}
 	return &result, nil
+}
+
+// CompactConversation triggers immediate context compaction on the conversation engine.
+func (c *Client) CompactConversation(params protocol.ConversationCompactParams) (*protocol.ConversationCompactResult, error) {
+	resp, err := c.call(protocol.MethodConversationCompact, params)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.ConversationCompactResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal conversation.compact result: %w", err)
+	}
+	return &result, nil
+}
+
+// ConversationContext returns live token breakdown and active config for a conversation.
+func (c *Client) ConversationContext(params protocol.ConversationContextParams) (*protocol.ConversationContextResult, error) {
+	resp, err := c.call(protocol.MethodConversationContext, params)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.ConversationContextResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal conversation.context result: %w", err)
+	}
+	return &result, nil
+}
+
+// SetConversationConfig hot-swaps plan mode and/or model name mid-conversation.
+func (c *Client) SetConversationConfig(params protocol.ConversationSetConfigParams) (*protocol.ConversationSetConfigResult, error) {
+	resp, err := c.call(protocol.MethodConversationSetConfig, params)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.ConversationSetConfigResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal conversation.setConfig result: %w", err)
+	}
+	return &result, nil
+}
+
+// InjectConversationNote injects a bounded context note into the active conversation history.
+func (c *Client) InjectConversationNote(params protocol.ConversationInjectNoteParams) (*protocol.ConversationInjectNoteResult, error) {
+	resp, err := c.call(protocol.MethodConversationInjectNote, params)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.ConversationInjectNoteResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal conversation.injectNote result: %w", err)
+	}
+	return &result, nil
+}
+
+// ListConversationCheckpoints lists captured shadow-git checkpoints for a conversation.
+func (c *Client) ListConversationCheckpoints(params protocol.ConversationCheckpointsParams) (*protocol.ConversationCheckpointsResult, error) {
+	resp, err := c.call(protocol.MethodConversationCheckpoints, params)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.ConversationCheckpointsResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal conversation.checkpoints result: %w", err)
+	}
+	return &result, nil
+}
+
+// RewindConversation rewinds workspace files and/or conversation context to a checkpoint.
+func (c *Client) RewindConversation(params protocol.ConversationRewindParams) (*protocol.ConversationRewindResult, error) {
+	resp, err := c.call(protocol.MethodConversationRewind, params)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.ConversationRewindResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal conversation.rewind result: %w", err)
+	}
+	return &result, nil
+}
+
+// ForkConversation clones a conversation into a new independent conversation ID.
+func (c *Client) ForkConversation(params protocol.ConversationForkParams) (*protocol.ConversationForkResult, error) {
+	resp, err := c.call(protocol.MethodConversationFork, params)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.ConversationForkResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal conversation.fork result: %w", err)
+	}
+	return &result, nil
+}
+
+// RenameConversation updates the display title of a conversation.
+func (c *Client) RenameConversation(params protocol.ConversationRenameParams) (*protocol.ConversationRenameResult, error) {
+	resp, err := c.call(protocol.MethodConversationRename, params)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.ConversationRenameResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal conversation.rename result: %w", err)
+	}
+	return &result, nil
+}
+
+// SideQuestion answers an ephemeral /btw question without mutating conversation history.
+func (c *Client) SideQuestion(params protocol.ConversationSideQuestionParams) (*protocol.ConversationSideQuestionResult, error) {
+	resp, err := c.call(protocol.MethodConversationSideQuestion, params)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.ConversationSideQuestionResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal conversation.sideQuestion result: %w", err)
+	}
+	return &result, nil
+}
+
+// ArchiveConversation archives a conversation in persistence.
+func (c *Client) ArchiveConversation(params protocol.ConversationArchiveParams) (*protocol.ConversationArchiveResult, error) {
+	resp, err := c.call(protocol.MethodConversationArchive, params)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.ConversationArchiveResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal conversation.archive result: %w", err)
+	}
+	return &result, nil
+}
+
+// DeleteConversation permanently deletes a conversation.
+func (c *Client) DeleteConversation(params protocol.ConversationDeleteParams) (*protocol.ConversationDeleteResult, error) {
+	resp, err := c.call(protocol.MethodConversationDelete, params)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.ConversationDeleteResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal conversation.delete result: %w", err)
+	}
+	return &result, nil
+}
+
+// ListBGShells returns background shell jobs for a conversation.
+func (c *Client) ListBGShells(params protocol.BGShellListParams) (*protocol.BGShellListResult, error) {
+	resp, err := c.call(protocol.MethodBGShellList, params)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.BGShellListResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal bg_shell.list result: %w", err)
+	}
+	return &result, nil
+}
+
+// KillBGShell terminates a background shell job in a conversation.
+func (c *Client) KillBGShell(params protocol.BGShellKillParams) (*protocol.BGShellKillResult, error) {
+	resp, err := c.call(protocol.MethodBGShellKill, params)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.BGShellKillResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal bg_shell.kill result: %w", err)
+	}
+	return &result, nil
+}
+
+// CronStatus returns the daemon's cron scheduler jobs and latest run outcomes.
+func (c *Client) CronStatus() (*protocol.CronStatusResult, error) {
+	resp, err := c.call(protocol.MethodCronStatus, nil)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.CronStatusResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal cron.status result: %w", err)
+	}
+	return &result, nil
+}
+
+// MCPStatus returns live connection statuses and tool/prompt counts for MCP servers.
+func (c *Client) MCPStatus() (*protocol.MCPStatusResult, error) {
+	resp, err := c.call(protocol.MethodMCPStatus, nil)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.MCPStatusResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal mcp.status result: %w", err)
+	}
+	return &result, nil
+}
+
+// MCPReconnect reloads MCP configuration and reconnects the daemon's MCP manager.
+func (c *Client) MCPReconnect(params protocol.MCPReconnectParams) (*protocol.MCPReconnectResult, error) {
+	resp, err := c.call(protocol.MethodMCPReconnect, params)
+	if err != nil {
+		return nil, err
+	}
+	var result protocol.MCPReconnectResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal mcp.reconnect result: %w", err)
+	}
+	return &result, nil
+}
+
+// RespondAskUser delivers the user's answer to a pending ask_user_question request.
+func (c *Client) RespondAskUser(params protocol.AskUserRespondParams) error {
+	_, err := c.call(protocol.MethodAskUserRespond, params)
+	return err
+}
+
+// AskUserRequests returns the channel receiving interactive ask_user_question requests.
+func (c *Client) AskUserRequests() <-chan protocol.AskUserRequestNotification {
+	return c.askUserCh
 }
 
 // AttachSession attaches to an existing session and replays missed events.

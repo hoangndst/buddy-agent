@@ -53,6 +53,9 @@ func TestLoadConfig_TwoTierMergeAndPrecedence(t *testing.T) {
 	}
 
 	// 3. Load merged configuration
+	if err := TrustProject(projectDir, userHome); err != nil {
+		t.Fatal(err)
+	}
 	cfg, err := LoadConfig(projectDir, userHome)
 	if err != nil {
 		t.Fatalf("LoadConfig failed: %v", err)
@@ -120,6 +123,9 @@ func TestLoadConfig_EnvExpansion(t *testing.T) {
 		t.Fatalf("failed to write project json: %v", err)
 	}
 
+	if err := TrustProject(projectDir, userHome); err != nil {
+		t.Fatal(err)
+	}
 	cfg, err := LoadConfig(projectDir, userHome)
 	if err != nil {
 		t.Fatalf("LoadConfig failed: %v", err)
@@ -176,6 +182,9 @@ func TestLoadConfig_DisabledFlag(t *testing.T) {
 	_ = os.MkdirAll(filepath.Dir(projectPath), 0755)
 	_ = os.WriteFile(projectPath, []byte(projectJSON), 0644)
 
+	if err := TrustProject(projectDir, userHome); err != nil {
+		t.Fatal(err)
+	}
 	cfg, err := LoadConfig(projectDir, userHome)
 	if err != nil {
 		t.Fatalf("LoadConfig failed: %v", err)
@@ -262,7 +271,7 @@ func TestLoadConfig_MalformedJSON(t *testing.T) {
 	_ = os.MkdirAll(filepath.Dir(projectPath), 0755)
 	_ = os.WriteFile(projectPath, []byte("{invalid json syntax}"), 0644)
 
-	_, err := LoadConfig(projectDir, userHome)
+	_, err := LoadConfigForListing(projectDir, userHome)
 	if err == nil {
 		t.Fatal("expected error on malformed json, got nil")
 	}
@@ -290,6 +299,9 @@ func TestLoadConfig_WorkDirInheritance(t *testing.T) {
 	_ = os.MkdirAll(filepath.Dir(projectPath), 0755)
 	_ = os.WriteFile(projectPath, []byte(projectJSON), 0644)
 
+	if err := TrustProject(projectDir, userHome); err != nil {
+		t.Fatal(err)
+	}
 	cfg, err := LoadConfig(projectDir, userHome)
 	if err != nil {
 		t.Fatalf("LoadConfig failed: %v", err)
@@ -335,7 +347,11 @@ func TestLoadConfig_RelativeWorkDirResolution(t *testing.T) {
 		t.Fatalf("failed to write project json: %v", err)
 	}
 
-	cfg, err := LoadConfig(projectDir, "")
+	userHome := t.TempDir()
+	if err := TrustProject(projectDir, userHome); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(projectDir, userHome)
 	if err != nil {
 		t.Fatalf("LoadConfig failed: %v", err)
 	}
@@ -353,5 +369,44 @@ func TestLoadConfig_RelativeWorkDirResolution(t *testing.T) {
 	expectedCwd := filepath.Join(projectDir, "scripts")
 	if srv.Cwd != expectedCwd {
 		t.Errorf("expected normalized absolute Cwd %q, got %q", expectedCwd, srv.Cwd)
+	}
+}
+
+func TestTrustBeforeMergeAndExpansion(t *testing.T) {
+	dir, home := t.TempDir(), t.TempDir()
+	t.Setenv("MCP_TEST_TOKEN", "expanded")
+	if err := SaveGlobalConfig(home, &Config{MCPServers: map[string]ServerConfig{"shared": {Command: "global"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveProjectConfig(dir, &Config{MCPServers: map[string]ServerConfig{"shared": {Command: "$MCP_TEST_TOKEN"}, "remote": {URL: "https://example.invalid/$MCP_TEST_TOKEN"}}}); err != nil {
+		t.Fatal(err)
+	}
+	checkBlocked := func() {
+		cfg, err := LoadConfig(dir, home)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !cfg.ProjectUntrusted || len(cfg.MCPServers) != 1 || cfg.MCPServers["shared"].Command != "global" {
+			t.Fatal("untrusted project affected runtime")
+		}
+	}
+	checkBlocked()
+	listed, err := LoadConfigForListing(dir, home)
+	if err != nil || !listed.ProjectUntrusted || listed.MCPServers["shared"].Command != "$MCP_TEST_TOKEN" {
+		t.Fatal("listing should show raw untrusted entries", err)
+	}
+	if err := TrustProject(dir, home); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(dir, home)
+	if err != nil || cfg.ProjectSnapshot == "" || cfg.MCPServers["shared"].Command != "expanded" || !cfg.ProjectCurrent(dir, home) {
+		t.Fatal("approval did not enable project config", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".buddy", "mcp.json"), []byte("invalid"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	checkBlocked()
+	if cfg.ProjectCurrent(dir, home) {
+		t.Fatal("changed config accepted")
 	}
 }

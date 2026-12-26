@@ -9,11 +9,13 @@ import (
 	"time"
 
 	"github.com/hoangndst/buddy-agent/internal/agent"
+	"github.com/hoangndst/buddy-agent/internal/agent/provider"
 	daemoncmd "github.com/hoangndst/buddy-agent/internal/cmd/daemon"
 	"github.com/hoangndst/buddy-agent/internal/cmdutil"
 	"github.com/hoangndst/buddy-agent/internal/daemon"
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
+	"github.com/hoangndst/buddy-agent/internal/tools/subprocess"
 )
 
 type localConversationAPI struct {
@@ -28,6 +30,7 @@ type localClientConn struct {
 	closed      bool
 	events      chan protocol.SessionEventNotification
 	permissions chan protocol.PermissionRequestNotification
+	askUsers    chan protocol.AskUserRequestNotification
 	evictions   chan string
 }
 
@@ -44,16 +47,26 @@ func newLocalConversationAPI(ctx context.Context, f *cmdutil.Factory) (*localCon
 		return daemoncmd.BuildEngineForSession(ctx, f, sessionID, params, emit)
 	})
 	manager.SetWorkspaceCatalog(catalog)
-	conn := &localClientConn{events: make(chan protocol.SessionEventNotification, 2048), permissions: make(chan protocol.PermissionRequestNotification, 32), evictions: make(chan string, 16)}
+	conn := &localClientConn{
+		events:      make(chan protocol.SessionEventNotification, 2048),
+		permissions: make(chan protocol.PermissionRequestNotification, 32),
+		askUsers:    make(chan protocol.AskUserRequestNotification, 16),
+		evictions:   make(chan string, 16),
+	}
 	return &localConversationAPI{ctx: ctx, manager: manager, conn: conn, evictions: conn.evictions}, nil
 }
 
 func (a *localConversationAPI) Capabilities() (*protocol.DaemonCapabilitiesResult, error) {
-	return &protocol.DaemonCapabilitiesResult{Methods: []string{
+	return &protocol.DaemonCapabilitiesResult{ExecutionPolicy: true, RestrictedShell: subprocess.SandboxInstalled(), Methods: []string{
 		protocol.MethodConversationStart, protocol.MethodConversationResume, protocol.MethodConversationSubmit,
 		protocol.MethodConversationSync, protocol.MethodConversationList, protocol.MethodConversationWorkspaces,
-		protocol.MethodTurnInterrupt, protocol.MethodPermissionRespond,
-		protocol.MethodOutputRead, protocol.MethodDiffInspect,
+		protocol.MethodConversationCompact, protocol.MethodConversationContext, protocol.MethodConversationSetConfig,
+		protocol.MethodConversationInjectNote, protocol.MethodConversationCheckpoints, protocol.MethodConversationRewind,
+		protocol.MethodConversationFork, protocol.MethodConversationRename, protocol.MethodConversationSideQuestion,
+		protocol.MethodConversationArchive, protocol.MethodConversationDelete, protocol.MethodBGShellList,
+		protocol.MethodBGShellKill, protocol.MethodTurnInterrupt, protocol.MethodPermissionRespond,
+		protocol.MethodAskUserRespond, protocol.MethodOutputRead, protocol.MethodDiffInspect,
+		protocol.MethodMCPStatus, protocol.MethodMCPReconnect,
 	}}, nil
 }
 
@@ -110,6 +123,19 @@ func (a *localConversationAPI) SubmitConversation(params protocol.ConversationSu
 	if !worker.IsController(a.conn) {
 		return nil, errors.New("conversation is controlled by another client")
 	}
+	if len(params.Images) > 0 {
+		parts := make([]provider.ImagePart, 0, len(params.Images))
+		for _, img := range params.Images {
+			parts = append(parts, provider.ImagePart{
+				MIMEType:   img.MIMEType,
+				Base64Data: img.Base64Data,
+				Filename:   img.Filename,
+			})
+		}
+		if err := worker.AttachImages(parts); err != nil {
+			return nil, err
+		}
+	}
 	record, existing, err := worker.Submit(a.ctx, &persistence.SubmissionRecord{
 		ConversationID: params.ConversationID, SubmissionID: params.SubmissionID,
 		Prompt: params.Prompt, Mode: persistence.SubmissionMode(params.Mode),
@@ -157,6 +183,134 @@ func (a *localConversationAPI) InspectDiff(params protocol.DiffInspectParams) (*
 	return worker.InspectDiff(a.ctx)
 }
 
+func (a *localConversationAPI) CompactConversation(params protocol.ConversationCompactParams) (*protocol.ConversationCompactResult, error) {
+	worker, ok := a.manager.GetConversation(params.ConversationID)
+	if !ok {
+		return nil, persistence.ErrSessionNotFound
+	}
+	if !worker.IsController(a.conn) {
+		return nil, errors.New("conversation is controlled by another client")
+	}
+	return worker.Compact(a.ctx, params.Instructions)
+}
+
+func (a *localConversationAPI) ConversationContext(params protocol.ConversationContextParams) (*protocol.ConversationContextResult, error) {
+	worker, ok := a.manager.GetConversation(params.ConversationID)
+	if !ok {
+		return nil, persistence.ErrSessionNotFound
+	}
+	return worker.ContextBreakdown()
+}
+
+func (a *localConversationAPI) SetConversationConfig(params protocol.ConversationSetConfigParams) (*protocol.ConversationSetConfigResult, error) {
+	worker, ok := a.manager.GetConversation(params.ConversationID)
+	if !ok {
+		return nil, persistence.ErrSessionNotFound
+	}
+	if !worker.IsController(a.conn) {
+		return nil, errors.New("conversation is controlled by another client")
+	}
+	return worker.SetConfig(params)
+}
+
+func (a *localConversationAPI) InjectConversationNote(params protocol.ConversationInjectNoteParams) (*protocol.ConversationInjectNoteResult, error) {
+	worker, ok := a.manager.GetConversation(params.ConversationID)
+	if !ok {
+		return nil, persistence.ErrSessionNotFound
+	}
+	if !worker.IsController(a.conn) {
+		return nil, errors.New("conversation is controlled by another client")
+	}
+	return worker.InjectNote(a.ctx, params.Note)
+}
+
+func (a *localConversationAPI) ListConversationCheckpoints(params protocol.ConversationCheckpointsParams) (*protocol.ConversationCheckpointsResult, error) {
+	worker, ok := a.manager.GetConversation(params.ConversationID)
+	if !ok {
+		return nil, persistence.ErrSessionNotFound
+	}
+	return worker.Checkpoints()
+}
+
+func (a *localConversationAPI) RewindConversation(params protocol.ConversationRewindParams) (*protocol.ConversationRewindResult, error) {
+	worker, ok := a.manager.GetConversation(params.ConversationID)
+	if !ok {
+		return nil, persistence.ErrSessionNotFound
+	}
+	if !worker.IsController(a.conn) {
+		return nil, errors.New("conversation is controlled by another client")
+	}
+	return worker.Rewind(a.ctx, params)
+}
+
+func (a *localConversationAPI) ForkConversation(params protocol.ConversationForkParams) (*protocol.ConversationForkResult, error) {
+	return a.manager.ForkConversation(a.ctx, params)
+}
+
+func (a *localConversationAPI) RenameConversation(params protocol.ConversationRenameParams) (*protocol.ConversationRenameResult, error) {
+	worker, ok := a.manager.GetConversation(params.ConversationID)
+	if !ok {
+		return nil, persistence.ErrSessionNotFound
+	}
+	return worker.Rename(a.ctx, params.Title)
+}
+
+func (a *localConversationAPI) SideQuestion(params protocol.ConversationSideQuestionParams) (*protocol.ConversationSideQuestionResult, error) {
+	worker, ok := a.manager.GetConversation(params.ConversationID)
+	if !ok {
+		return nil, persistence.ErrSessionNotFound
+	}
+	return worker.SideQuestion(a.ctx, params.Question)
+}
+
+func (a *localConversationAPI) ArchiveConversation(params protocol.ConversationArchiveParams) (*protocol.ConversationArchiveResult, error) {
+	if err := a.manager.ArchiveConversation(a.ctx, params.ConversationID); err != nil {
+		return nil, err
+	}
+	return &protocol.ConversationArchiveResult{ConversationID: params.ConversationID, Status: "archived"}, nil
+}
+
+func (a *localConversationAPI) DeleteConversation(params protocol.ConversationDeleteParams) (*protocol.ConversationDeleteResult, error) {
+	if err := a.manager.DeleteConversation(a.ctx, params.ConversationID); err != nil {
+		return nil, err
+	}
+	return &protocol.ConversationDeleteResult{ConversationID: params.ConversationID, Status: "deleted"}, nil
+}
+
+func (a *localConversationAPI) ListBGShells(params protocol.BGShellListParams) (*protocol.BGShellListResult, error) {
+	worker, ok := a.manager.GetConversation(params.ConversationID)
+	if !ok {
+		return nil, persistence.ErrSessionNotFound
+	}
+	return worker.ListBGShells()
+}
+
+func (a *localConversationAPI) KillBGShell(params protocol.BGShellKillParams) (*protocol.BGShellKillResult, error) {
+	worker, ok := a.manager.GetConversation(params.ConversationID)
+	if !ok {
+		return nil, persistence.ErrSessionNotFound
+	}
+	if !worker.IsController(a.conn) {
+		return nil, errors.New("only the conversation controller may kill background shells")
+	}
+	return worker.KillBGShell(params.JobID)
+}
+
+func (a *localConversationAPI) RespondAskUser(params protocol.AskUserRespondParams) error {
+	worker, ok := a.manager.GetConversation(params.ConversationID)
+	if !ok {
+		return persistence.ErrSessionNotFound
+	}
+	if !worker.IsController(a.conn) {
+		return errors.New("only the conversation controller may respond to ask_user requests")
+	}
+	return worker.RespondAskUser(a.conn, params)
+}
+
+func (a *localConversationAPI) AskUserRequests() <-chan protocol.AskUserRequestNotification {
+	return a.conn.askUsers
+}
+
 func (a *localConversationAPI) RespondConversationPermissionParams(params protocol.PermissionRespondParams) error {
 	worker, ok := a.manager.GetConversation(params.ConversationID)
 	if !ok {
@@ -177,6 +331,14 @@ func (a *localConversationAPI) PermissionRequests() <-chan protocol.PermissionRe
 func (a *localConversationAPI) ConversationEventGaps() <-chan struct{} { return nil }
 func (a *localConversationAPI) ConversationEvictions() <-chan string   { return a.evictions }
 func (a *localConversationAPI) ClearConversationEventGap()             {}
+
+func (a *localConversationAPI) MCPStatus() (*protocol.MCPStatusResult, error) {
+	return a.manager.MCPStatus(a.ctx)
+}
+
+func (a *localConversationAPI) MCPReconnect(params protocol.MCPReconnectParams) (*protocol.MCPReconnectResult, error) {
+	return a.manager.MCPReconnect(a.ctx, params)
+}
 
 func (a *localConversationAPI) Close() error {
 	a.conn.close()
@@ -223,6 +385,20 @@ func (c *localClientConn) SendWithTimeout(msg *protocol.JSONRPCMessage, timeout 
 			return nil
 		case <-timer.C:
 			return errors.New("local conversation permission queue is full")
+		}
+	}
+	if msg.Method == protocol.NotifyAskUserRequested {
+		var request protocol.AskUserRequestNotification
+		if err := json.Unmarshal(msg.Params, &request); err != nil {
+			return err
+		}
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case c.askUsers <- request:
+			return nil
+		case <-timer.C:
+			return errors.New("local conversation ask_user queue is full")
 		}
 	}
 	if msg.Method != protocol.NotifyConversationEvent {

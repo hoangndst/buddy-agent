@@ -199,12 +199,50 @@ func TestModelSanitizesActivityToolAndPathBeforeFormatting(t *testing.T) {
 	completed := *activity
 	completed.ExitCode = new(int)
 	updateEvent(m, Event{Kind: EventActivityCompleted, TurnID: "turn", Activity: &completed})
-	if got := StripHyperlinks(m.Transcript.Blocks[1].Header); got != "Done bash" {
+	if got := StripHyperlinks(m.Transcript.Blocks[1].Header); got != "Done bash safe.go:9" {
 		t.Fatalf("completed tool header was not sanitized: %q", got)
+	}
+	if !strings.Contains(m.Transcript.Blocks[1].Header, "file:///work/safe.go#L9") {
+		t.Fatalf("completed tool header lost its hyperlink: %q", m.Transcript.Blocks[1].Header)
 	}
 }
 
-func TestModelGroupsActivitiesByTurnAndStep(t *testing.T) {
+func TestCtrlEAndEndRespectComposerText(t *testing.T) {
+	m := NewModel(Header{})
+	m.HasQueuedPrompts = true
+	m.Transcript.ScrollOffset = 5
+	m.Composer.SetValue("draft text", 80, 24)
+	m.Composer.Editor.MoveToBegin()
+
+	// Ctrl+E with text moves cursor to end-of-line instead of opening queued picker.
+	_, cmd := m.Update(tea.KeyPressMsg{Code: 'e', Mod: tea.ModCtrl})
+	if cmd != nil {
+		if msg, ok := cmd().(ActionMsg); ok && msg.Action.Kind == ActionOpenQueuedPicker {
+			t.Fatal("ctrl+e opened queued picker while composer had text")
+		}
+	}
+	// Alt+Q always opens queued picker even when composer has text.
+	_, cmd = m.Update(tea.KeyPressMsg{Code: 'q', Mod: tea.ModAlt})
+	if cmd == nil {
+		t.Fatal("alt+q did not emit ActionOpenQueuedPicker")
+	}
+	if msg, ok := cmd().(ActionMsg); !ok || msg.Action.Kind != ActionOpenQueuedPicker {
+		t.Fatalf("alt+q emitted %#v, want ActionOpenQueuedPicker", cmd())
+	}
+	// End with text does not hijack transcript scroll offset.
+	_, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnd})
+	if m.Transcript.ScrollOffset != 5 {
+		t.Fatalf("end hijacked transcript scroll while composer had text: offset=%d", m.Transcript.ScrollOffset)
+	}
+	// End with empty composer scrolls transcript to bottom.
+	m.Composer.Reset(80, 24)
+	_, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnd})
+	if m.Transcript.ScrollOffset != 0 {
+		t.Fatalf("end with empty composer did not scroll to bottom: offset=%d", m.Transcript.ScrollOffset)
+	}
+}
+
+func TestModelGroupsAdjacentActivitiesAcrossSteps(t *testing.T) {
 	m := NewModel(Header{})
 	for _, activity := range []*Activity{
 		{Identity: "turn\x001\x00a", Tool: "read_file", Step: 1},
@@ -213,14 +251,19 @@ func TestModelGroupsActivitiesByTurnAndStep(t *testing.T) {
 	} {
 		updateEvent(m, Event{Kind: EventActivityStarted, TurnID: "turn", Activity: activity})
 	}
-	if len(m.Transcript.Blocks) != 5 {
-		t.Fatalf("want two groups and three activities, got %+v", m.Transcript.Blocks)
+	if len(m.Transcript.Blocks) != 4 {
+		t.Fatalf("want one group and three activities, got %+v", m.Transcript.Blocks)
 	}
 	if m.Transcript.Blocks[1].GroupID != m.Transcript.Blocks[0].ID || m.Transcript.Blocks[2].GroupID != m.Transcript.Blocks[0].ID {
 		t.Fatalf("same-step calls were not grouped: %+v", m.Transcript.Blocks)
 	}
-	if m.Transcript.Blocks[3].Kind != BlockActivityGroup || m.Transcript.Blocks[3].Step != 2 || m.Transcript.Blocks[4].GroupID != m.Transcript.Blocks[3].ID {
-		t.Fatalf("different step reused the previous group: %+v", m.Transcript.Blocks)
+	if m.Transcript.Blocks[3].Step != 2 || m.Transcript.Blocks[3].GroupID != m.Transcript.Blocks[0].ID {
+		t.Fatal("lost step or split adjacent calls")
+	}
+	updateEvent(m, Event{Kind: EventAssistantComplete, TurnID: "turn", Text: "Checking the test results."})
+	updateEvent(m, Event{Kind: EventActivityStarted, TurnID: "turn", Activity: &Activity{Tool: "bash", Step: 3}})
+	if m.Transcript.Blocks[5].Kind != BlockActivityGroup {
+		t.Fatal("progress should start a new group")
 	}
 }
 
@@ -260,11 +303,17 @@ func TestModelDoesNotGuessMismatchedIdentityOrRenderReasoning(t *testing.T) {
 	updateEvent(m, Event{Kind: EventActivityStarted, TurnID: "turn", Activity: &Activity{Identity: "call-1", Tool: "read_file", Step: 1}})
 	updateEvent(m, Event{Kind: EventActivityCompleted, TurnID: "turn", Activity: &Activity{Identity: "other-call", Tool: "read_file", Step: 1, ExitCode: new(int)}, Text: "result"})
 	updateEvent(m, Event{Kind: EventReasoning, TurnID: "turn", Text: "private reasoning text"})
-	if len(m.Transcript.Blocks) != 3 || m.Transcript.Blocks[1].Completed || m.Transcript.Blocks[2].Header != "Done read_file" {
+	if len(m.Transcript.Blocks) != 4 || m.Transcript.Blocks[1].Completed || m.Transcript.Blocks[2].Header != "Done read_file" {
 		t.Fatalf("mismatched identity was guessed or orphan result was not labeled: %+v", m.Transcript.Blocks)
 	}
+	if m.Transcript.Blocks[3].Role != "reasoning" || !m.Transcript.Blocks[3].Collapsed {
+		t.Fatalf("expected collapsed reasoning block, got: %+v", m.Transcript.Blocks[3])
+	}
 	if strings.Contains(m.View().Content, "private reasoning text") {
-		t.Fatal("raw reasoning content appeared in the TUI")
+		t.Fatal("raw reasoning content appeared expanded in the TUI by default")
+	}
+	if !strings.Contains(m.View().Content, "▸ Thinking…") {
+		t.Fatalf("expected collapsed thinking indicator in view, got: %q", m.View().Content)
 	}
 }
 
@@ -409,7 +458,7 @@ func TestModelApprovalPendingAndResizeKeepEditorLocal(t *testing.T) {
 }
 
 func TestModelPickerNavigationBoundsResizeAndEscape(t *testing.T) {
-	for _, kind := range []PickerKind{PickerWorkspace, PickerConversation} {
+	for _, kind := range []PickerKind{PickerWorkspace, PickerConversation, PickerQueuedPrompt} {
 		m := NewModel(Header{})
 		updateEvent(m, Event{Kind: EventPickerSnapshot, PickerKind: kind, Choices: []Choice{
 			{ID: "one", Label: "One"}, {ID: "two", Label: "Two"},
@@ -430,6 +479,77 @@ func TestModelPickerNavigationBoundsResizeAndEscape(t *testing.T) {
 		_, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
 		if m.HasPicker() {
 			t.Fatalf("Escape did not close picker %d", kind)
+		}
+	}
+}
+
+func TestQueuedPromptPickerEmitsSelectedSubmissionID(t *testing.T) {
+	m := NewModel(Header{})
+	updateEvent(m, Event{Kind: EventPickerSnapshot, PickerKind: PickerQueuedPrompt, PickerGeneration: 8, Choices: []Choice{{ID: "submission-7", Label: "queued prompt"}}})
+	rows := m.PickerView(8)
+	if !strings.Contains(ansi.Strip(strings.Join(rows, "\n")), "Edit a pending prompt") {
+		t.Fatalf("queued picker missing title: %q", rows)
+	}
+	_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatal("queued picker did not emit selection")
+	}
+	action, ok := cmd().(ActionMsg)
+	if !ok || action.Action.Kind != ActionSelectChoice || action.Action.PickerKind != PickerQueuedPrompt || action.Action.ChoiceID != "submission-7" {
+		t.Fatalf("queued picker selection = %#v", action)
+	}
+}
+
+func TestCtrlEOpensQueuedPickerOnlyWhenQueued(t *testing.T) {
+	m := NewModel(Header{})
+	m.HasQueuedPrompts = false
+	if _, cmd := m.Update(tea.KeyPressMsg{Code: 'e', Mod: tea.ModCtrl}); cmd != nil {
+		if msg, ok := cmd().(ActionMsg); ok && msg.Action.Kind == ActionOpenQueuedPicker {
+			t.Fatal("ctrl+e emitted ActionOpenQueuedPicker with no queued prompts")
+		}
+	}
+	m.HasQueuedPrompts = true
+	_, cmd := m.Update(tea.KeyPressMsg{Code: 'e', Mod: tea.ModCtrl})
+	if cmd == nil {
+		t.Fatal("ctrl+e did not emit ActionOpenQueuedPicker when prompts are queued")
+	}
+	action, ok := cmd().(ActionMsg)
+	if !ok || action.Action.Kind != ActionOpenQueuedPicker {
+		t.Fatalf("ctrl+e action = %#v, want ActionOpenQueuedPicker", action)
+	}
+}
+
+func TestMultilineNewlineFallbacksInComposerAndApproval(t *testing.T) {
+	c := NewComposer(nil)
+	for _, msg := range []tea.KeyPressMsg{
+		{Code: tea.KeyEnter, Mod: tea.ModShift},
+		{Code: tea.KeyEnter, Mod: tea.ModAlt},
+		{Code: 'j', Mod: tea.ModCtrl},
+	} {
+		c.SetValue("line1", 80, 24)
+		c.Update(msg, 80, 24, ".")
+		if !strings.Contains(c.Editor.Value(), "\n") {
+			t.Fatalf("composer did not insert newline for %q: %q", msg.String(), c.Editor.Value())
+		}
+	}
+
+	modal := NewApprovalModal(`{"a":1}`, 80, 24)
+	modal.editing = true
+	modal.Editor.Focus()
+	req := ApprovalRequest{Tool: "bash", ArgumentsJSON: `{"a":1}`}
+	for _, msg := range []tea.KeyPressMsg{
+		{Code: tea.KeyEnter, Mod: tea.ModShift},
+		{Code: tea.KeyEnter, Mod: tea.ModAlt},
+		{Code: 'j', Mod: tea.ModCtrl},
+	} {
+		modal.Editor.SetValue("line1")
+		modal.Editor.CursorEnd()
+		choice, done, _ := modal.HandleKey(msg, req)
+		if done || choice != nil {
+			t.Fatalf("approval editor submitted on %q", msg.String())
+		}
+		if !strings.Contains(modal.Editor.Value(), "\n") {
+			t.Fatalf("approval editor did not insert newline for %q: %q", msg.String(), modal.Editor.Value())
 		}
 	}
 }

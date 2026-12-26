@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,7 @@ import (
 )
 
 const inputHistoryLimit = 500
+const inputHistoryEntryMaxBytes = 2 * 1024 * 1024
 
 // HistoryEntry is one persisted prompt history record.
 type HistoryEntry struct {
@@ -49,27 +51,52 @@ func readHistory(path string) ([]HistoryEntry, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer func() { _ = file.Close() }()
+
 	var entries []HistoryEntry
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 4096), 2*1024*1024)
-	for scanner.Scan() {
+	reader := bufio.NewReaderSize(file, 64*1024)
+	line := make([]byte, 0, 4096)
+	overLimit := false
+	appendEntry := func() {
+		if overLimit {
+			return
+		}
 		var entry HistoryEntry
-		if json.Unmarshal(scanner.Bytes(), &entry) == nil && entry.Prompt != "" {
+		if json.Unmarshal(line, &entry) == nil && entry.Prompt != "" {
 			entries = append(entries, entry)
 			if len(entries) > inputHistoryLimit {
 				entries = entries[1:]
 			}
 		}
 	}
-	scanErr := scanner.Err()
-	closeErr := file.Close()
-	if scanErr != nil {
-		return nil, scanErr
+
+	for {
+		part, readErr := reader.ReadSlice('\n')
+		if !overLimit {
+			if len(line)+len(part) > inputHistoryEntryMaxBytes {
+				overLimit = true
+				line = nil
+			} else {
+				line = append(line, part...)
+			}
+		}
+
+		switch {
+		case readErr == nil:
+			appendEntry()
+			line = line[:0]
+			overLimit = false
+		case errors.Is(readErr, bufio.ErrBufferFull):
+			continue
+		case errors.Is(readErr, io.EOF):
+			if len(line) > 0 || overLimit {
+				appendEntry()
+			}
+			return entries, nil
+		default:
+			return nil, readErr
+		}
 	}
-	if closeErr != nil {
-		return nil, closeErr
-	}
-	return entries, nil
 }
 
 // Add appends a prompt to the persistent history.
@@ -195,4 +222,28 @@ func (h *InputHistoryRing) Reset() {
 // AtEnd reports whether navigation is positioned after the newest entry.
 func (h *InputHistoryRing) AtEnd() bool {
 	return h.index == len(h.entries)
+}
+
+// Len returns the number of entries currently in history.
+func (h *InputHistoryRing) Len() int {
+	return len(h.entries)
+}
+
+// SearchBackward returns the newest entry at or before startIndex containing query
+// (case-insensitive). Pass startIndex < 0 or >= Len() to search from the newest entry.
+func (h *InputHistoryRing) SearchBackward(query string, startIndex int) (string, int, bool) {
+	if len(h.entries) == 0 {
+		return "", -1, false
+	}
+	if startIndex < 0 || startIndex >= len(h.entries) {
+		startIndex = len(h.entries) - 1
+	}
+	q := strings.ToLower(query)
+	for i := startIndex; i >= 0; i-- {
+		prompt := h.entries[i].Prompt
+		if q == "" || strings.Contains(strings.ToLower(prompt), q) {
+			return prompt, i, true
+		}
+	}
+	return "", -1, false
 }

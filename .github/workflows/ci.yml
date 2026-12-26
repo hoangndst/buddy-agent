@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [ main ]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   lint:
     name: Lint
@@ -21,9 +25,7 @@ jobs:
           cache: true
 
       - name: Verify Go modules
-        run: |
-          go mod tidy
-          git diff --exit-code go.mod go.sum
+        run: go mod tidy -diff
 
       - name: Golangci-lint
         uses: golangci/golangci-lint-action@v7
@@ -47,14 +49,35 @@ jobs:
       - name: Run unit tests with race detection
         run: go test -v -race -covermode=atomic -coverprofile=coverage.out ./...
 
+  platform-policy:
+    name: Native policy checks (${{ matrix.runner }})
+    strategy:
+      matrix:
+        runner: [macos-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+      - name: Check daemon identity, recovery and MCP permissions
+        run: |
+          umask 002
+          go test -count=1 ./internal/daemon/security ./internal/daemon ./internal/client ./internal/mcp ./internal/cmd/daemon \
+            -run 'PeerCredentials|SocketManager|PolicyRecovery|Trust|RevokedMCP'
+
   build:
     name: Build Binaries
     runs-on: ubuntu-latest
     needs: [test]
     strategy:
       matrix:
-        goos: [linux, darwin]
+        goos: [linux, darwin, windows]
         goarch: [amd64, arm64]
+        exclude:
+          - goos: windows
+            goarch: arm64
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

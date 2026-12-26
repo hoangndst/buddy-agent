@@ -5,14 +5,23 @@ import (
 	"fmt"
 
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
+	"github.com/hoangndst/buddy-agent/internal/policy"
 	"github.com/hoangndst/buddy-agent/internal/tui"
 )
 
 func approvalViewRequest(request protocol.PermissionRequestNotification, generation uint64) tui.ApprovalRequest {
 	arguments, _ := json.MarshalIndent(request.Arguments, "", "  ")
+	suggested := ""
+	if request.Tool == "bash" {
+		if cmd, ok := request.Arguments["command"].(string); ok {
+			suggested = policy.SuggestBashPrefixPattern(cmd)
+		}
+	}
 	return tui.ApprovalRequest{
 		Tool: request.Tool, TurnID: request.TurnID, ArgumentsJSON: string(arguments),
-		AllowSession: request.Tool == "bash" || supportsSessionToolApproval(request.Tool), Generation: generation,
+		AllowSession:     request.Tool == "bash" || supportsSessionToolApproval(request.Tool),
+		SuggestedPattern: suggested,
+		Generation:       generation,
 	}
 }
 
@@ -21,7 +30,7 @@ func approvalProtocolParams(choice tui.ApprovalChoice) (*protocol.PermissionResp
 	switch choice.Decision {
 	case tui.ApprovalAllowOnce:
 		params.Decision = protocol.DecisionAllowOnce
-	case tui.ApprovalAllowSession:
+	case tui.ApprovalAllowSession, tui.ApprovalAllowWorkspace:
 		params.Decision = protocol.DecisionAllowSession
 		params.SessionWhitelist = true
 	case tui.ApprovalDeny:
@@ -45,15 +54,20 @@ func approvalProtocolParams(choice tui.ApprovalChoice) (*protocol.PermissionResp
 }
 
 func approvalParamsForRequest(choice tui.ApprovalChoice, request protocol.PermissionRequestNotification) (*protocol.PermissionRespondParams, error) {
-	if choice.Decision == tui.ApprovalAllowSession && request.Tool != "bash" && !supportsSessionToolApproval(request.Tool) {
+	isSession := choice.Decision == tui.ApprovalAllowSession || choice.Decision == tui.ApprovalAllowWorkspace
+	if isSession && request.Tool != "bash" && !supportsSessionToolApproval(request.Tool) {
 		return nil, fmt.Errorf("session approval is not supported for tool %q", request.Tool)
 	}
 	params, err := approvalProtocolParams(choice)
 	if err != nil {
 		return nil, err
 	}
-	if choice.Decision == tui.ApprovalAllowSession && request.Tool == "bash" {
-		params.CommandPattern, _ = request.Arguments["command"].(string)
+	if isSession && request.Tool == "bash" {
+		if choice.CommandPattern != "" {
+			params.CommandPattern = choice.CommandPattern
+		} else {
+			params.CommandPattern, _ = request.Arguments["command"].(string)
+		}
 	}
 	return params, nil
 }

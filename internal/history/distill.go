@@ -32,6 +32,21 @@ func DistillIntermediateBlocks(
 	blocks []TurnBlock,
 	tracker *StateTracker,
 ) (string, error) {
+	return DistillIntermediateBlocksWithInstructions(ctx, client, model, previousSummary, blocks, tracker, "")
+}
+
+// DistillIntermediateBlocksWithInstructions calls the LLM with strict XML non-execution framing
+// to compress intermediate turns into a bounded narrative summary, optionally appending
+// user-supplied focus instructions.
+func DistillIntermediateBlocksWithInstructions(
+	ctx context.Context,
+	client CompletionClient,
+	model string,
+	previousSummary string,
+	blocks []TurnBlock,
+	tracker *StateTracker,
+	instructions string,
+) (string, error) {
 	if client == nil {
 		return "", errors.New("completion client is required for distillation")
 	}
@@ -56,6 +71,9 @@ func DistillIntermediateBlocks(
 		"<conversation_history_to_summarize>\n%s\n</conversation_history_to_summarize>",
 		serializedHistory,
 	)
+	if trimmed := strings.TrimSpace(instructions); trimmed != "" {
+		userPrompt += fmt.Sprintf("\n<focus_instructions>\n%s\n</focus_instructions>", trimmed)
+	}
 
 	params := openai.ChatCompletionNewParams{
 		Model: model,

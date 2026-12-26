@@ -2,9 +2,11 @@ package mcp
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/hoangndst/buddy-agent/internal/cmdutil"
+	core "github.com/hoangndst/buddy-agent/internal/mcp"
 	"github.com/spf13/cobra"
 )
 
@@ -20,10 +22,12 @@ func NewCmdList(f *cmdutil.Factory) *cobra.Command {
 }
 
 func runList(f *cmdutil.Factory) error {
-	wd, _ := f.WorkDir()
-	home, _ := f.UserHome()
+	wd, home, err := projectPaths(f)
+	if err != nil {
+		return err
+	}
 
-	cfg, err := f.MCPConfigLoader(wd, home)
+	cfg, err := core.LoadConfigForListing(wd, home)
 	if err != nil {
 		return fmt.Errorf("failed to load mcp configuration: %w", err)
 	}
@@ -35,6 +39,9 @@ func runList(f *cmdutil.Factory) error {
 	}
 
 	_, _ = fmt.Fprintln(f.IOStreams.Out, "Configured Model Context Protocol (MCP) Servers:")
+	if cfg.ProjectUntrusted {
+		_, _ = fmt.Fprintln(f.IOStreams.Out, "Untrusted project entries are skipped. Same-name global servers remain active. Review .buddy/mcp.json before running buddy mcp trust.")
+	}
 	_, _ = fmt.Fprintf(f.IOStreams.Out, "%-20s %-10s %-10s %-10s %s\n", "NAME", "TRANSPORT", "SOURCE", "STATUS", "TARGET / COMMAND")
 	_, _ = fmt.Fprintln(f.IOStreams.Out, strings.Repeat("-", 80))
 
@@ -42,6 +49,9 @@ func runList(f *cmdutil.Factory) error {
 		status := "enabled"
 		if srv.Disabled {
 			status = "disabled"
+		}
+		if cfg.ProjectUntrusted && srv.Source == "project" {
+			status = "untrusted"
 		}
 		transport := string(srv.TransportType())
 		target := srv.Command
@@ -51,8 +61,13 @@ func runList(f *cmdutil.Factory) error {
 		if srv.URL != "" {
 			target = srv.URL
 		}
-		_, _ = fmt.Fprintf(f.IOStreams.Out, "%-20s %-10s %-10s %-10s %s\n", name, transport, srv.Source, status, target)
+		_, _ = fmt.Fprintf(f.IOStreams.Out, "%-20s %-10s %-10s %-10s %s\n", terminalSafe(name), transport, terminalSafe(srv.Source), status, terminalSafe(target))
 	}
 
 	return nil
+}
+
+func terminalSafe(s string) string {
+	quoted := strconv.Quote(s)
+	return quoted[1 : len(quoted)-1]
 }

@@ -15,12 +15,15 @@ import (
 	"github.com/hoangndst/buddy-agent/internal/client"
 	"github.com/hoangndst/buddy-agent/internal/cmdutil"
 	"github.com/hoangndst/buddy-agent/internal/config"
+	"github.com/hoangndst/buddy-agent/internal/cron"
 	"github.com/hoangndst/buddy-agent/internal/daemon"
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
+	"github.com/hoangndst/buddy-agent/internal/execenv"
+	"github.com/hoangndst/buddy-agent/internal/ext"
 	core "github.com/hoangndst/buddy-agent/internal/mcp"
 	"github.com/hoangndst/buddy-agent/internal/memory"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
-	"github.com/hoangndst/buddy-agent/internal/tools"
+	"github.com/hoangndst/buddy-agent/internal/policy"
 	"github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
 	"github.com/spf13/cobra"
@@ -39,7 +42,11 @@ func newCmdStart(f *cmdutil.Factory) *cobra.Command {
 				socketPath = daemon.GetDefaultSocketPath()
 			}
 
-			if !foreground {
+			if foreground && detach {
+				return fmt.Errorf("--foreground and --detach cannot be combined")
+			}
+
+			if detach || !foreground {
 				// Spawn detached background process
 				execPath, err := os.Executable()
 				if err != nil {
@@ -58,18 +65,25 @@ func newCmdStart(f *cmdutil.Factory) *cobra.Command {
 					return fmt.Errorf("failed to start background daemon: %w", err)
 				}
 
-				// Wait for socket to become active
-				deadline := time.Now().Add(2500 * time.Millisecond)
+				// Wait until daemon.ping succeeds on the Unix socket.
+				deadline := time.Now().Add(5 * time.Second)
+				var lastErr error
 				for time.Now().Before(deadline) {
-					time.Sleep(20 * time.Millisecond)
+					time.Sleep(25 * time.Millisecond)
 					cl, err := client.Connect(socketPath)
-					if err == nil {
-						_ = cl.Close()
+					if err != nil {
+						lastErr = err
+						continue
+					}
+					pingErr := cl.Ping()
+					_ = cl.Close()
+					if pingErr == nil {
 						_, _ = fmt.Fprintf(f.IOStreams.Out, "Daemon started in background (PID: %d, socket: %s)\n", proc.Process.Pid, socketPath)
 						return nil
 					}
+					lastErr = pingErr
 				}
-				return fmt.Errorf("daemon started (PID: %d) but socket %s did not become ready", proc.Process.Pid, socketPath)
+				return fmt.Errorf("daemon started (PID: %d) but daemon.ping did not succeed on %s: %v", proc.Process.Pid, socketPath, lastErr)
 			}
 
 			// Foreground execution mode
@@ -122,7 +136,35 @@ func newCmdStart(f *cmdutil.Factory) *cobra.Command {
 			sessionMgr := daemon.NewSessionManager(engineFactory)
 			sessionMgr.SetStorePool(storePool)
 			sessionMgr.SetWorkspaceCatalog(workspaceCatalog)
+			if userHome != "" {
+				wd := ""
+				if f.WorkDir != nil {
+					wd, _ = f.WorkDir()
+				}
+				if wd == "" {
+					wd, _ = os.Getwd()
+				}
+				cfgLoader := f.MCPConfigLoader
+				if cfgLoader == nil {
+					cfgLoader = core.LoadConfig
+				}
+				if mcpCfg, mcpErr := cfgLoader(wd, userHome); mcpErr == nil && mcpCfg != nil && len(mcpCfg.MCPServers) > 0 {
+					var mcpMgr *core.ClientManager
+					if f.NewClientManager != nil {
+						mcpMgr = f.NewClientManager(mcpCfg)
+					} else {
+						mcpMgr = core.NewClientManager(mcpCfg)
+					}
+					_ = mcpMgr.StartAll(c.Context())
+					sessionMgr.SetMCPManager(mcpMgr)
+				}
+			}
 			server := daemon.NewServer(sockMgr, sessionMgr)
+			if home, homeErr := f.UserHome(); homeErr == nil && home != "" {
+				if sched, schedErr := cron.NewScheduler(filepath.Join(home, ".buddy", "cron.json")); schedErr == nil {
+					server.SetCronScheduler(sched)
+				}
+			}
 
 			if err := server.Start(); err != nil {
 				sessionMgr.Drain(0)
@@ -159,6 +201,9 @@ func buildEngineForSession(
 	params protocol.SessionStartParams,
 	emitHandler agent.EventHandler,
 ) (*agent.Engine, func(), error) {
+	if err := params.Policy.Validate(); err != nil {
+		return nil, nil, err
+	}
 	cfg, err := f.ConfigLoader()
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to load configuration: %w", err)
@@ -194,7 +239,7 @@ func buildEngineForSession(
 		model = params.Model
 	}
 	maxSteps := cfg.MaxSteps
-	if params.MaxSteps > 0 {
+	if params.MaxSteps > 0 || (params.MaxStepsSet && params.MaxSteps == 0) {
 		maxSteps = params.MaxSteps
 	}
 	effort := cfg.ReasoningEffort
@@ -260,29 +305,37 @@ func buildEngineForSession(
 		outputLimit = params.MaxOutputChars
 	}
 	memMgr := memory.NewManager(wsDir)
-	reg := tools.NewRegistry(outputLimit)
-
-	var bashOpts []tools.BashToolOption
-	bashOpts = append(bashOpts, tools.WithMaxOutputBytes(outputLimit))
-	if len(params.Env) > 0 {
-		bashOpts = append(bashOpts, tools.WithEnv(params.Env))
+	params.Env = execenv.Filter(params.Env)
+	reg, nativeCleanup, err := cmdutil.NativeToolsWithCleanup(params.Policy, wsDir, outputLimit, params.Env, memMgr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("initialize native tools: %w", err)
 	}
-	reg.Register(tools.NewBashTool(wsDir, 60*time.Second, bashOpts...))
-	reg.Register(tools.NewReadFileTool(wsDir))
-	reg.Register(tools.NewListDirectoryTool(wsDir))
-	reg.Register(tools.NewSearchFilesTool(wsDir))
-	reg.Register(tools.NewWriteFileTool(wsDir))
-	reg.Register(tools.NewEditFileTool(wsDir))
-	reg.Register(tools.NewSaveMemoryTool(memMgr))
-	reg.Register(tools.NewCreateSkillTool(memMgr))
 
 	var cleanups []func()
+	if nativeCleanup != nil {
+		cleanups = append(cleanups, nativeCleanup)
+	}
+	returnCleanups := true
+	defer func() {
+		if returnCleanups {
+			for _, c := range cleanups {
+				c()
+			}
+		}
+	}()
 
 	var mcpCfg *core.Config
 	var mcpErr error
-	if params.MCPConfig != nil {
+	external := params.Policy.ExternalTools()
+	if external && params.MCPConfig != nil {
 		mcpCfg = params.MCPConfig
-	} else if f.MCPConfigLoader != nil {
+		if mcpCfg.ProjectSnapshot != "" {
+			home, err := f.UserHome()
+			if err != nil || !mcpCfg.ProjectCurrent(wsDir, home) {
+				return nil, nil, fmt.Errorf("project MCP approval changed or expired, reload the workspace before starting")
+			}
+		}
+	} else if external && f.MCPConfigLoader != nil {
 		home, _ := f.UserHome()
 		mcpCfg, mcpErr = f.MCPConfigLoader(wsDir, home)
 	}
@@ -337,6 +390,14 @@ func buildEngineForSession(
 		}
 	}
 
+	var customAgents []ext.CustomAgent
+	agentHome := ""
+	if f.UserHome != nil {
+		agentHome, _ = f.UserHome()
+	}
+	if loaded, err := ext.LoadAgents(agentHome, wsDir); err == nil {
+		customAgents = loaded
+	}
 	subTool := agent.NewInvokeSubagentTool(agent.SubagentToolConfig{
 		Depth:            0,
 		ParentSessionID:  sessionID,
@@ -349,12 +410,30 @@ func buildEngineForSession(
 		EventHandler:     emitHandler,
 		IsLocal:          isLocal,
 		MaxContextTokens: maxCtx,
+		CustomAgents:     customAgents,
 	})
-	reg.Register(subTool)
+	if params.Policy.Defaults().Approval != "never" {
+		reg.Register(subTool)
+	}
 
 	workingTailSize := cfg.WorkingTailSize
 	if params.WorkingTailSize > 0 {
 		workingTailSize = params.WorkingTailSize
+	}
+
+	engineOpts := []agent.EngineOption{
+		agent.WithExecutionPolicy(params.Policy),
+		agent.WithMaxContextTokens(maxCtx),
+		agent.WithWorkingTailSize(workingTailSize),
+		agent.WithIsLocal(isLocal),
+		agent.WithReasoningEffort(effort),
+		agent.WithProviderMetadata(baseURL, apiType, outputLimit),
+		agent.WithStore(store),
+		agent.WithWorkspaceDir(wsDir),
+		agent.WithSessionIDOverride(sessionID),
+	}
+	if rules, ruleErr := policy.LoadRules(wsDir); ruleErr == nil {
+		engineOpts = append(engineOpts, agent.WithPermissionRules(&rules))
 	}
 
 	eng := agent.NewEngine(
@@ -364,14 +443,7 @@ func buildEngineForSession(
 		reg,
 		memMgr,
 		emitHandler,
-		agent.WithMaxContextTokens(maxCtx),
-		agent.WithWorkingTailSize(workingTailSize),
-		agent.WithIsLocal(isLocal),
-		agent.WithReasoningEffort(effort),
-		agent.WithProviderMetadata(baseURL, apiType, outputLimit),
-		agent.WithStore(store),
-		agent.WithWorkspaceDir(wsDir),
-		agent.WithSessionIDOverride(sessionID),
+		engineOpts...,
 	)
 
 	cleanup := func() {
@@ -380,6 +452,7 @@ func buildEngineForSession(
 		}
 	}
 
+	returnCleanups = false
 	return eng, cleanup, nil
 }
 

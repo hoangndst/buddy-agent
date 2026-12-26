@@ -6,11 +6,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/hoangndst/buddy-agent/internal/policy"
 )
 
 // ExecutionResult encapsulates the outcome of a supervised command execution.
@@ -28,6 +30,7 @@ type ExecutionResult struct {
 
 // ExecutionOptions specifies execution parameters for the subprocess runner.
 type ExecutionOptions struct {
+	Policy         policy.Policy
 	Command        string        // Command string to execute via shell
 	Dir            string        // Working directory for execution
 	Timeout        time.Duration // Maximum execution duration before triggering termination
@@ -96,19 +99,34 @@ func (r *DefaultRunner) Run(ctx context.Context, opts ExecutionOptions) (*Execut
 	}
 	defer cancel()
 
-	shellBin, shellArgs := buildShellCommand(opts.Command)
-	cmd := exec.Command(shellBin, shellArgs...)
-	cmd.Dir = opts.Dir
-	cmd.Stdin = nil
+	if err := opts.Policy.Validate(); err != nil {
+		return nil, err
+	}
+	if opts.Policy.Approval == "never" {
+		return nil, errors.New("shell execution requires approval")
+	}
+	if err := execCtx.Err(); err != nil {
+		return nil, err
+	}
+	var cmd *exec.Cmd
+	if opts.Policy.ExternalTools() {
+		shellBin, shellArgs := buildShellCommand(opts.Command)
+		cmd = exec.Command(shellBin, shellArgs...)
+		cmd.Dir = opts.Dir
+		cmd.Env = opts.Env
+	} else {
+		var err error
+		cmd, err = sandboxCommand(execCtx, opts)
+		if err != nil {
+			return nil, err
+		}
+		for _, file := range cmd.ExtraFiles {
+			defer func() { _ = file.Close() }()
+		}
+	}
 	cmd.Stdout = stdoutTruncator
 	cmd.Stderr = stderrTruncator
 	cmd.WaitDelay = 500 * time.Millisecond
-
-	if opts.Env != nil {
-		cmd.Env = opts.Env
-	} else {
-		cmd.Env = os.Environ()
-	}
 
 	sup := NewSupervisor()
 	defer func() {
@@ -119,6 +137,9 @@ func (r *DefaultRunner) Run(ctx context.Context, opts ExecutionOptions) (*Execut
 		return nil, fmt.Errorf("failed to prepare command: %w", err)
 	}
 
+	if err := execCtx.Err(); err != nil {
+		return nil, err
+	}
 	startTime := time.Now()
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("command execution failed to start: %w", err)
@@ -248,6 +269,274 @@ func (r *DefaultRunner) Run(ctx context.Context, opts ExecutionOptions) (*Execut
 		OmittedLines:  omittedLines,
 		OmittedBytes:  omittedBytes,
 	}, nil
+}
+
+// Process represents a started, supervised subprocess with ring-buffered stdout/stderr.
+type Process struct {
+	cmd       *exec.Cmd
+	sup       Supervisor
+	supMu     sync.Mutex
+	supClosed bool
+	stdout    *StreamingLineTruncator
+	stderr    *StreamingLineTruncator
+	startTime time.Time
+	grace     time.Duration
+	extra     []interface{ Close() error }
+
+	done     chan struct{}
+	termOnce sync.Once
+	mu       sync.Mutex
+	finished bool
+	exitCode int
+	killed   bool
+	duration time.Duration
+	waitErr  error
+}
+
+// Start launches a command in an isolated process group without blocking until exit.
+// If ctx is cancelled or expires after launch, the process group is terminated.
+// Callers inspect output with Snapshot(), wait with Done(), and terminate with Terminate().
+func Start(ctx context.Context, opts ExecutionOptions) (*Process, error) {
+	if opts.Command == "" {
+		return nil, errors.New("command argument cannot be empty")
+	}
+	if err := opts.Policy.Validate(); err != nil {
+		return nil, err
+	}
+	if opts.Policy.Approval == "never" {
+		return nil, errors.New("shell execution requires approval")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	maxBytes := opts.MaxOutputBytes
+	if maxBytes < 500 {
+		maxBytes = 10000
+	}
+	stdoutBudget := (maxBytes * 7) / 10
+	stderrBudget := maxBytes - stdoutBudget
+
+	stdoutTruncator := NewStreamingLineTruncator(stdoutBudget)
+	stderrTruncator := NewStreamingLineTruncator(stderrBudget)
+
+	var cmd *exec.Cmd
+	var extra []interface{ Close() error }
+	if opts.Policy.ExternalTools() {
+		shellBin, shellArgs := buildShellCommand(opts.Command)
+		cmd = exec.Command(shellBin, shellArgs...)
+		cmd.Dir = opts.Dir
+		cmd.Env = opts.Env
+	} else {
+		var err error
+		cmd, err = sandboxCommand(ctx, opts)
+		if err != nil {
+			return nil, err
+		}
+		for _, f := range cmd.ExtraFiles {
+			extra = append(extra, f)
+		}
+	}
+	cmd.Stdout = stdoutTruncator
+	cmd.Stderr = stderrTruncator
+	cmd.WaitDelay = 500 * time.Millisecond
+
+	sup := NewSupervisor()
+	closeExtra := func() {
+		for _, f := range extra {
+			_ = f.Close()
+		}
+	}
+	if err := sup.PrepareCmd(cmd); err != nil {
+		_ = sup.Close()
+		closeExtra()
+		return nil, fmt.Errorf("failed to prepare command: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		_ = sup.Close()
+		closeExtra()
+		return nil, err
+	}
+
+	startTime := time.Now()
+	if err := cmd.Start(); err != nil {
+		_ = sup.Close()
+		closeExtra()
+		return nil, fmt.Errorf("command execution failed to start: %w", err)
+	}
+	if err := sup.AttachProcess(cmd); err != nil {
+		_ = cmd.Process.Kill()
+		_ = sup.Close()
+		closeExtra()
+		return nil, fmt.Errorf("failed to attach process group: %w", err)
+	}
+
+	grace := opts.GracePeriod
+	if grace <= 0 {
+		grace = 1500 * time.Millisecond
+	}
+
+	p := &Process{
+		cmd:       cmd,
+		sup:       sup,
+		stdout:    stdoutTruncator,
+		stderr:    stderrTruncator,
+		startTime: startTime,
+		grace:     grace,
+		extra:     extra,
+		done:      make(chan struct{}),
+	}
+
+	go func() {
+		waitErr := cmd.Wait()
+		duration := time.Since(startTime)
+		code := 0
+		if waitErr != nil {
+			if exitErr, ok := waitErr.(*exec.ExitError); ok {
+				code = exitErr.ExitCode()
+			} else {
+				code = -1
+			}
+		}
+		closeExtra()
+
+		p.mu.Lock()
+		p.finished = true
+		p.exitCode = code
+		p.duration = duration
+		p.waitErr = waitErr
+		p.mu.Unlock()
+		close(p.done)
+	}()
+
+	// Watch caller context for timeout/cancellation after launch.
+	go func() {
+		select {
+		case <-p.done:
+		case <-ctx.Done():
+			p.Terminate()
+		}
+		p.closeSupervisor()
+	}()
+
+	return p, nil
+}
+
+func (p *Process) closeSupervisor() {
+	p.supMu.Lock()
+	defer p.supMu.Unlock()
+	if !p.supClosed {
+		p.supClosed = true
+		_ = p.sup.Close()
+	}
+}
+
+func (p *Process) signalGroup(graceful bool) {
+	p.supMu.Lock()
+	defer p.supMu.Unlock()
+	if !p.supClosed {
+		_ = p.sup.Terminate(graceful)
+	}
+}
+
+func (p *Process) groupAlive() bool {
+	p.supMu.Lock()
+	defer p.supMu.Unlock()
+	if p.supClosed {
+		return false
+	}
+	return p.sup.IsAlive()
+}
+
+// Done returns a channel that is closed when the process exits.
+func (p *Process) Done() <-chan struct{} {
+	return p.done
+}
+
+// ProcessSnapshot captures the current status and ring-buffered output of a Process.
+type ProcessSnapshot struct {
+	Running      bool
+	Killed       bool
+	ExitCode     int
+	Duration     time.Duration
+	Stdout       string
+	Stderr       string
+	OmittedLines int
+	OmittedBytes int64
+}
+
+// Snapshot returns a thread-safe snapshot of status and buffered output.
+func (p *Process) Snapshot() ProcessSnapshot {
+	p.mu.Lock()
+	running := !p.finished
+	killed := p.killed
+	exitCode := p.exitCode
+	dur := p.duration
+	if running {
+		dur = time.Since(p.startTime)
+		exitCode = -1
+	}
+	p.mu.Unlock()
+
+	return ProcessSnapshot{
+		Running:      running,
+		Killed:       killed,
+		ExitCode:     exitCode,
+		Duration:     dur,
+		Stdout:       p.stdout.String(),
+		Stderr:       p.stderr.String(),
+		OmittedLines: p.stdout.OmittedLines() + p.stderr.OmittedLines(),
+		OmittedBytes: p.stdout.OmittedBytes() + p.stderr.OmittedBytes(),
+	}
+}
+
+// Terminate stops the entire process group using graceful SIGTERM followed by SIGKILL
+// if the leader or any descendant process remains alive past the grace period.
+func (p *Process) Terminate() ProcessSnapshot {
+	p.mu.Lock()
+	alreadyDone := p.finished
+	if !alreadyDone {
+		p.killed = true
+	}
+	p.mu.Unlock()
+
+	if !alreadyDone {
+		p.termOnce.Do(func() {
+			p.signalGroup(true) // Phase 1: Graceful SIGTERM
+			timer := time.NewTimer(p.grace)
+			defer timer.Stop()
+
+			select {
+			case <-p.done:
+				// Leader exited. Check if descendants in the process group are still alive.
+				if p.groupAlive() {
+					ticker := time.NewTicker(25 * time.Millisecond)
+					defer ticker.Stop()
+				descendantLoop:
+					for {
+						select {
+						case <-timer.C:
+							p.signalGroup(false) // Phase 2: Forced SIGKILL
+							time.Sleep(10 * time.Millisecond)
+							break descendantLoop
+						case <-ticker.C:
+							if !p.groupAlive() {
+								break descendantLoop
+							}
+						}
+					}
+				}
+			case <-timer.C:
+				// Grace period expired; escalate to forced SIGKILL.
+				p.signalGroup(false)
+				<-p.done
+			}
+		})
+	} else {
+		<-p.done
+	}
+	p.closeSupervisor()
+	return p.Snapshot()
 }
 
 func buildShellCommand(command string) (string, []string) {

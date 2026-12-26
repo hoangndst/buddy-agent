@@ -14,14 +14,23 @@ import (
 	"time"
 
 	"github.com/hoangndst/buddy-agent/internal/agent"
+	"github.com/hoangndst/buddy-agent/internal/agent/provider"
+	"github.com/hoangndst/buddy-agent/internal/checkpoint"
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
+	"github.com/hoangndst/buddy-agent/internal/hooks"
+	"github.com/hoangndst/buddy-agent/internal/lsp"
+	"github.com/hoangndst/buddy-agent/internal/mcp"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
+	"github.com/hoangndst/buddy-agent/internal/policy"
+	"github.com/hoangndst/buddy-agent/internal/tools"
 )
 
 const (
 	// DefaultMaxCompletedSessions limits retention of completed session workers to prevent memory growth.
 	DefaultMaxCompletedSessions = 50
 )
+
+var errPolicyMismatch = errors.New("execution policy differs from the conversation. Resume with the original --sandbox, --approval and --network settings")
 
 // EngineFactory defines a constructor function that builds an agent.Engine and cleanup closure for a session.
 type EngineFactory func(sessionID string, params protocol.SessionStartParams, emitHandler agent.EventHandler) (*agent.Engine, func(), error)
@@ -40,7 +49,7 @@ func conversationProviderProfile(engine *agent.Engine, params protocol.SessionSt
 		effort = *params.ReasoningEffort
 	}
 	return &persistence.ConversationProviderProfile{
-		BaseURL: baseURL, APIType: engine.ProviderAPIType(), Model: engine.ModelName(),
+		Policy: params.Policy, BaseURL: baseURL, APIType: engine.ProviderAPIType(), Model: engine.ModelName(),
 		ReasoningEffort: effort, MaxSteps: engine.MaxSteps(), MaxContextTokens: engine.MaxContextTokens(),
 		MaxOutputChars: engine.MaxOutputChars(), WorkingTailSize: engine.WorkingTailSize(),
 		CredentialSource: source, RequiresMCPConfig: params.MCPConfig != nil, RequiresEnv: params.Env != nil,
@@ -66,7 +75,7 @@ func conversationRestoreParams(workspace, dbPath string, record *persistence.Ses
 	}
 	if profile == nil {
 		profile = &persistence.ConversationProviderProfile{
-			BaseURL: supplied.BaseURL, APIType: supplied.APIType, Model: record.Model,
+			Policy: supplied.Policy, BaseURL: supplied.BaseURL, APIType: supplied.APIType, Model: record.Model,
 			MaxSteps: record.MaxSteps, CredentialSource: persistence.ConversationCredentialEphemeral,
 		}
 		if supplied.Model != "" {
@@ -114,9 +123,9 @@ func conversationRestoreParams(workspace, dbPath string, record *persistence.Ses
 	}
 	effort := profile.ReasoningEffort
 	return protocol.SessionStartParams{
-		Task: record.Task, WorkspaceDir: workspace, DBPath: dbPath, Model: profile.Model, BaseURL: profile.BaseURL,
+		Policy: supplied.Policy, Task: record.Task, WorkspaceDir: workspace, DBPath: dbPath, Model: profile.Model, BaseURL: profile.BaseURL,
 		APIType: profile.APIType, APIKey: key, CredentialSource: profile.CredentialSource,
-		ReasoningEffort: &effort, MaxSteps: profile.MaxSteps, MaxContextTokens: profile.MaxContextTokens,
+		ReasoningEffort: &effort, MaxSteps: profile.MaxSteps, MaxStepsSet: true, MaxContextTokens: profile.MaxContextTokens,
 		MaxOutputChars: profile.MaxOutputChars, WorkingTailSize: profile.WorkingTailSize,
 		MCPConfig: supplied.MCPConfig, Env: supplied.Env,
 	}, profile, blocked
@@ -131,7 +140,7 @@ func derefStringValue(value *string) string {
 
 func resumeParamsFromStart(workspace string, params protocol.ConversationStartParams) protocol.ConversationResumeParams {
 	return protocol.ConversationResumeParams{
-		WorkspaceDir: workspace, DBPath: params.DBPath, Model: params.Model, BaseURL: params.BaseURL, APIType: params.APIType,
+		Policy: params.Policy, WorkspaceDir: workspace, DBPath: params.DBPath, Model: params.Model, BaseURL: params.BaseURL, APIType: params.APIType,
 		APIKey: params.APIKey, ReasoningEffort: params.ReasoningEffort, MaxSteps: params.MaxSteps,
 		MaxContextTokens: params.MaxContextTokens, MaxOutputChars: params.MaxOutputChars,
 		WorkingTailSize: params.WorkingTailSize, MCPConfig: params.MCPConfig, Env: params.Env,
@@ -160,6 +169,9 @@ func (sm *SessionManager) createConversationRestoreEngine(conversationID string,
 }
 
 func (sm *SessionManager) reconfigureBlockedConversation(ctx context.Context, worker *ConversationWorker, record *persistence.SessionRecord, profile *persistence.ConversationProviderProfile, supplied protocol.ConversationResumeParams) error {
+	if profile != nil && profile.Policy.Defaults() != supplied.Policy.Defaults() {
+		return errPolicyMismatch
+	}
 	if worker.ExecutionBlocked() == "" {
 		return nil
 	}
@@ -205,6 +217,7 @@ func (sm *SessionManager) reconfigureBlockedConversation(ctx context.Context, wo
 		}
 		return err
 	}
+	sm.attachEngineServices(engine, record.WorkingDir)
 	return nil
 }
 
@@ -222,6 +235,34 @@ type SessionManager struct {
 	startBindings         map[string]string
 	storePool             *StorePool
 	workspaceCatalog      *persistence.WorkspaceCatalog
+	lspMgr                *lsp.Manager
+	mcpMgr                *mcp.ClientManager
+	checkpointMgr         *checkpoint.Manager
+}
+
+// CheckpointManager returns the daemon-shared shadow-git checkpoint manager.
+func (sm *SessionManager) CheckpointManager() *checkpoint.Manager {
+	sm.mu.RLock()
+	mgr := sm.checkpointMgr
+	sm.mu.RUnlock()
+	if mgr != nil {
+		return mgr
+	}
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if sm.checkpointMgr == nil {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			sm.checkpointMgr = checkpoint.NewManager(filepath.Join(home, ".buddy"))
+		}
+	}
+	return sm.checkpointMgr
+}
+
+// SetCheckpointManager replaces the daemon-shared checkpoint manager.
+func (sm *SessionManager) SetCheckpointManager(mgr *checkpoint.Manager) {
+	sm.mu.Lock()
+	sm.checkpointMgr = mgr
+	sm.mu.Unlock()
 }
 
 // SetStorePool configures the manager's shared workspace store pool.
@@ -238,12 +279,188 @@ func (sm *SessionManager) SetWorkspaceCatalog(catalog *persistence.WorkspaceCata
 	sm.mu.Unlock()
 }
 
+// LSPManager returns the daemon-shared LSP manager.
+func (sm *SessionManager) LSPManager() *lsp.Manager {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	return sm.lspMgr
+}
+
+// SetLSPManager replaces the daemon-shared LSP manager, shutting down any previous instance.
+func (sm *SessionManager) SetLSPManager(mgr *lsp.Manager) {
+	sm.mu.Lock()
+	prev := sm.lspMgr
+	sm.lspMgr = mgr
+	sm.mu.Unlock()
+	if prev != nil && prev != mgr {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = prev.Shutdown(ctx)
+		cancel()
+	}
+}
+
+// MCPManager returns the daemon-shared MCP client manager.
+func (sm *SessionManager) MCPManager() *mcp.ClientManager {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	return sm.mcpMgr
+}
+
+// SetMCPManager replaces the daemon-shared MCP client manager, closing any previous instance.
+func (sm *SessionManager) SetMCPManager(mgr *mcp.ClientManager) {
+	sm.mu.Lock()
+	prev := sm.mcpMgr
+	sm.mcpMgr = mgr
+	sm.mu.Unlock()
+	if prev != nil && prev != mgr {
+		_ = prev.Close()
+	}
+}
+
+func mcpServerStatusesFromManager(ctx context.Context, mgr *mcp.ClientManager) []protocol.MCPServerStatus {
+	if mgr == nil {
+		return []protocol.MCPServerStatus{}
+	}
+	states := mgr.ServerStates()
+	promptCounts := make(map[string]int)
+	promptCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	if prompts, err := mgr.ListPrompts(promptCtx); err == nil {
+		for _, p := range prompts {
+			promptCounts[p.Server]++
+		}
+	}
+	cancel()
+	out := make([]protocol.MCPServerStatus, 0, len(states))
+	for _, st := range states {
+		out = append(out, protocol.MCPServerStatus{
+			Name:            st.Name,
+			Transport:       string(st.Transport),
+			Source:          st.Source,
+			Status:          string(st.Status),
+			DiscoveredTools: st.DiscoveredTools,
+			PromptCount:     promptCounts[st.Name],
+			LastError:       st.LastError,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// MCPStatus returns live connection statuses and tool/prompt counts for the daemon's MCP servers.
+func (sm *SessionManager) MCPStatus(ctx context.Context) (*protocol.MCPStatusResult, error) {
+	mgr := sm.MCPManager()
+	return &protocol.MCPStatusResult{
+		Servers: mcpServerStatusesFromManager(ctx, mgr),
+	}, nil
+}
+
+// MCPReconnect reloads MCP configuration and cleanly reconnects the daemon's MCP client manager.
+func (sm *SessionManager) MCPReconnect(ctx context.Context, params protocol.MCPReconnectParams) (*protocol.MCPReconnectResult, error) {
+	ws := params.WorkspaceDir
+	if ws == "" {
+		if cwd, err := os.Getwd(); err == nil {
+			ws = cwd
+		}
+	} else {
+		var err error
+		ws, err = canonicalWorkspace(ws)
+		if err != nil {
+			return nil, err
+		}
+	}
+	home, _ := os.UserHomeDir()
+	cfg, err := mcp.LoadConfig(ws, home)
+	if err != nil {
+		return nil, fmt.Errorf("load MCP config: %w", err)
+	}
+	if cfg.ProjectUntrusted {
+		return nil, fmt.Errorf("project MCP config in %s is untrusted; approve it before reconnecting", ws)
+	}
+	if len(cfg.MCPServers) == 0 {
+		sm.SetMCPManager(nil)
+		return &protocol.MCPReconnectResult{
+			Servers: []protocol.MCPServerStatus{},
+		}, nil
+	}
+	newMgr := mcp.NewClientManager(cfg)
+	errMap := newMgr.StartAll(ctx)
+	if err := ctx.Err(); err != nil {
+		_ = newMgr.Close()
+		return nil, err
+	}
+	sm.SetMCPManager(newMgr)
+	var errStrings map[string]string
+	if len(errMap) > 0 {
+		errStrings = make(map[string]string, len(errMap))
+		for name, connErr := range errMap {
+			if connErr != nil {
+				errStrings[name] = connErr.Error()
+			}
+		}
+	}
+	return &protocol.MCPReconnectResult{
+		Servers: mcpServerStatusesFromManager(ctx, newMgr),
+		Errors:  errStrings,
+	}, nil
+}
+
+func (sm *SessionManager) attachEngineServices(engine *agent.Engine, workspace string) {
+	if engine == nil {
+		return
+	}
+	ws := workspace
+	if ws == "" {
+		ws = engine.WorkspaceDir()
+	}
+	sm.mu.RLock()
+	lspMgr := sm.lspMgr
+	catalog := sm.workspaceCatalog
+	sm.mu.RUnlock()
+
+	if reg := engine.Registry(); reg != nil {
+		if lspMgr != nil && ws != "" {
+			lsp.RegisterTools(reg, lspMgr, ws)
+			engine.SetPostEditDiagnostics(lsp.PostEditDiagnosticsFormatter(lspMgr, ws))
+		}
+		if store := engine.PersistenceStore(); store != nil {
+			reg.Register(persistence.NewRecallSessionsTool(store, catalog))
+		}
+		if _, exists := reg.Get("web_fetch"); !exists && engine.ExecutionPolicy().Defaults().Network == "enabled" {
+			reg.Register(tools.NewWebFetchTool())
+		}
+		if _, exists := reg.Get("todo_write"); !exists {
+			reg.Register(tools.NewTodoWriteTool(nil))
+		}
+	}
+	if engine.HookRunner() == nil && ws != "" {
+		userHome, _ := os.UserHomeDir()
+		if runner, err := hooks.LoadRunner(ws, userHome); err == nil {
+			engine.SetHookRunner(runner)
+		}
+	}
+	if engine.PermissionRules() == nil && ws != "" {
+		if rules, err := policy.LoadRules(ws); err == nil {
+			engine.SetPermissionRules(&rules)
+		}
+	}
+}
+
 func (sm *SessionManager) closeStores() {
 	sm.storesCloseOnce.Do(func() {
 		sm.mu.RLock()
 		pool := sm.storePool
 		catalog := sm.workspaceCatalog
+		lspMgr := sm.lspMgr
+		mcpMgr := sm.mcpMgr
 		sm.mu.RUnlock()
+		if mcpMgr != nil {
+			_ = mcpMgr.Close()
+		}
+		if lspMgr != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = lspMgr.Shutdown(ctx)
+			cancel()
+		}
 		if pool != nil {
 			_ = pool.Close()
 		}
@@ -284,11 +501,15 @@ func NewSessionManager(factory EngineFactory) *SessionManager {
 		startBindings:         make(map[string]string),
 		maxCompletedSessions:  DefaultMaxCompletedSessions,
 		engineFactory:         factory,
+		lspMgr:                lsp.NewManager(lsp.ManagerConfig{}),
 	}
 }
 
 // StartConversation creates or retries a durable conversation and starts its resident worker.
 func (sm *SessionManager) StartConversation(ctx context.Context, params protocol.ConversationStartParams, controller ClientConn) (*ConversationWorker, *protocol.ConversationStartResult, error) {
+	if err := params.Policy.Validate(); err != nil {
+		return nil, nil, err
+	}
 	if params.StartID == "" || params.SubmissionID == "" || params.Prompt == "" {
 		return nil, nil, fmt.Errorf("conversation.start requires start_id, submission_id, and prompt")
 	}
@@ -336,8 +557,8 @@ func (sm *SessionManager) StartConversation(ctx context.Context, params protocol
 
 	conversationID := generateWorkerID("conv")
 	startParams := protocol.SessionStartParams{
-		Task: params.Prompt, WorkspaceDir: requestedWorkspace, Model: params.Model,
-		ReasoningEffort: params.ReasoningEffort, MaxSteps: params.MaxSteps,
+		Policy: params.Policy, Task: params.Prompt, WorkspaceDir: requestedWorkspace, Model: params.Model,
+		ReasoningEffort: params.ReasoningEffort, MaxSteps: params.MaxSteps, MaxStepsSet: params.MaxStepsSet,
 		MaxContextTokens: params.MaxContextTokens, MaxOutputChars: params.MaxOutputChars,
 		WorkingTailSize: params.WorkingTailSize, BaseURL: params.BaseURL, APIKey: params.APIKey,
 		APIType: params.APIType, MCPConfig: params.MCPConfig, DBPath: params.DBPath, Env: params.Env,
@@ -366,10 +587,14 @@ func (sm *SessionManager) StartConversation(ctx context.Context, params protocol
 		cleanupEngine()
 		return nil, nil, err
 	}
+	sm.attachEngineServices(engine, workspace)
 	key = workspace + "\x00" + params.StartID
 	if id := sm.startBindings[key]; id != "" {
 		if existing, ok := sm.GetConversation(id); ok {
 			cleanupEngine()
+			if existing.executionPolicy() != params.Policy.Defaults() {
+				return nil, nil, errPolicyMismatch
+			}
 			return existing, &protocol.ConversationStartResult{ConversationID: id, SessionID: id, SubmissionID: params.SubmissionID, Existing: true}, nil
 		}
 	}
@@ -444,6 +669,10 @@ func (sm *SessionManager) StartConversation(ctx context.Context, params protocol
 		if profileErr != nil {
 			cleanupEngine()
 			return nil, nil, profileErr
+		}
+		if profile != nil && profile.Policy.Defaults() != params.Policy.Defaults() {
+			cleanupEngine()
+			return nil, nil, errPolicyMismatch
 		}
 		hadProviderProfile := profile != nil
 		restoreParams, profile, executionBlocked := conversationRestoreParams(workspace, params.DBPath, record, profile, resumeParamsFromStart(workspace, params))
@@ -528,6 +757,7 @@ func (sm *SessionManager) StartConversation(ctx context.Context, params protocol
 			return nil, nil, err
 		}
 	}
+	worker.SetCheckpointManager(sm.CheckpointManager())
 	worker.SetOnIdle(func() { sm.onConversationIdle(conversationID) })
 	sm.mu.Lock()
 	sm.conversations[conversationID] = worker
@@ -536,6 +766,20 @@ func (sm *SessionManager) StartConversation(ctx context.Context, params protocol
 	if startResult.Existing {
 		err = worker.StartIdle()
 	} else {
+		if len(params.Images) > 0 {
+			parts := make([]provider.ImagePart, 0, len(params.Images))
+			for _, img := range params.Images {
+				parts = append(parts, provider.ImagePart{
+					MIMEType:   img.MIMEType,
+					Base64Data: img.Base64Data,
+					Filename:   img.Filename,
+				})
+			}
+			if attachErr := worker.AttachImages(parts); attachErr != nil {
+				worker.Stop()
+				return nil, nil, attachErr
+			}
+		}
 		err = worker.Start(firstSubmission)
 	}
 	if err != nil {
@@ -553,7 +797,229 @@ func (sm *SessionManager) StartConversation(ctx context.Context, params protocol
 
 // ResumeConversation restores an explicit root conversation or the latest one
 // in the canonical workspace. Task sessions and child sessions are excluded.
+func openPooledSQLiteStore(dbPath string) func() (persistence.Store, func(), error) {
+	return func() (persistence.Store, func(), error) {
+		st, err := persistence.NewSQLiteStore(dbPath)
+		if err != nil {
+			return nil, nil, err
+		}
+		return st, func() { _ = st.Close() }, nil
+	}
+}
+
+// ForkConversation atomically clones an existing conversation under a new ID.
+func (sm *SessionManager) ForkConversation(ctx context.Context, params protocol.ConversationForkParams) (*protocol.ConversationForkResult, error) {
+	if params.ConversationID == "" {
+		return nil, errors.New("conversation_id is required")
+	}
+	newID := params.NewConversationID
+	if newID == "" {
+		newID = generateWorkerID("conversation")
+	}
+	if worker, ok := sm.GetConversation(params.ConversationID); ok {
+		if _, err := worker.store.ForkConversation(ctx, params.ConversationID, newID); err != nil {
+			return nil, err
+		}
+		return &protocol.ConversationForkResult{
+			SourceConversationID: params.ConversationID,
+			ConversationID:       newID,
+		}, nil
+	}
+	sm.mu.RLock()
+	catalog := sm.workspaceCatalog
+	pool := sm.storePool
+	sm.mu.RUnlock()
+	if catalog != nil && pool != nil {
+		workspaces, err := catalog.List(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var firstErr error
+		for _, ws := range workspaces {
+			store, release, openErr := pool.Get(ws.DatabasePath, openPooledSQLiteStore(ws.DatabasePath))
+			if openErr != nil {
+				if firstErr == nil {
+					firstErr = openErr
+				}
+				continue
+			}
+			if store == nil {
+				if release != nil {
+					release()
+				}
+				continue
+			}
+			_, forkErr := store.ForkConversation(ctx, params.ConversationID, newID)
+			if release != nil {
+				release()
+			}
+			if forkErr == nil {
+				return &protocol.ConversationForkResult{
+					SourceConversationID: params.ConversationID,
+					ConversationID:       newID,
+				}, nil
+			}
+			if !errors.Is(forkErr, persistence.ErrSessionNotFound) {
+				return nil, forkErr
+			}
+		}
+		if firstErr != nil {
+			return nil, firstErr
+		}
+	}
+	return nil, persistence.ErrSessionNotFound
+}
+
+func (sm *SessionManager) removeConversationBindingsLocked(conversationID string) {
+	for k, v := range sm.startBindings {
+		if v == conversationID {
+			delete(sm.startBindings, k)
+		}
+	}
+	if len(sm.idleConversationOrder) > 0 {
+		filtered := sm.idleConversationOrder[:0]
+		for _, id := range sm.idleConversationOrder {
+			if id != conversationID {
+				filtered = append(filtered, id)
+			}
+		}
+		sm.idleConversationOrder = filtered
+	}
+}
+
+// ArchiveConversation marks a conversation as archived in persistence and evicts any resident worker.
+func (sm *SessionManager) ArchiveConversation(ctx context.Context, conversationID string) error {
+	if conversationID == "" {
+		return errors.New("conversation_id is required")
+	}
+	if worker, ok := sm.GetConversation(conversationID); ok {
+		if err := worker.store.ArchiveConversation(ctx, conversationID); err != nil {
+			return err
+		}
+		sm.mu.Lock()
+		delete(sm.conversations, conversationID)
+		sm.removeConversationBindingsLocked(conversationID)
+		sm.mu.Unlock()
+		worker.Stop()
+		return nil
+	}
+	sm.mu.RLock()
+	catalog := sm.workspaceCatalog
+	pool := sm.storePool
+	sm.mu.RUnlock()
+	if catalog != nil && pool != nil {
+		workspaces, err := catalog.List(ctx)
+		if err != nil {
+			return err
+		}
+		var firstErr error
+		for _, ws := range workspaces {
+			store, release, openErr := pool.Get(ws.DatabasePath, openPooledSQLiteStore(ws.DatabasePath))
+			if openErr != nil {
+				if firstErr == nil {
+					firstErr = openErr
+				}
+				continue
+			}
+			if store == nil {
+				if release != nil {
+					release()
+				}
+				continue
+			}
+			archErr := store.ArchiveConversation(ctx, conversationID)
+			if release != nil {
+				release()
+			}
+			if archErr == nil {
+				return nil
+			}
+			if !errors.Is(archErr, persistence.ErrSessionNotFound) {
+				return archErr
+			}
+		}
+		if firstErr != nil {
+			return firstErr
+		}
+	}
+	return persistence.ErrSessionNotFound
+}
+
+// DeleteConversation permanently deletes a conversation, its checkpoints, bindings, and stops its resident worker if any.
+func (sm *SessionManager) DeleteConversation(ctx context.Context, conversationID string) error {
+	if conversationID == "" {
+		return errors.New("conversation_id is required")
+	}
+	var cpErr error
+	deleteCheckpoints := func() {
+		if mgr := sm.CheckpointManager(); mgr != nil {
+			if err := mgr.DeleteCheckpoints(conversationID); err != nil {
+				cpErr = err
+			}
+		}
+	}
+	if worker, ok := sm.GetConversation(conversationID); ok {
+		if err := worker.store.DeleteConversation(ctx, conversationID); err != nil {
+			return err
+		}
+		sm.mu.Lock()
+		delete(sm.conversations, conversationID)
+		sm.removeConversationBindingsLocked(conversationID)
+		sm.mu.Unlock()
+		deleteCheckpoints()
+		worker.Stop()
+		return cpErr
+	}
+	sm.mu.RLock()
+	catalog := sm.workspaceCatalog
+	pool := sm.storePool
+	sm.mu.RUnlock()
+	if catalog != nil && pool != nil {
+		workspaces, err := catalog.List(ctx)
+		if err != nil {
+			return err
+		}
+		var firstErr error
+		for _, ws := range workspaces {
+			store, release, openErr := pool.Get(ws.DatabasePath, openPooledSQLiteStore(ws.DatabasePath))
+			if openErr != nil {
+				if firstErr == nil {
+					firstErr = openErr
+				}
+				continue
+			}
+			if store == nil {
+				if release != nil {
+					release()
+				}
+				continue
+			}
+			delErr := store.DeleteConversation(ctx, conversationID)
+			if release != nil {
+				release()
+			}
+			if delErr == nil {
+				sm.mu.Lock()
+				sm.removeConversationBindingsLocked(conversationID)
+				sm.mu.Unlock()
+				deleteCheckpoints()
+				return cpErr
+			}
+			if !errors.Is(delErr, persistence.ErrSessionNotFound) {
+				return delErr
+			}
+		}
+		if firstErr != nil {
+			return firstErr
+		}
+	}
+	return persistence.ErrSessionNotFound
+}
+
 func (sm *SessionManager) ResumeConversation(ctx context.Context, params protocol.ConversationResumeParams, controller ClientConn) (*ConversationWorker, *persistence.SessionRecord, error) {
+	if err := params.Policy.Validate(); err != nil {
+		return nil, nil, err
+	}
 	workspace, err := canonicalWorkspace(params.WorkspaceDir)
 	if err != nil {
 		return nil, nil, err
@@ -583,7 +1049,7 @@ func (sm *SessionManager) ResumeConversation(ctx context.Context, params protoco
 	if engineID == "" {
 		engineID = generateWorkerID("restore")
 	}
-	startParams := protocol.SessionStartParams{WorkspaceDir: workspace, DBPath: params.DBPath}
+	startParams := protocol.SessionStartParams{Policy: policy.Policy{Sandbox: "read-only"}, WorkspaceDir: workspace, DBPath: params.DBPath}
 	var worker *ConversationWorker
 	engine, cleanup, err := sm.engineFactory(engineID, startParams, func(evt agent.Event) {
 		if worker != nil {
@@ -640,6 +1106,10 @@ func (sm *SessionManager) ResumeConversation(ctx context.Context, params protoco
 		closeEngine()
 		return nil, nil, err
 	}
+	if profile != nil && profile.Policy.Defaults() != params.Policy.Defaults() {
+		closeEngine()
+		return nil, nil, errPolicyMismatch
+	}
 	hadProviderProfile := profile != nil
 	startParams, profile, executionBlocked := conversationRestoreParams(workspace, params.DBPath, record, profile, params)
 	closeEngine()
@@ -651,6 +1121,7 @@ func (sm *SessionManager) ResumeConversation(ctx context.Context, params protoco
 	if err != nil {
 		return nil, nil, fmt.Errorf("recreate conversation engine: %w", err)
 	}
+	sm.attachEngineServices(engine, workspace)
 	if fallbackBlocked != "" {
 		executionBlocked = fallbackBlocked
 	}
@@ -724,6 +1195,7 @@ func (sm *SessionManager) ResumeConversation(ctx context.Context, params protoco
 		closeEngine()
 		return nil, nil, err
 	}
+	worker.SetCheckpointManager(sm.CheckpointManager())
 	worker.SetOnIdle(func() { sm.onConversationIdle(record.ID) })
 	if executionBlocked != "" {
 		worker.SetExecutionBlocked(executionBlocked)
@@ -756,7 +1228,7 @@ func (sm *SessionManager) ListConversationWorkspaces(ctx context.Context, limit 
 	counts := make(map[string]int)
 	updated := make(map[string]time.Time)
 	for _, entry := range entries {
-		eng, cleanup, err := sm.engineFactory(generateWorkerID("catalog"), protocol.SessionStartParams{WorkspaceDir: entry.WorkspacePath, DBPath: entry.DatabasePath}, nil)
+		eng, cleanup, err := sm.engineFactory(generateWorkerID("catalog"), protocol.SessionStartParams{Policy: policy.Policy{Sandbox: "read-only"}, WorkspaceDir: entry.WorkspacePath, DBPath: entry.DatabasePath}, nil)
 		if err != nil {
 			continue
 		}
@@ -811,7 +1283,7 @@ func (sm *SessionManager) ListConversations(ctx context.Context, workspace strin
 		if entry.WorkspacePath != workspace {
 			continue
 		}
-		eng, cleanup, err := sm.engineFactory(generateWorkerID("list"), protocol.SessionStartParams{WorkspaceDir: workspace, DBPath: entry.DatabasePath}, nil)
+		eng, cleanup, err := sm.engineFactory(generateWorkerID("list"), protocol.SessionStartParams{Policy: policy.Policy{Sandbox: "read-only"}, WorkspaceDir: workspace, DBPath: entry.DatabasePath}, nil)
 		if err != nil {
 			continue
 		}
@@ -825,7 +1297,7 @@ func (sm *SessionManager) ListConversations(ctx context.Context, workspace strin
 						state = worker.State()
 					}
 					conversations = append(conversations, protocol.ConversationSummary{
-						ConversationID: record.ID, DBPath: entry.DatabasePath, Task: record.Task, State: state,
+						ConversationID: record.ID, DBPath: entry.DatabasePath, Title: record.Title, Task: record.Task, State: state,
 						CreatedAt: record.CreatedAt.UTC().Format(time.RFC3339Nano), UpdatedAt: record.UpdatedAt.UTC().Format(time.RFC3339Nano),
 						HistoryRevision: recordHistoryRevision(ctx, store, record.ID),
 					})
@@ -943,6 +1415,9 @@ func (sm *SessionManager) StartSession(
 	params protocol.SessionStartParams,
 	controller ClientConn,
 ) (*SessionWorker, error) {
+	if err := params.Policy.Validate(); err != nil {
+		return nil, err
+	}
 	sessionID := generateDaemonSessionID()
 
 	var worker *SessionWorker
@@ -956,6 +1431,18 @@ func (sm *SessionManager) StartSession(
 	eng, cleanup, err := sm.engineFactory(sessionID, params, emitHandler)
 	if err != nil {
 		return nil, fmt.Errorf("failed to instantiate engine for session %s: %w", sessionID, err)
+	}
+	sm.attachEngineServices(eng, params.WorkspaceDir)
+	if len(params.Images) > 0 {
+		parts := make([]provider.ImagePart, 0, len(params.Images))
+		for _, img := range params.Images {
+			parts = append(parts, provider.ImagePart{
+				MIMEType:   img.MIMEType,
+				Base64Data: img.Base64Data,
+				Filename:   img.Filename,
+			})
+		}
+		eng.AttachImages(parts)
 	}
 
 	worker = NewSessionWorker(ctx, sessionID, params.Task, eng, controller, cleanup)

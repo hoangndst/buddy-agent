@@ -34,8 +34,32 @@ func TestMigrationRunner(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to query user_version: %v", err)
 	}
-	if version != 5 {
-		t.Errorf("expected user_version 5, got %d", version)
+	if version != 9 {
+		t.Errorf("expected user_version 9, got %d", version)
+	}
+}
+
+func TestSessionMaxStepsRoundTrip(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	for _, maxSteps := range []int{0, 9} {
+		t.Run(fmt.Sprintf("max_steps_%d", maxSteps), func(t *testing.T) {
+			id := fmt.Sprintf("session-%d", maxSteps)
+			session := &SessionRecord{
+				ID: id, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), Status: StatusRunning,
+				Task: "prompt", Model: "test-model", WorkingDir: t.TempDir(), MaxSteps: maxSteps,
+			}
+			if err := store.CreateSession(ctx, session); err != nil {
+				t.Fatal(err)
+			}
+			got, err := store.GetSession(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.MaxSteps != maxSteps {
+				t.Fatalf("persisted max steps = %d, want %d", got.MaxSteps, maxSteps)
+			}
+		})
 	}
 }
 
@@ -52,7 +76,7 @@ func TestMigration003BackfillsExistingSessionsAsTasks(t *testing.T) {
 			ctx := context.Background()
 			legacySchema := `
 				CREATE TABLE sessions (id TEXT PRIMARY KEY, working_dir TEXT, updated_at DATETIME);
-				CREATE TABLE turns (session_id TEXT, step_number INTEGER);
+				CREATE TABLE turns (session_id TEXT, step_number INTEGER, role TEXT NOT NULL DEFAULT '', content TEXT NOT NULL DEFAULT '');
 				CREATE TABLE episodic_snapshots (session_id TEXT, step_number INTEGER);
 			`
 			if version >= 2 {
@@ -60,7 +84,7 @@ func TestMigration003BackfillsExistingSessionsAsTasks(t *testing.T) {
 					CREATE TABLE sessions (id TEXT PRIMARY KEY, working_dir TEXT, updated_at DATETIME, parent_session_id TEXT, role TEXT, depth INTEGER);
 					CREATE INDEX idx_sessions_parent ON sessions(parent_session_id);
 					CREATE INDEX idx_sessions_depth ON sessions(depth);
-					CREATE TABLE turns (session_id TEXT, step_number INTEGER);
+					CREATE TABLE turns (session_id TEXT, step_number INTEGER, role TEXT NOT NULL DEFAULT '', content TEXT NOT NULL DEFAULT '');
 					CREATE TABLE episodic_snapshots (session_id TEXT, step_number INTEGER);
 				`
 			}
@@ -86,8 +110,8 @@ func TestMigration003BackfillsExistingSessionsAsTasks(t *testing.T) {
 				t.Fatalf("expected legacy row kind %q, got %q", InteractionTask, kind)
 			}
 			var gotVersion int
-			if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&gotVersion); err != nil || gotVersion != 5 {
-				t.Fatalf("expected schema version 5, got %d (err=%v)", gotVersion, err)
+			if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&gotVersion); err != nil || gotVersion != 9 {
+				t.Fatalf("expected schema version 9, got %d (err=%v)", gotVersion, err)
 			}
 		})
 	}
@@ -351,12 +375,25 @@ func TestConversationStartSubmissionIdempotencyAndHistoryRevision(t *testing.T) 
 	}); !errors.Is(err, ErrSubmissionConflict) {
 		t.Fatalf("expected changed submission payload conflict, got %v", err)
 	}
+	updated, err := store.UpdateQueuedSubmissionPrompt(ctx, created.ConversationID, accepted.SubmissionID, "revised prompt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Prompt != "revised prompt" || updated.Mode != accepted.Mode || updated.Sequence != accepted.Sequence || updated.Status != accepted.Status || updated.PayloadFingerprint != SubmissionFingerprint("revised prompt", accepted.Mode) {
+		t.Fatalf("queued prompt update changed unrelated submission fields: before=%+v after=%+v", accepted, updated)
+	}
+	if _, err := store.UpdateQueuedSubmissionPrompt(ctx, created.ConversationID, "missing", "x"); !errors.Is(err, ErrSubmissionNotFound) {
+		t.Fatalf("expected missing submission error, got %v", err)
+	}
 
 	if err := store.UpdateSubmissionStatus(ctx, created.ConversationID, "sub-02", SubmissionAttached, "turn-2"); err != nil {
 		t.Fatalf("failed to attach submission to turn: %v", err)
 	}
 	if err := store.UpdateSubmissionStatus(ctx, created.ConversationID, "sub-02", SubmissionConsumed, "turn-2"); err != nil {
 		t.Fatalf("failed to consume submission: %v", err)
+	}
+	if _, err := store.UpdateQueuedSubmissionPrompt(ctx, created.ConversationID, accepted.SubmissionID, "too late"); !errors.Is(err, ErrSubmissionNotEditable) {
+		t.Fatalf("expected consumed submission rejection, got %v", err)
 	}
 	if err := store.UpdateSubmissionStatus(ctx, created.ConversationID, "sub-02", SubmissionQueued, ""); err == nil {
 		t.Fatal("expected invalid submission status transition to fail")
@@ -1076,5 +1113,38 @@ func TestIncrementSessionTokens(t *testing.T) {
 	}
 	if loaded.TokenUsage.TotalTokens != 470 {
 		t.Errorf("expected TotalTokens 470, got %d", loaded.TokenUsage.TotalTokens)
+	}
+}
+
+func TestPolicyProfileV5Upgrade(t *testing.T) {
+	store := newTestStore(t)
+	ctx := t.Context()
+	_, err := store.writerDB.ExecContext(ctx, `
+ DROP TABLE conversation_provider_profiles;
+ CREATE TABLE conversation_provider_profiles (
+ conversation_id TEXT PRIMARY KEY,base_url TEXT,api_type TEXT,model TEXT,reasoning_effort TEXT,
+ max_steps INTEGER,max_context_tokens INTEGER,max_output_chars INTEGER,working_tail_size INTEGER,
+ requires_mcp_config INTEGER,requires_env INTEGER,credential_source TEXT);
+ INSERT INTO conversation_provider_profiles VALUES ('legacy','','','model','',1,2,3,4,0,0,'daemon-default');
+ PRAGMA user_version=5;`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	profile, err := store.GetConversationProviderProfile(ctx, "legacy")
+	if err != nil || profile == nil || profile.Policy.Defaults().Approval != "always" {
+		t.Fatalf("legacy profile: %+v %v", profile, err)
+	}
+	profile.Policy.Sandbox = "read-only"
+	profile.Policy.Network = "disabled"
+	profile.Policy.Approval = "never"
+	if err := store.SaveConversationProviderProfile(ctx, "legacy", profile); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.GetConversationProviderProfile(ctx, "legacy")
+	if err != nil || got == nil || got.Policy != profile.Policy {
+		t.Fatalf("updated policy: %+v %v", got, err)
 	}
 }

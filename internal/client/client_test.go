@@ -12,6 +12,7 @@ import (
 	"github.com/hoangndst/buddy-agent/internal/daemon"
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
+	"github.com/hoangndst/buddy-agent/internal/testutil"
 	"github.com/hoangndst/buddy-agent/internal/tools"
 )
 
@@ -35,7 +36,7 @@ func TestClient_ConversationStartAndSubmit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sockPath := filepath.Join(workspace, "conversation.sock")
+	sockPath := testutil.SocketPath(t)
 	factory := func(sessionID string, _ protocol.SessionStartParams, emitHandler agent.EventHandler) (*agent.Engine, func(), error) {
 		eng := agent.NewEngine(&mockProvider{}, "test-model", 3, tools.NewRegistry(1000), nil, emitHandler,
 			agent.WithSystemPromptOverride("system"), agent.WithStore(store), agent.WithWorkspaceDir(workspace), agent.WithSessionIDOverride(sessionID))
@@ -163,7 +164,7 @@ func TestClient_ActivityInspectionRPCs(t *testing.T) {
 			agent.WithSystemPromptOverride("system"), agent.WithStore(store), agent.WithWorkspaceDir(workspace), agent.WithSessionIDOverride(sessionID)), nil, nil
 	}
 	manager := daemon.NewSessionManager(factory)
-	sockPath := filepath.Join(workspace, "inspect.sock")
+	sockPath := testutil.SocketPath(t)
 	server := daemon.NewServer(daemon.NewSocketManager(sockPath), manager)
 	if err := server.Start(); err != nil {
 		t.Fatal(err)
@@ -238,8 +239,7 @@ func (m *mockProvider) Generate(_ context.Context, _ provider.GenerateRequest) (
 }
 
 func TestClient_DaemonLifecycleAndStreaming(t *testing.T) {
-	tempDir := t.TempDir()
-	sockPath := filepath.Join(tempDir, "client_test.sock")
+	sockPath := testutil.SocketPath(t)
 
 	sockMgr := daemon.NewSocketManager(sockPath)
 
@@ -306,8 +306,7 @@ func TestClient_DaemonLifecycleAndStreaming(t *testing.T) {
 }
 
 func TestClient_SessionStreamingAndReattach(t *testing.T) {
-	tempDir := t.TempDir()
-	sockPath := filepath.Join(tempDir, "stream_test.sock")
+	sockPath := testutil.SocketPath(t)
 
 	sockMgr := daemon.NewSocketManager(sockPath)
 
@@ -473,8 +472,7 @@ func TestClient_SessionStreamingAndReattach(t *testing.T) {
 }
 
 func TestClient_PermissionRequestAndResponse(t *testing.T) {
-	tempDir := t.TempDir()
-	sockPath := filepath.Join(tempDir, "perm_test.sock")
+	sockPath := testutil.SocketPath(t)
 
 	sockMgr := daemon.NewSocketManager(sockPath)
 

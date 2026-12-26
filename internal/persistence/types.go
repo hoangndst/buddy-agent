@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/hoangndst/buddy-agent/internal/policy"
 )
 
 var (
@@ -23,6 +25,8 @@ var (
 
 	// ErrSubmissionNotFound is returned when a conversation submission does not exist.
 	ErrSubmissionNotFound = errors.New("conversation submission not found")
+	// ErrSubmissionNotEditable is returned when a submission is no longer queued.
+	ErrSubmissionNotEditable = errors.New("conversation submission is no longer editable")
 )
 
 // SessionStatus represents the operational status of an agent execution session.
@@ -37,6 +41,8 @@ const (
 	StatusFailed SessionStatus = "failed"
 	// StatusInterrupted indicates the session was gracefully trapped during interruption (SIGINT, SIGTERM, or cancellation).
 	StatusInterrupted SessionStatus = "interrupted"
+	// StatusArchived indicates the conversation/session has been archived by the user.
+	StatusArchived SessionStatus = "archived"
 )
 
 // InteractionKind distinguishes legacy one-shot task executions from M9 conversations.
@@ -87,6 +93,8 @@ type TokenUsage struct {
 	PromptTokens     int64 `json:"prompt_tokens"`
 	CompletionTokens int64 `json:"completion_tokens"`
 	ReasoningTokens  int64 `json:"reasoning_tokens"`
+	CacheReadTokens  int64 `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int64 `json:"cache_write_tokens,omitempty"`
 	TotalTokens      int64 `json:"total_tokens"`
 }
 
@@ -97,6 +105,7 @@ type SessionRecord struct {
 	UpdatedAt       time.Time       `json:"updated_at"`
 	Status          SessionStatus   `json:"status"`
 	Task            string          `json:"task"`
+	Title           string          `json:"title,omitempty"`
 	Model           string          `json:"model"`
 	WorkingDir      string          `json:"working_dir"`
 	MaxSteps        int             `json:"max_steps"`
@@ -161,17 +170,18 @@ type ConversationStartRequest struct {
 
 // ConversationProviderProfile stores nonsecret execution settings required to restore a conversation.
 type ConversationProviderProfile struct {
-	BaseURL           string `json:"base_url"`
-	APIType           string `json:"api_type"`
-	Model             string `json:"model"`
-	ReasoningEffort   string `json:"reasoning_effort,omitempty"`
-	MaxSteps          int    `json:"max_steps"`
-	MaxContextTokens  int    `json:"max_context_tokens"`
-	MaxOutputChars    int    `json:"max_output_chars"`
-	WorkingTailSize   int    `json:"working_tail_size"`
-	CredentialSource  string `json:"credential_source"`
-	RequiresMCPConfig bool   `json:"requires_mcp_config,omitempty"`
-	RequiresEnv       bool   `json:"requires_env,omitempty"`
+	Policy            policy.Policy `json:"policy,omitempty"`
+	BaseURL           string        `json:"base_url"`
+	APIType           string        `json:"api_type"`
+	Model             string        `json:"model"`
+	ReasoningEffort   string        `json:"reasoning_effort,omitempty"`
+	MaxSteps          int           `json:"max_steps"`
+	MaxContextTokens  int           `json:"max_context_tokens"`
+	MaxOutputChars    int           `json:"max_output_chars"`
+	WorkingTailSize   int           `json:"working_tail_size"`
+	CredentialSource  string        `json:"credential_source"`
+	RequiresMCPConfig bool          `json:"requires_mcp_config,omitempty"`
+	RequiresEnv       bool          `json:"requires_env,omitempty"`
 }
 
 const (
@@ -247,6 +257,7 @@ type Store interface {
 	// Sessions
 	CreateSession(ctx context.Context, session *SessionRecord) error
 	CreateConversation(ctx context.Context, request *ConversationStartRequest) (*ConversationStartResult, error)
+	ForkConversation(ctx context.Context, sourceConversationID, newConversationID string) (*SessionRecord, error)
 	GetConversationProviderProfile(ctx context.Context, conversationID string) (*ConversationProviderProfile, error)
 	SaveConversationProviderProfile(ctx context.Context, conversationID string, profile *ConversationProviderProfile) error
 	CreateConversationTurn(ctx context.Context, turn *ConversationTurnRecord) error
@@ -255,6 +266,7 @@ type Store interface {
 	AdmitSubmission(ctx context.Context, submission *SubmissionRecord) (*SubmissionRecord, error)
 	ApplySubmission(ctx context.Context, conversationID, submissionID, turnID string, appliedAfterStep int) (*SubmissionRecord, error)
 	UpdateSubmissionStatus(ctx context.Context, conversationID, submissionID string, status SubmissionStatus, turnID string) error
+	UpdateQueuedSubmissionPrompt(ctx context.Context, conversationID, submissionID, prompt string) (*SubmissionRecord, error)
 	GetSubmission(ctx context.Context, conversationID, submissionID string) (*SubmissionRecord, error)
 	ListSubmissions(ctx context.Context, conversationID string) ([]*SubmissionRecord, error)
 	ListSubmissionsThroughRevision(ctx context.Context, conversationID string, revision int64) ([]*SubmissionRecord, error)
@@ -271,6 +283,10 @@ type Store interface {
 	GetChildSessions(ctx context.Context, parentID string) ([]*SessionRecord, error)
 	IncrementSessionTokens(ctx context.Context, sessionID string, usage TokenUsage) error
 	UpdateSessionStatus(ctx context.Context, id string, status SessionStatus, steps int, usage TokenUsage, errMsg string) error
+	UpdateConversationTitle(ctx context.Context, id, title string) error
+	UpdateConversationModel(ctx context.Context, id, model string) error
+	ArchiveConversation(ctx context.Context, id string) error
+	DeleteConversation(ctx context.Context, id string) error
 	PruneSessions(ctx context.Context, olderThan time.Duration, keepMax int) (int64, error)
 
 	// Turns
@@ -278,11 +294,33 @@ type Store interface {
 	GetTurnsAfterStep(ctx context.Context, sessionID string, afterStep int) ([]*TurnRecord, error)
 	GetTurnsThroughRevision(ctx context.Context, conversationID string, revision int64) ([]*TurnRecord, error)
 	GetAllTurns(ctx context.Context, sessionID string) ([]*TurnRecord, error)
+	TruncateConversationToStep(ctx context.Context, conversationID string, step int) error
 
 	// Snapshots
 	SaveSnapshot(ctx context.Context, snapshot *SnapshotRecord) error
 	GetLatestSnapshot(ctx context.Context, sessionID string) (*SnapshotRecord, error)
 	GetSnapshotThroughRevision(ctx context.Context, conversationID string, revision int64) (*SnapshotRecord, error)
+
+	// Search
+	SearchTurns(ctx context.Context, query string, limit int) ([]SearchResult, error)
+}
+
+// SearchResult captures a single FTS5 match across recorded turns.
+type SearchResult struct {
+	SessionID      string    `json:"session_id"`
+	ConversationID string    `json:"conversation_id,omitempty"`
+	StepNumber     int       `json:"step_number"`
+	Role           string    `json:"role"`
+	Snippet        string    `json:"snippet"`
+	CreatedAt      time.Time `json:"created_at"`
+	Rank           float64   `json:"rank"`
+}
+
+// CrossWorkspaceSearchResult wraps a SearchResult with its originating workspace metadata.
+type CrossWorkspaceSearchResult struct {
+	SearchResult
+	WorkspacePath string `json:"workspace_path"`
+	DatabasePath  string `json:"database_path"`
 }
 
 // AmbiguousIDError provides detailed candidate matches when a prefix query collides.

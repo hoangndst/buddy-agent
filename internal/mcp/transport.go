@@ -13,8 +13,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hoangndst/buddy-agent/internal/execenv"
 	"github.com/hoangndst/buddy-agent/internal/tools/subprocess"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"golang.org/x/oauth2"
 )
 
 // RollingBuffer implements a thread-safe, bounded in-memory buffer
@@ -159,10 +161,10 @@ func buildStdioCommand(srv ServerConfig, baseEnv ...[]string) (*exec.Cmd, subpro
 	}
 
 	var initialEnv []string
-	if len(baseEnv) > 0 && baseEnv[0] != nil {
-		initialEnv = baseEnv[0]
+	if len(baseEnv) > 0 {
+		initialEnv = execenv.Filter(baseEnv[0])
 	} else {
-		initialEnv = os.Environ()
+		initialEnv = execenv.Filter(nil)
 	}
 
 	// Merge environment: start with base environment, override with srv.Env
@@ -217,7 +219,8 @@ func buildStdioCommand(srv ServerConfig, baseEnv ...[]string) (*exec.Cmd, subpro
 		cmd.Dir = srv.Cwd
 	}
 
-	var mergedEnv []string
+	// A nil Cmd.Env silently restores the full process environment.
+	mergedEnv := make([]string, 0, len(envMap))
 	for k, v := range envMap {
 		mergedEnv = append(mergedEnv, fmt.Sprintf("%s=%s", k, v))
 	}
@@ -245,9 +248,8 @@ type SupervisedCommandTransport struct {
 }
 
 // NewStdioTransport creates a supervised stdio command transport with optional base environment merging.
-// When baseEnv is provided and non-nil, it starts with baseEnv instead of os.Environ(),
-// overlaying srv.Env onto it (preserving explicit server-level overrides). If baseEnv
-// is not provided or nil, it falls back to os.Environ().
+// The base environment (current process if omitted or nil) is filtered
+// before applying explicit server overrides.
 func NewStdioTransport(srv ServerConfig, baseEnv ...[]string) (*SupervisedCommandTransport, error) {
 	cmd, sup, stderrBuf, err := buildStdioCommand(srv, baseEnv...)
 	if err != nil {
@@ -316,20 +318,111 @@ func (t *SupervisedCommandTransport) Connect(ctx context.Context) (mcp.Connectio
 	return conn, nil
 }
 
-// newStreamableTransport creates an SDK StreamableClientTransport configured with custom HTTP headers.
-func newStreamableTransport(srv ServerConfig) (*mcp.StreamableClientTransport, error) {
+// oauthRoundTripper injects an OAuth2 bearer token when no explicit Authorization header is set,
+// refreshes tokens via the configured oauth2.TokenSource, and atomically persists updated tokens.
+type oauthRoundTripper struct {
+	base       http.RoundTripper
+	serverName string
+	tokenPath  string
+	source     oauth2.TokenSource
+
+	mu        sync.Mutex
+	lastToken *oauth2.Token
+}
+
+func (rt *oauthRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	r := req.Clone(req.Context())
+	if r.Header.Get("Authorization") == "" && rt.source != nil {
+		tok, err := rt.source.Token()
+		if err != nil {
+			return nil, fmt.Errorf("resolve OAuth token for MCP server %q: %w", rt.serverName, err)
+		}
+		if tok != nil && tok.AccessToken != "" {
+			r.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+			rt.persistIfChanged(tok)
+		}
+	}
+	base := rt.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return base.RoundTrip(r)
+}
+
+func (rt *oauthRoundTripper) persistIfChanged(tok *oauth2.Token) {
+	if rt.tokenPath == "" || rt.serverName == "" || tok == nil {
+		return
+	}
+	rt.mu.Lock()
+	changed := rt.lastToken == nil ||
+		rt.lastToken.AccessToken != tok.AccessToken ||
+		rt.lastToken.RefreshToken != tok.RefreshToken ||
+		!rt.lastToken.Expiry.Equal(tok.Expiry)
+	if changed {
+		cp := *tok
+		rt.lastToken = &cp
+	}
+	rt.mu.Unlock()
+
+	if changed {
+		_ = updateOAuthToken(rt.tokenPath, rt.serverName, tok)
+	}
+}
+
+// newStreamableTransportWithOAuth creates an SDK StreamableClientTransport configured with
+// custom headers and optional OAuth2 bearer token injection and refresh persistence.
+func newStreamableTransportWithOAuth(serverName string, srv ServerConfig, tokenPath string) (*mcp.StreamableClientTransport, error) {
 	if srv.URL == "" {
 		return nil, fmt.Errorf("sse server requires a URL: %w", ErrMissingCommandOrURL)
 	}
 
-	var httpClient *http.Client
+	rt := http.DefaultTransport
+
+	if serverName != "" && tokenPath != "" {
+		tokens, err := LoadOAuthTokens(tokenPath)
+		if err != nil {
+			return nil, fmt.Errorf("load OAuth tokens for MCP server %q: %w", serverName, err)
+		}
+		if tok := tokens[serverName]; tok != nil && (tok.AccessToken != "" || tok.RefreshToken != "") {
+			var src oauth2.TokenSource
+			if srv.OAuth != nil && srv.OAuth.TokenURL != "" {
+				oauthCfg := &oauth2.Config{
+					ClientID:     srv.OAuth.ClientID,
+					ClientSecret: srv.OAuth.ClientSecret,
+					Scopes:       srv.OAuth.Scopes,
+					Endpoint: oauth2.Endpoint{
+						TokenURL: srv.OAuth.TokenURL,
+					},
+				}
+				src = oauthCfg.TokenSource(context.Background(), tok)
+			} else {
+				src = oauth2.StaticTokenSource(tok)
+			}
+			cp := *tok
+			rt = &oauthRoundTripper{
+				base:       rt,
+				serverName: serverName,
+				tokenPath:  tokenPath,
+				source:     src,
+				lastToken:  &cp,
+			}
+		}
+	}
+
+	// Wrap headerRoundTripper outside oauthRoundTripper so explicit Authorization
+	// headers are already set before oauthRoundTripper checks them.
 	if len(srv.Headers) > 0 {
+		rt = &headerRoundTripper{
+			base:    rt,
+			headers: srv.Headers,
+		}
+	}
+
+	var httpClient *http.Client
+	if rt != http.DefaultTransport {
 		httpClient = &http.Client{
-			Transport: &headerRoundTripper{
-				base:    http.DefaultTransport,
-				headers: srv.Headers,
-			},
-			Timeout: 30 * time.Second,
+			Transport: rt,
+			Timeout:   30 * time.Second,
 		}
 	}
 

@@ -22,6 +22,7 @@ func testExecutable(t *testing.T) string {
 func TestStdioTransport_BaseEnvironment(t *testing.T) {
 	t.Run("CustomBaseEnv_WithOverrides", func(t *testing.T) {
 		baseEnv := []string{
+			"HOME=/caller-home",
 			"CALLER_VAR=caller_value",
 			"SHARED_VAR=original_value",
 			"PATH=/custom/bin",
@@ -57,8 +58,8 @@ func TestStdioTransport_BaseEnvironment(t *testing.T) {
 			}
 		}
 
-		if envMap["CALLER_VAR"] != "caller_value" {
-			t.Errorf("expected CALLER_VAR='caller_value', got %q", envMap["CALLER_VAR"])
+		if envMap["CALLER_VAR"] != "" {
+			t.Errorf("expected ambient CALLER_VAR to be filtered, got %q", envMap["CALLER_VAR"])
 		}
 		if envMap["PATH"] != "/custom/bin" {
 			t.Errorf("expected PATH='/custom/bin', got %q", envMap["PATH"])
@@ -100,8 +101,8 @@ func TestStdioTransport_BaseEnvironment(t *testing.T) {
 			}
 		}
 
-		if envMap["BUDDY_TEST_SENTINEL_VAR"] != "test_sentinel_val" {
-			t.Errorf("expected fallback to os.Environ containing sentinel var, got %q", envMap["BUDDY_TEST_SENTINEL_VAR"])
+		if envMap["BUDDY_TEST_SENTINEL_VAR"] != "" {
+			t.Errorf("expected unapproved inherited variable filtered, got %q", envMap["BUDDY_TEST_SENTINEL_VAR"])
 		}
 		if envMap["CUSTOM_OVERRIDE"] != "custom_val" {
 			t.Errorf("expected CUSTOM_OVERRIDE='custom_val', got %q", envMap["CUSTOM_OVERRIDE"])
@@ -128,8 +129,8 @@ func TestStdioTransport_BaseEnvironment(t *testing.T) {
 				break
 			}
 		}
-		if !found {
-			t.Error("expected fallback to os.Environ when baseEnv omitted")
+		if found {
+			t.Error("expected unapproved inherited variable filtered")
 		}
 	})
 
@@ -394,6 +395,18 @@ func TestLookPathIn(t *testing.T) {
 		_, err = lookPathIn("noexec", dirA)
 		if !errors.Is(err, exec.ErrNotFound) {
 			t.Errorf("expected ErrNotFound for non-executable file, got: %v", err)
+		}
+	}
+}
+
+func TestStdioEmptyEnvironmentDoesNotInherit(t *testing.T) {
+	for _, base := range [][]string{{}, {"PRIVATE_TOKEN=secret"}} {
+		transport, err := NewStdioTransport(ServerConfig{Command: testExecutable(t)}, base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if env := transport.Cmd().Env; env == nil || len(env) != 0 {
+			t.Fatal("expected explicitly empty subprocess environment")
 		}
 	}
 }

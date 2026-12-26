@@ -3,6 +3,7 @@ package tui
 import (
 	"slices"
 	"strings"
+	"unicode"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -66,12 +67,16 @@ func (m *Model) EndTranscriptSelection(screenRow, column int) (string, bool) {
 
 	_, _, live := m.transcriptBody()
 	first, last := min(m.selection.start.row, row), max(m.selection.start.row, row)
+	wasActive := m.selection.active
 	if last >= len(live) || !slices.Equal(pinned[first:last+1], live[first:last+1]) {
 		// The old rows can no longer be highlighted or clicked.
 		m.ClearTranscriptSelection()
 		return selected, true
 	}
-	return selected, m.selection.active
+	// Keep copied text on the clipboard, then clear the in-app highlight so
+	// completed user prompts return to their normal panel styling.
+	m.ClearTranscriptSelection()
+	return selected, wasActive
 }
 
 // SelectedText returns plain text from the current rendered selection.
@@ -96,13 +101,94 @@ func (m *Model) SelectedText() string {
 		if row == end.row {
 			right = end.column + 1
 		}
-		parts = append(parts, ansi.Strip(ansi.Cut(lines[row], left, right)))
+		text := ansi.Strip(ansi.Cut(lines[row], left, right))
+		if right >= lipgloss.Width(lines[row]) {
+			text = strings.TrimRight(text, " ")
+		}
+		parts = append(parts, text)
 	}
 	return strings.Join(parts, "\n")
 }
 
+// SelectWordAt selects the contiguous word around screenRow, column and returns it.
+func (m *Model) SelectWordAt(screenRow, column int) (string, bool) {
+	headerRows, _, lines := m.transcriptBody()
+	row := screenRow - headerRows
+	if row < 0 || row >= len(lines) || column < 0 || column >= m.Width {
+		m.ClearTranscriptSelection()
+		return "", false
+	}
+	plain := ansi.Strip(lines[row])
+	runes := []rune(plain)
+	if len(runes) == 0 {
+		return "", false
+	}
+	idx := min(max(column, 0), len(runes)-1)
+	isWord := func(r rune) bool {
+		return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-'
+	}
+	if !isWord(runes[idx]) {
+		// Select contiguous non-whitespace punctuation run or single cell.
+		if unicode.IsSpace(runes[idx]) {
+			return "", false
+		}
+		start, end := idx, idx
+		for start > 0 && !unicode.IsSpace(runes[start-1]) && !isWord(runes[start-1]) {
+			start--
+		}
+		for end+1 < len(runes) && !unicode.IsSpace(runes[end+1]) && !isWord(runes[end+1]) {
+			end++
+		}
+		word := string(runes[start : end+1])
+		m.selection = transcriptSelection{
+			start:  transcriptPoint{row, start},
+			end:    transcriptPoint{row, end},
+			active: true,
+		}
+		return word, word != ""
+	}
+	start, end := idx, idx
+	for start > 0 && isWord(runes[start-1]) {
+		start--
+	}
+	for end+1 < len(runes) && isWord(runes[end+1]) {
+		end++
+	}
+	word := string(runes[start : end+1])
+	m.selection = transcriptSelection{
+		start:  transcriptPoint{row, start},
+		end:    transcriptPoint{row, end},
+		active: true,
+	}
+	return word, word != ""
+}
+
+// SelectLineAt selects the full rendered line at screenRow and returns its trimmed plain text.
+func (m *Model) SelectLineAt(screenRow int) (string, bool) {
+	headerRows, _, lines := m.transcriptBody()
+	row := screenRow - headerRows
+	if row < 0 || row >= len(lines) {
+		m.ClearTranscriptSelection()
+		return "", false
+	}
+	plain := strings.TrimRight(ansi.Strip(lines[row]), " ")
+	if plain == "" {
+		return "", false
+	}
+	endCol := max(0, lipgloss.Width(plain)-1)
+	m.selection = transcriptSelection{
+		start:  transcriptPoint{row, 0},
+		end:    transcriptPoint{row, endCol},
+		active: true,
+	}
+	return plain, true
+}
+
 // ActivateTranscriptAt toggles the activity block at a screen row, if present.
 func (m *Model) ActivateTranscriptAt(screenRow int) (bool, tea.Cmd) {
+	if m.HasInspection() || m.HasSideChat() {
+		return false, nil
+	}
 	row, ok := m.transcriptBodyRow(screenRow)
 	if !ok {
 		return false, nil
@@ -127,7 +213,21 @@ func (m *Model) transcriptBodyRow(screenRow int) (int, bool) {
 }
 
 func (m *Model) transcriptBody() (int, int, []string) {
-	if m.HasPicker() || m.HasInspection() || m.HasPendingApproval() || m.screenContent != nil && m.screenContent.Body != nil {
+	if m.HasPicker() || m.HasPendingApproval() || m.HasHelpModal() || m.HasAskUserModal() || m.HasSideChat() {
+		return 0, 0, nil
+	}
+	if m.HasInspection() {
+		headerRows := 1
+		if m.screenContent != nil {
+			headerRows = len(m.screenContent.Header)
+		}
+		height := max(0, m.Height-headerRows)
+		if m.TranscriptSelectionInProgress() {
+			return headerRows, height, m.selection.pinnedLines[:min(height, len(m.selection.pinnedLines))]
+		}
+		return headerRows, height, m.InspectionView(height)
+	}
+	if m.screenContent != nil && m.screenContent.Body != nil {
 		return 0, 0, nil
 	}
 	headerRows, footerRows := 0, 0
@@ -141,10 +241,14 @@ func (m *Model) transcriptBody() (int, int, []string) {
 }
 
 func (m *Model) transcriptLines(height int) []string {
+	return m.transcriptLinesForWidth(height, m.Width)
+}
+
+func (m *Model) transcriptLinesForWidth(height, width int) []string {
 	if m.TranscriptSelectionInProgress() {
 		return m.selection.pinnedLines[:min(height, len(m.selection.pinnedLines))]
 	}
-	return m.Transcript.VisibleLines(height, m.Width)
+	return m.Transcript.VisibleLines(height, width)
 }
 
 func (m *Model) transcriptBodyHeight() int {
@@ -173,7 +277,8 @@ func (m *Model) renderTranscriptSelection(lines []string) []string {
 	if m.TranscriptSelectionInProgress() {
 		lines = slices.Clone(lines)
 	}
-	selectedStyle := lipgloss.NewStyle().Reverse(true)
+	t := currentTheme()
+	selectedStyle := lipgloss.NewStyle().Foreground(pairColor(t.AccentText)).Background(pairColor(t.Accent))
 	for row := start.row; row <= end.row; row++ {
 		left, right := 0, lipgloss.Width(lines[row])
 		if row == start.row {

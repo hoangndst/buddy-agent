@@ -20,14 +20,14 @@ func TestTranscriptMouseSelectionCopiesRenderedUnicodeAcrossLines(t *testing.T) 
 	if !m.BeginTranscriptSelection(1, 2) {
 		t.Fatal("did not start a selection in transcript body")
 	}
-	if !m.MoveTranscriptSelection(2, 5) {
+	if !m.MoveTranscriptSelection(2, 7) {
 		t.Fatal("did not update transcript selection during drag")
 	}
 	if m.View().Content == before {
 		t.Fatal("drag selection was not highlighted in the transcript")
 	}
-	got, selected := m.EndTranscriptSelection(2, 5)
-	if !selected || got != "alpha界beta\nsecond" {
+	got, selected := m.EndTranscriptSelection(2, 7)
+	if !selected || got != "alpha界beta\n  second" {
 		t.Fatalf("selected text = %q, selected=%v", got, selected)
 	}
 	if view := ansi.Strip(m.View().Content); !strings.Contains(view, "alpha界beta") {
@@ -43,8 +43,8 @@ func TestTranscriptMouseSelectionPinsViewportWhileStreaming(t *testing.T) {
 	m.Update(Event{Kind: EventAssistantDelta, TurnID: "turn", Text: "First paragraph."})
 	m.Update(FlushMsg{})
 	before := ansi.Strip(m.View().Content)
-	row := slices.Index(strings.Split(before, "\n"), "select me")
-	if row < 0 || !m.BeginTranscriptSelection(row, 0) || !m.MoveTranscriptSelection(row, 8) {
+	row := slices.IndexFunc(strings.Split(before, "\n"), func(s string) bool { return strings.TrimSpace(s) == "select me" })
+	if row < 0 || !m.BeginTranscriptSelection(row, 2) || !m.MoveTranscriptSelection(row, 10) {
 		t.Fatalf("could not start a drag on the visible transcript: %q", before)
 	}
 
@@ -53,7 +53,7 @@ func TestTranscriptMouseSelectionPinsViewportWhileStreaming(t *testing.T) {
 	if view := ansi.Strip(m.View().Content); view != before {
 		t.Errorf("streaming moved the viewport during selection: %q, want %q", view, before)
 	}
-	if got, dragged := m.EndTranscriptSelection(row, 8); !dragged || got != "select me" {
+	if got, dragged := m.EndTranscriptSelection(row, 10); !dragged || got != "select me" {
 		t.Fatalf("release copied %q, dragged=%v", got, dragged)
 	}
 	if view := ansi.Strip(m.View().Content); !strings.Contains(view, "Third paragraph.") {
@@ -72,7 +72,8 @@ func TestTranscriptMouseSelectionNormalizesReverseDragAndStripsControls(t *testi
 	m.SetScreenContent(ScreenContent{Header: []string{"header"}, Footer: []string{"footer"}})
 	m.Transcript.Append(TranscriptBlock{ID: "answer", Kind: BlockAssistantMessage, Body: "**bold** and [link](https://example.com)"}, m.Width)
 	line := ansi.Strip(m.Transcript.VisibleLines(6, m.Width)[0])
-	start, end := strings.Index(line, "bold"), strings.Index(line, "link")+3
+	startByte, endByte := strings.Index(line, "bold"), strings.Index(line, "link")+len("link")
+	start, end := ansi.StringWidth(line[:startByte]), ansi.StringWidth(line[:endByte])-1
 	if !m.BeginTranscriptSelection(1, end) {
 		t.Fatal("did not start reverse drag")
 	}

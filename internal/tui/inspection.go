@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"unicode"
 
@@ -20,6 +21,8 @@ type inspectionState struct {
 	Error                        string
 	SelectedFile, Scroll, Column int
 	FileOpen                     bool
+	SideBySide                   bool
+	sideBySideToggled            bool
 }
 
 var inspectionErrorStyle = lipgloss.NewStyle().Foreground(ThemeColor("#B42318", "#F07B72"))
@@ -55,9 +58,18 @@ func (m *Model) updateInspectionKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		} else if i.Diff != nil && i.SelectedFile+1 < len(i.Diff.Files) {
 			i.SelectedFile++
 		}
+	case "s":
+		if i.Kind == InspectionDiff && i.FileOpen {
+			i.SideBySide = !i.SideBySide
+			i.sideBySideToggled = true
+			i.Column = 0
+		}
 	case "enter":
 		if i.Kind == InspectionDiff && !i.FileOpen && i.selectedDiff() != nil {
 			i.FileOpen, i.Scroll, i.Column = true, 0, 0
+			if !i.sideBySideToggled {
+				i.SideBySide = m.Width >= 120
+			}
 		}
 	case "left", "right":
 		if i.Kind == InspectionOutput && i.Output != nil {
@@ -188,11 +200,19 @@ func (i *inspectionState) view(width, height int) []string {
 		if i.Loading {
 			hint = "Esc close"
 		} else if i.FileOpen {
-			hint = "↑/↓ scroll · ←/→ pan · PageUp/PageDown hunks · Esc file list"
+			mode := "unified"
+			if i.SideBySide {
+				mode = "side-by-side"
+			}
+			hint = "↑/↓ scroll · ←/→ pan · s " + mode + " · PageUp/PageDown hunks · Esc file list"
 		}
 		if i.FileOpen {
 			if f := i.selectedDiff(); f != nil {
-				content = strings.Split(f.Diff, "\n")
+				if i.SideBySide && width >= 40 {
+					content = renderSideBySideDiffForFile(f.Path, f.Diff, width)
+				} else {
+					content = strings.Split(f.Diff, "\n")
+				}
 			}
 		} else {
 			for n, f := range files {
@@ -222,10 +242,49 @@ func (i *inspectionState) view(width, height int) []string {
 	result := append(append(append([]string{}, headerRows...), noticeRows...), nil...)
 	start := min(i.Scroll, max(0, len(content)-1))
 	for _, line := range content[start:min(len(content), start+rows)] {
-		result = append(result, ansi.Cut(inspectionText(line), i.Column, i.Column+width))
+		if i.Kind == InspectionDiff && i.FileOpen && i.SideBySide && width >= 40 {
+			result = append(result, line)
+			continue
+		}
+		if i.Kind == InspectionDiff && i.FileOpen {
+			filename := ""
+			if f := i.selectedDiff(); f != nil {
+				filename = f.Path
+			}
+			result = append(result, styleDiffLineForFile(filename, line, i.Column, width))
+			continue
+		}
+		clean := inspectionText(line)
+		visible := ansi.Cut(clean, i.Column, i.Column+width)
+		result = append(result, visible)
 	}
 	result = append(result, controls...)
 	return result
+}
+
+func styleDiffLine(fullLine, visible string) string {
+	if os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
+		return visible
+	}
+	t := currentTheme()
+	switch {
+	case strings.HasPrefix(fullLine, "diff --git "),
+		strings.HasPrefix(fullLine, "index "),
+		strings.HasPrefix(fullLine, "--- "),
+		strings.HasPrefix(fullLine, "+++ "),
+		strings.HasPrefix(fullLine, "new file mode "),
+		strings.HasPrefix(fullLine, "deleted file mode "),
+		strings.HasPrefix(fullLine, "rename "):
+		return lipgloss.NewStyle().Bold(true).Render(visible)
+	case strings.HasPrefix(fullLine, "@@"):
+		return lipgloss.NewStyle().Foreground(pairColor(t.DiffHunk)).Render(visible)
+	case strings.HasPrefix(fullLine, "+"):
+		return lipgloss.NewStyle().Foreground(pairColor(t.DiffAdd)).Render(visible)
+	case strings.HasPrefix(fullLine, "-"):
+		return lipgloss.NewStyle().Foreground(pairColor(t.DiffDel)).Render(visible)
+	default:
+		return visible
+	}
 }
 
 func inspectionText(s string) string {
@@ -238,10 +297,10 @@ func inspectionText(s string) string {
 	}, strings.ReplaceAll(s, "\t", "    "))
 }
 func inspectionTitle(s string) string {
-	return lipgloss.NewStyle().Bold(true).Foreground(ThemeColor("#A94721", "#EFA276")).Render(s)
+	return lipgloss.NewStyle().Bold(true).Foreground(accentColor).Render(s)
 }
 func inspectionMuted(s string) string {
-	return lipgloss.NewStyle().Foreground(ThemeColor("#62656D", "#9297A3")).Render(s)
+	return lipgloss.NewStyle().Foreground(pairColor(currentTheme().Muted)).Render(s)
 }
 func diffAttribution(f DiffFile) string {
 	if f.AttributionUnknown {
@@ -304,6 +363,82 @@ func (i *inspectionState) moveHunk(direction, height int) {
 		}
 	}
 	i.Scroll = max(0, i.Scroll-max(1, height/2))
+}
+
+func renderSideBySideDiffForFile(filename, diff string, width int) []string {
+	sep := " │ "
+	if os.Getenv("TERM") == "dumb" {
+		sep = " | "
+	}
+	colW := max(1, (width-ansi.StringWidth(sep))/2)
+	noColor := os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb"
+	t := currentTheme()
+	hunkStyle := lipgloss.NewStyle().Foreground(pairColor(t.DiffHunk))
+	headerStyle := lipgloss.NewStyle().Bold(true)
+
+	lines := strings.Split(diff, "\n")
+	var out []string
+	for idx := 0; idx < len(lines); {
+		line := inspectionText(lines[idx])
+		switch {
+		case strings.HasPrefix(line, "diff --git "),
+			strings.HasPrefix(line, "index "),
+			strings.HasPrefix(line, "--- "),
+			strings.HasPrefix(line, "+++ "),
+			strings.HasPrefix(line, "new file mode "),
+			strings.HasPrefix(line, "deleted file mode "),
+			strings.HasPrefix(line, "rename "):
+			vis := ansi.Truncate(line, width, "…")
+			if !noColor {
+				vis = headerStyle.Render(vis)
+			}
+			out = append(out, vis)
+			idx++
+		case strings.HasPrefix(line, "@@"):
+			vis := ansi.Truncate(line, width, "…")
+			if !noColor {
+				vis = hunkStyle.Render(vis)
+			}
+			out = append(out, vis)
+			idx++
+		case strings.HasPrefix(line, "-"):
+			var dels, adds []string
+			for idx < len(lines) && strings.HasPrefix(lines[idx], "-") {
+				dels = append(dels, inspectionText(lines[idx]))
+				idx++
+			}
+			for idx < len(lines) && strings.HasPrefix(lines[idx], "+") {
+				adds = append(adds, inspectionText(lines[idx]))
+				idx++
+			}
+			n := max(len(dels), len(adds))
+			for j := 0; j < n; j++ {
+				left := ""
+				if j < len(dels) {
+					left = renderSideBySideCell(filename, dels[j], colW, "-")
+				} else {
+					left = strings.Repeat(" ", colW)
+				}
+				right := ""
+				if j < len(adds) {
+					right = renderSideBySideCell(filename, adds[j], colW, "+")
+				} else {
+					right = strings.Repeat(" ", colW)
+				}
+				out = append(out, left+sep+right)
+			}
+		case strings.HasPrefix(line, "+"):
+			left := strings.Repeat(" ", colW)
+			right := renderSideBySideCell(filename, line, colW, "+")
+			out = append(out, left+sep+right)
+			idx++
+		default:
+			cell := renderSideBySideCell(filename, line, colW, "")
+			out = append(out, cell+sep+cell)
+			idx++
+		}
+	}
+	return out
 }
 
 func (m *Model) closeInspection() { m.inspection = inspectionState{} }

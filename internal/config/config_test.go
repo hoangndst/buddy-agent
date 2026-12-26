@@ -22,8 +22,8 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.ReasoningEffort != "" {
 		t.Errorf("expected default ReasoningEffort empty, got %s", cfg.ReasoningEffort)
 	}
-	if cfg.MaxSteps != 30 {
-		t.Errorf("expected default MaxSteps 30, got %d", cfg.MaxSteps)
+	if cfg.MaxSteps != 0 {
+		t.Errorf("expected default MaxSteps 0, got %d", cfg.MaxSteps)
 	}
 	if cfg.MaxOutputChars != 10000 {
 		t.Errorf("expected default MaxOutputChars 10000, got %d", cfg.MaxOutputChars)
@@ -144,6 +144,27 @@ func TestLoadCustom_APITypeAndReasoningEffort(t *testing.T) {
 			expectedAPIType: "auto",
 			expectedEffort:  "none",
 		},
+		{
+			name:            "Native anthropic protocol",
+			envAPIType:      "anthropic",
+			envEffort:       "medium",
+			expectedAPIType: "anthropic",
+			expectedEffort:  "medium",
+		},
+		{
+			name:            "Native gemini protocol",
+			envAPIType:      "GEMINI",
+			envEffort:       "high",
+			expectedAPIType: "gemini",
+			expectedEffort:  "high",
+		},
+		{
+			name:            "Explicit openai protocol",
+			envAPIType:      "openai",
+			envEffort:       "low",
+			expectedAPIType: "openai",
+			expectedEffort:  "low",
+		},
 	}
 
 	for _, tt := range tests {
@@ -262,4 +283,65 @@ func TestIsLocalEndpoint(t *testing.T) {
 			t.Errorf("IsLocalEndpoint(%q) = %v, expected %v", tc.url, actual, tc.expected)
 		}
 	}
+}
+
+func TestStepLimit(t *testing.T) {
+	for raw, want := range map[string]int{"": 0, "  ": 0, "0": 0, "12": 12, "-1": 30, "invalid": 30} {
+		t.Setenv("BUDDY_MAX_STEPS", raw)
+		cfg, err := Load()
+		if err != nil || cfg.MaxSteps != want {
+			t.Fatalf("budget %q: got %+v, %v, want %d", raw, cfg, err, want)
+		}
+	}
+}
+
+func TestLoadAutoAPITypeProviderKeyFallback(t *testing.T) {
+	t.Run("anthropic fallback", func(t *testing.T) {
+		os.Clearenv()
+		t.Setenv("ANTHROPIC_API_KEY", "sk-ant-fallback")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load error: %v", err)
+		}
+		if cfg.APIType != "anthropic" || cfg.APIKey != "sk-ant-fallback" || cfg.BaseURL != "https://api.anthropic.com" {
+			t.Fatalf("unexpected config: %+v", cfg)
+		}
+	})
+
+	t.Run("gemini fallback", func(t *testing.T) {
+		os.Clearenv()
+		t.Setenv("GEMINI_API_KEY", "gem-fallback")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load error: %v", err)
+		}
+		if cfg.APIType != "gemini" || cfg.APIKey != "gem-fallback" || cfg.BaseURL != "https://generativelanguage.googleapis.com" {
+			t.Fatalf("unexpected config: %+v", cfg)
+		}
+	})
+
+	t.Run("google api key fallback", func(t *testing.T) {
+		os.Clearenv()
+		t.Setenv("GOOGLE_API_KEY", "google-fallback")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load error: %v", err)
+		}
+		if cfg.APIType != "gemini" || cfg.APIKey != "google-fallback" || cfg.BaseURL != "https://generativelanguage.googleapis.com" {
+			t.Fatalf("unexpected config: %+v", cfg)
+		}
+	})
+
+	t.Run("openai key takes precedence over anthropic fallback", func(t *testing.T) {
+		os.Clearenv()
+		t.Setenv("OPENAI_API_KEY", "sk-openai")
+		t.Setenv("ANTHROPIC_API_KEY", "sk-ant")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load error: %v", err)
+		}
+		if cfg.APIType != "auto" || cfg.APIKey != "sk-openai" {
+			t.Fatalf("unexpected config: %+v", cfg)
+		}
+	})
 }

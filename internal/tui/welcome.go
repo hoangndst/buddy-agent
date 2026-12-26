@@ -65,7 +65,7 @@ func RenderWelcome(w Welcome) []string {
 	}
 
 	left := append([]string{}, art...)
-	left = append(left, titleStyle.Render("Welcome back!"))
+	left = append(left, titleStyle.Render("Hey, I'm Buddy."), mutedStyle.Render("A careful pair of eyes for your code."))
 	if model != "" {
 		left = append(left, mutedStyle.Render(ansi.Truncate(model, leftWidth, "…")))
 	}
@@ -78,11 +78,13 @@ func RenderWelcome(w Welcome) []string {
 	left = append(left, mutedStyle.Render("Version "+version), runtimeStatus(status))
 
 	right := []string{
-		accentStyle().Render("Tips for getting started"),
-		"Ask Buddy to explain this project or help with a coding task.",
+		accentStyle().Render("Start anywhere"),
+		"Tell me what you want to understand or change.",
 		accentRule(rightWidth),
-		accentStyle().Render("What Buddy can do"),
-		"Explore files, edit code, run tests, and review your changes.",
+		accentStyle().Render("How I work"),
+		"I inspect first, make focused changes, and verify them.",
+		"I’ll call out uncertainty instead of guessing.",
+		"I explain trade-offs and keep your intent in view.",
 		"",
 		accentStyle().Render("Useful commands"),
 		"/help       Show available commands",
@@ -102,7 +104,7 @@ func RenderWelcome(w Welcome) []string {
 }
 
 func compactWelcome(width int, model, workspace, branch, version, status string) []string {
-	lines := []string{titleStyle.Render("Buddy Agent"), mutedStyle.Render("Your terminal coding companion")}
+	lines := []string{titleStyle.Render("Buddy"), mutedStyle.Render("Careful with your code. Clear about my work.")}
 	if model != "" {
 		lines = append(lines, mutedStyle.Render(ansi.Truncate(model, width, "…")))
 	}
@@ -118,22 +120,23 @@ func compactWelcome(width int, model, workspace, branch, version, status string)
 }
 
 func welcomeTitle(version string) string {
-	return titleStyle.Render("Buddy Agent") + " " + mutedStyle.Render("v"+version)
+	return titleStyle.Render("Buddy") + " " + mutedStyle.Render("v"+version)
 }
 
 func runtimeStatus(status string) string {
+	t := currentTheme()
 	if status == "Needs attention" {
-		return lipgloss.NewStyle().Foreground(ThemeColor("#B42318", "#F28B82")).Render("● " + status)
+		return lipgloss.NewStyle().Foreground(pairColor(t.InspectionErr)).Render("● " + status)
 	}
-	return lipgloss.NewStyle().Foreground(ThemeColor("#387E61", "#78B99A")).Render("● " + status)
+	return lipgloss.NewStyle().Foreground(pairColor(t.ToolSucceeded)).Render("● " + status)
 }
 
 func accentStyle() lipgloss.Style {
-	return lipgloss.NewStyle().Bold(true).Foreground(ThemeColor("#A94721", "#EFA276"))
+	return lipgloss.NewStyle().Bold(true).Foreground(accentColor)
 }
 
 func accentRule(width int) string {
-	return lipgloss.NewStyle().Foreground(ThemeColor("#A94721", "#EFA276")).Render(strings.Repeat("─", max(1, width)))
+	return lipgloss.NewStyle().Foreground(accentColor).Render(strings.Repeat("─", max(1, width)))
 }
 
 func padPane(lines []string, width, height int) []string {

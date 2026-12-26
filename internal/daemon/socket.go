@@ -1,12 +1,14 @@
 package daemon
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -73,8 +75,16 @@ func (m *SocketManager) AcquireLockAndBind() (net.Listener, error) {
 		return nil, fmt.Errorf("failed to create socket directory: %w", err)
 	}
 
-	// 1. Open and lock companion .lock file using non-blocking advisory file lock
-	f, err := os.OpenFile(m.lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	dir, err := os.Lstat(filepath.Dir(m.sockPath))
+	if err != nil {
+		return nil, err
+	}
+	if err := checkSocketFile(dir, os.ModeDir, 0022); err != nil {
+		return nil, err
+	}
+
+	// Open and lock companion .lock file using non-blocking advisory file lock
+	f, err := openSocketLock(m.lockPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open lockfile %s: %w", m.lockPath, err)
 	}
@@ -86,19 +96,12 @@ func (m *SocketManager) AcquireLockAndBind() (net.Listener, error) {
 		return nil, fmt.Errorf("another daemon instance is actively running (lock acquired on %s): %w", m.lockPath, err)
 	}
 
-	// 2. Probe if socket file already exists
-	if _, err := os.Stat(m.sockPath); err == nil {
-		conn, dialErr := net.DialTimeout("unix", m.sockPath, 100*time.Millisecond)
-		if dialErr == nil {
-			_ = conn.Close()
-			m.releaseLock()
-			return nil, fmt.Errorf("active daemon responds on socket %s; aborting startup", m.sockPath)
-		}
-		// Previous daemon terminated ungracefully leaving a stale socket file
-		_ = os.Remove(m.sockPath)
+	if err := m.removeStaleSocket(); err != nil {
+		m.releaseLock()
+		return nil, err
 	}
 
-	// 3. Bind the Unix Domain Socket listener
+	// Bind the Unix Domain Socket listener
 	listener, err := net.Listen("unix", m.sockPath)
 	if err != nil {
 		m.releaseLock()
@@ -106,12 +109,46 @@ func (m *SocketManager) AcquireLockAndBind() (net.Listener, error) {
 	}
 	m.listener = listener
 
-	// 4. Enforce strict permissions (owner read/write only)
+	// Enforce strict permissions (owner read/write only)
 	if runtime.GOOS != "windows" {
-		_ = os.Chmod(m.sockPath, 0600)
+		if err := os.Chmod(m.sockPath, 0600); err != nil {
+			_ = m.Close()
+			return nil, fmt.Errorf("set daemon socket permissions: %w", err)
+		}
+		info, err := os.Lstat(m.sockPath)
+		if err == nil {
+			err = checkSocketFile(info, os.ModeSocket, 0077)
+		}
+		if err != nil {
+			_ = m.Close()
+			return nil, err
+		}
 	}
 
 	return listener, nil
+}
+
+// Only a refused connection to an owned socket establishes staleness.
+func (m *SocketManager) removeStaleSocket() error {
+	info, err := os.Lstat(m.sockPath)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := checkSocketFile(info, os.ModeSocket, 0); err != nil {
+		return err
+	}
+	conn, err := net.DialTimeout("unix", m.sockPath, 100*time.Millisecond)
+	if err == nil {
+		_ = conn.Close()
+		return fmt.Errorf("active daemon responds on socket %s", m.sockPath)
+	}
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		return fmt.Errorf("probe existing socket: %w", err)
+	}
+	return os.Remove(m.sockPath)
 }
 
 func (m *SocketManager) releaseLock() {
@@ -130,9 +167,6 @@ func (m *SocketManager) Close() error {
 			firstErr = err
 		}
 		m.listener = nil
-	}
-	if m.sockPath != "" {
-		_ = os.Remove(m.sockPath)
 	}
 	m.releaseLock()
 	return firstErr

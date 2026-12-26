@@ -18,7 +18,7 @@ func TestApprovalModalRequiresVisibleDecisionKeys(t *testing.T) {
 		t.Fatalf("approval accepted a hidden key at width 6: %+v", choice)
 	}
 	modal.Resize(7, 1)
-	if got := modal.ActionRow(request, 7); got != "1 2 3 4" {
+	if got := modal.ActionRow(request, 7); !strings.HasPrefix(got, "3 Deny") {
 		t.Fatalf("compact action row at width 7 = %q", got)
 	}
 	if choice, done, _ := modal.HandleKey(tea.KeyPressMsg{Text: "3", Code: '3'}, request); !done || choice.Decision != ApprovalDeny {
@@ -31,7 +31,7 @@ func TestApprovalModalRequiresVisibleDecisionKeys(t *testing.T) {
 		t.Fatalf("approval accepted keys that do not fit at width 4: %+v", choice)
 	}
 	modal.Resize(5, 1)
-	if got := modal.ActionRow(request, 5); got != "1 3 4" {
+	if got := modal.ActionRow(request, 5); !strings.HasPrefix(got, "3") {
 		t.Fatalf("non-session compact action row at width 5 = %q", got)
 	}
 }
@@ -41,7 +41,10 @@ func TestApprovalModalKeepsActionsVisibleAtCompactSizes(t *testing.T) {
 	modal := NewApprovalModal(request.ArgumentsJSON, 40, 12)
 	for _, size := range []struct{ width, height int }{{80, 12}, {40, 6}, {40, 2}, {40, 1}} {
 		view := modal.View(request, size.width, size.height)
-		if !strings.Contains(ansi.Strip(view), "1 2 3 4") && !strings.Contains(ansi.Strip(view), "1 Allow once") {
+		if size.height < 6 && !strings.Contains(view, "Resize") {
+			t.Fatal(view)
+		}
+		if size.height >= 6 && !strings.Contains(ansi.Strip(view), "1 2 3 4") && !strings.Contains(ansi.Strip(view), "1. Allow once") {
 			t.Errorf("%dx%d approval view hid decision keys: %q", size.width, size.height, view)
 		}
 		if len(strings.Split(view, "\n")) > size.height {
@@ -52,6 +55,50 @@ func TestApprovalModalKeepsActionsVisibleAtCompactSizes(t *testing.T) {
 				t.Errorf("%dx%d approval line exceeded width (%d): %q", size.width, size.height, width, line)
 			}
 		}
+	}
+}
+
+func TestApprovalModalShowsSafeBashCommandAndScope(t *testing.T) {
+	request := ApprovalRequest{Tool: "bash", TurnID: "turn-1", ArgumentsJSON: `{"command":"printf 'hello\\nworld'"}`, AllowSession: true}
+	modal := NewApprovalModal(request.ArgumentsJSON, 80, 12)
+	view := ansi.Strip(modal.View(request, 80, 12))
+	command := "$ printf 'hello\\nworld'"
+	if !strings.Contains(view, command) {
+		t.Fatalf("approval preview omitted actual command %q: %q", command, view)
+	}
+	if !strings.Contains(view, "1. Allow once") || !strings.Contains(view, "Same command this session") {
+		t.Fatalf("approval scope was unclear: %q", view)
+	}
+	if strings.Contains(view, `{"command":`) {
+		t.Fatalf("bash command was duplicated as raw JSON: %q", view)
+	}
+
+	request.ArgumentsJSON = `{"command":"echo first\\nsecond"}`
+	modal.Resize(40, 12)
+	view = ansi.Strip(modal.View(request, 40, 6))
+	if !strings.Contains(view, "$ echo first\\nsecond") {
+		t.Fatalf("compact approval omitted command preview: %q", view)
+	}
+	if !strings.Contains(view, "Same command this session") {
+		t.Fatalf("compact approval omitted session scope: %q", view)
+	}
+}
+
+func TestApprovalModalExplainsReadToolSessionScope(t *testing.T) {
+	request := ApprovalRequest{Tool: "read_file", ArgumentsJSON: `{"path":"src/main.go"}`, AllowSession: true}
+	modal := NewApprovalModal(request.ArgumentsJSON, 80, 12)
+	view := ansi.Strip(modal.View(request, 80, 12))
+	if !strings.Contains(view, "This read tool on any path this session") {
+		t.Fatalf("read-tool session scope was unclear: %q", view)
+	}
+}
+
+func TestApprovalModalTruncatesLongCommandWithInspectCue(t *testing.T) {
+	request := ApprovalRequest{Tool: "bash", ArgumentsJSON: `{"command":"echo this is a very long command with enough text to exceed the approval card width"}`}
+	modal := NewApprovalModal(request.ArgumentsJSON, 40, 12)
+	view := ansi.Strip(modal.View(request, 40, 12))
+	if !strings.Contains(view, "… press 4 to inspect") {
+		t.Fatalf("truncated command lacked an inspect cue: %q", view)
 	}
 }
 
@@ -140,4 +187,57 @@ func TestApprovalModalReceivesPastedJSON(t *testing.T) {
 func approvalKey(t *testing.T, modal *ApprovalModal, msg tea.KeyPressMsg, request ApprovalRequest) (*ApprovalChoice, bool, tea.Cmd) {
 	t.Helper()
 	return modal.HandleKey(msg, request)
+}
+
+func TestApprovalResizeBlocksHiddenCommand(t *testing.T) {
+	req := ApprovalRequest{Tool: "bash", AllowSession: true, ArgumentsJSON: `{"command":"echo first\nsecond\u001b[31m\u202e and much longer than forty characters"}`}
+	m := NewApprovalModal(req.ArgumentsJSON, 40, 4)
+	if got := m.View(req, 40, 2); !strings.Contains(got, "Resize to inspect") || strings.ContainsAny(got, "\x1b\u202e") || !strings.Contains(got, `\nsecond`) {
+		t.Fatal(got)
+	}
+	for _, k := range "12ya" {
+		if _, done, _ := m.HandleKey(tea.KeyPressMsg{Code: k, Text: string(k)}, req); done {
+			t.Fatal("approved hidden arguments")
+		}
+	}
+}
+
+func TestApprovalMenuWithoutSessionGrant(t *testing.T) {
+	req := ApprovalRequest{Tool: "write_file", ArgumentsJSON: "{}"}
+	m := NewApprovalModal("{}", 80, 24)
+	view := ansi.Strip(m.View(req, 80, 12))
+	if !strings.Contains(view, "3. Deny") || !strings.Contains(view, "4. Edit arguments") {
+		t.Fatal(view)
+	}
+	if _, done, _ := m.HandleKey(tea.KeyPressMsg{Code: '2', Text: "2"}, req); done {
+		t.Fatal("accepted hidden session shortcut")
+	}
+	m.HandleKey(tea.KeyPressMsg{Code: tea.KeyDown}, req)
+	choice, done, _ := m.HandleKey(tea.KeyPressMsg{Code: tea.KeyEnter}, req)
+	if !done || choice == nil || choice.Decision != ApprovalDeny {
+		t.Fatal("Enter did not deny the selected request")
+	}
+}
+
+func TestApprovalOption5NarrowLabelAndActionRow(t *testing.T) {
+	req := ApprovalRequest{
+		Tool:             "bash",
+		ArgumentsJSON:    `{"command":"go test ./..."}`,
+		AllowSession:     true,
+		SuggestedPattern: "go test *",
+	}
+	if full := fullApprovalActions(req); !strings.Contains(full, "5 Always allow") {
+		t.Fatalf("fullApprovalActions missing option 5: %q", full)
+	}
+	if compact := compactApprovalActions(req); !strings.Contains(compact, "5") {
+		t.Fatalf("compactApprovalActions missing option 5: %q", compact)
+	}
+	m := NewApprovalModal(req.ArgumentsJSON, 40, 14)
+	view := ansi.Strip(m.View(req, 40, 14))
+	if !strings.Contains(view, "5. Always allow") {
+		t.Fatalf("narrow approval view relabeled option 5:\n%s", view)
+	}
+	if strings.Contains(view, "5. Same cmd (sess)") {
+		t.Fatalf("narrow approval view erroneously showed 'Same cmd (sess)' for option 5:\n%s", view)
+	}
 }

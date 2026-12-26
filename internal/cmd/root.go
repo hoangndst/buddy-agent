@@ -2,50 +2,85 @@
 package cmd
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
 	"github.com/hoangndst/buddy-agent/internal/agent"
 	"github.com/hoangndst/buddy-agent/internal/agent/provider"
 	"github.com/hoangndst/buddy-agent/internal/client"
+	croncmd "github.com/hoangndst/buddy-agent/internal/cmd/cron"
 	daemoncmd "github.com/hoangndst/buddy-agent/internal/cmd/daemon"
 	"github.com/hoangndst/buddy-agent/internal/cmd/doc"
+	gatewaycmd "github.com/hoangndst/buddy-agent/internal/cmd/gateway"
+	hookscmd "github.com/hoangndst/buddy-agent/internal/cmd/hooks"
+	"github.com/hoangndst/buddy-agent/internal/cmd/importer"
 	mcpcmd "github.com/hoangndst/buddy-agent/internal/cmd/mcp"
+	servecmd "github.com/hoangndst/buddy-agent/internal/cmd/serve"
 	sessioncmd "github.com/hoangndst/buddy-agent/internal/cmd/session"
+	worktreecmd "github.com/hoangndst/buddy-agent/internal/cmd/worktree"
 	"github.com/hoangndst/buddy-agent/internal/cmdutil"
+	"github.com/hoangndst/buddy-agent/internal/config"
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
+	"github.com/hoangndst/buddy-agent/internal/execenv"
+	"github.com/hoangndst/buddy-agent/internal/ext"
+	"github.com/hoangndst/buddy-agent/internal/hooks"
+	"github.com/hoangndst/buddy-agent/internal/lsp"
 	core "github.com/hoangndst/buddy-agent/internal/mcp"
 	"github.com/hoangndst/buddy-agent/internal/memory"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
-	"github.com/hoangndst/buddy-agent/internal/tools"
+	"github.com/hoangndst/buddy-agent/internal/policy"
+	"github.com/hoangndst/buddy-agent/internal/worktree"
 	"github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
 	"github.com/spf13/cobra"
 )
 
 var (
-	thoughtStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("246")).Italic(true)
-	toolStyle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("214"))
-	resultStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
-	doneStyle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("42"))
-	errStyle     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("196"))
+	thoughtStyle = lipgloss.NewStyle()
+	toolStyle    = lipgloss.NewStyle()
+	resultStyle  = lipgloss.NewStyle()
+	doneStyle    = lipgloss.NewStyle()
+	errStyle     = lipgloss.NewStyle()
 )
 
+func init() {
+	if isInteractive(os.Stdout) && os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb" {
+		thoughtStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("246")).Italic(true)
+		toolStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("214"))
+		resultStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+		doneStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("42"))
+		errStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("196"))
+	}
+}
+
 // NewRootCmd constructs the primary buddy-agent root command tree.
-func NewRootCmd(f *cmdutil.Factory) *cobra.Command {
+func NewRootCmd(source *cmdutil.Factory) *cobra.Command {
+	local := *source
+	local.Policy = source.Policy.Defaults()
+	f := &local
 	var standalone bool
 	var socketPath string
 	var continueConversation bool
+	var yolo bool
+	var outputFormat string
+	var inputFormat string
+	var autoCommit bool
+	var printPrompt string
+	var resumeSessionID string
+	var imagePaths []string
+	var worktreeName string
 
 	rootCmd := &cobra.Command{
 		Use:   "buddy [task]",
@@ -55,11 +90,88 @@ three-partition context memory compaction, and Model Context Protocol (MCP) inte
 		SilenceUsage: true,
 		Args:         cobra.ArbitraryArgs,
 		RunE: func(c *cobra.Command, args []string) error {
-			if continueConversation && len(args) > 0 {
+			if err := validateOutputFormat(outputFormat); err != nil {
+				return err
+			}
+			if inputFormat != "" && inputFormat != outputFormatStreamJSON {
+				return fmt.Errorf("invalid --input-format %q: must be empty or %q", inputFormat, outputFormatStreamJSON)
+			}
+			if printPrompt != "" && len(args) > 0 {
+				return fmt.Errorf("--print cannot be combined with positional task arguments")
+			}
+			if continueConversation && (len(args) > 0 || printPrompt != "") {
 				return fmt.Errorf("--continue cannot be combined with a task argument")
 			}
+			if worktreeName != "" {
+				if err := applyWorktree(c.Context(), f, worktreeName, outputFormat); err != nil {
+					return err
+				}
+			}
+			if inputFormat == outputFormatStreamJSON {
+				if printPrompt != "" || len(args) > 0 {
+					return fmt.Errorf("--input-format stream-json cannot be combined with a task prompt or -p/--print")
+				}
+				in := f.IOStreams.In
+				if in == nil {
+					in = os.Stdin
+				}
+				err := RunHeadlessStream(c.Context(), f, in, outputFormat)
+				if err == nil && autoCommit {
+					return autoCommitWorkspace(c.Context(), f, "stream-json session")
+				}
+				return err
+			}
+			if printPrompt != "" {
+				if printPrompt == "-" {
+					data, err := io.ReadAll(f.IOStreams.In)
+					if err != nil {
+						return fmt.Errorf("read prompt from stdin: %w", err)
+					}
+					printPrompt = string(data)
+				}
+				images, err := loadImageAttachments(f, imagePaths)
+				if err != nil {
+					return err
+				}
+				var err2 error
+				if outputFormat == outputFormatJSON || outputFormat == outputFormatStreamJSON {
+					err2 = runHeadlessTask(c.Context(), f, printPrompt, outputFormat, images, resumeSessionID)
+				} else {
+					err2 = runTaskWithImages(c.Context(), f, []string{printPrompt}, standalone, socketPath, images)
+				}
+				if err2 == nil && autoCommit {
+					return autoCommitWorkspace(c.Context(), f, printPrompt)
+				}
+				return err2
+			}
 			if len(args) > 0 {
-				return runTask(c.Context(), f, args, standalone, socketPath)
+				images, err := loadImageAttachments(f, imagePaths)
+				if err != nil {
+					return err
+				}
+				var err2 error
+				if outputFormat == outputFormatJSON || outputFormat == outputFormatStreamJSON {
+					err2 = runHeadlessTask(c.Context(), f, strings.Join(args, " "), outputFormat, images, resumeSessionID)
+				} else {
+					err2 = runTaskWithImages(c.Context(), f, args, standalone, socketPath, images)
+				}
+				if err2 == nil && autoCommit {
+					return autoCommitWorkspace(c.Context(), f, strings.Join(args, " "))
+				}
+				return err2
+			}
+			if resumeSessionID != "" {
+				images, err := loadImageAttachments(f, imagePaths)
+				if err != nil {
+					return err
+				}
+				if outputFormat == outputFormatJSON || outputFormat == outputFormatStreamJSON {
+					return runHeadlessTask(c.Context(), f, "", outputFormat, images, resumeSessionID)
+				}
+				return fmt.Errorf("--resume flag on root command requires --output-format json or stream-json (or use 'buddy resume %s')", resumeSessionID)
+			}
+			if outputFormat == outputFormatJSON || outputFormat == outputFormatStreamJSON {
+				return fmt.Errorf("--output-format %s requires a task prompt or -p/--print", outputFormat)
 			}
 			if isInteractive(f.IOStreams.In) && isInteractive(f.IOStreams.Out) {
 				return runConversationTUI(c.Context(), f, socketPath, continueConversation, standalone)
@@ -74,6 +186,46 @@ three-partition context memory compaction, and Model Context Protocol (MCP) inte
 	rootCmd.PersistentFlags().BoolVar(&standalone, "standalone", false, "Run tasks and conversations in-process without the background daemon")
 	rootCmd.PersistentFlags().StringVar(&socketPath, "socket", "", "Path to the Unix domain socket")
 	rootCmd.Flags().BoolVar(&continueConversation, "continue", false, "Continue the latest conversation in the current workspace")
+	rootCmd.PersistentFlags().BoolVar(&yolo, "yolo", false, "Run with full host access and no tool approval prompts")
+	rootCmd.PersistentFlags().StringVar(&outputFormat, "output-format", outputFormatText, "Output format for headless task execution (text, json, stream-json)")
+	rootCmd.Flags().StringVar(&inputFormat, "input-format", "", "Input format for multi-turn headless mode (stream-json)")
+	rootCmd.Flags().BoolVar(&autoCommit, "auto-commit", false, "Automatically create a git commit after a successful one-shot task with workspace changes")
+	rootCmd.Flags().StringVarP(&printPrompt, "print", "p", "", "Run a single prompt non-interactively and print the result (use - to read from stdin)")
+	rootCmd.Flags().StringVar(&resumeSessionID, "resume", "", "Resume a previous headless session by ID")
+	rootCmd.Flags().StringSliceVarP(&imagePaths, "image", "i", nil, "Attach image file(s) relative to workspace (png, jpg, webp, gif)")
+	rootCmd.Flags().StringVarP(&worktreeName, "worktree", "w", "", "Run in an isolated git worktree under .buddy/worktrees/<name>")
+	rootCmd.Flags().Lookup("worktree").NoOptDefVal = "auto"
+
+	rootCmd.PersistentFlags().StringVar(&f.Policy.Sandbox, "sandbox", f.Policy.Sandbox, "Tool filesystem policy (read-only, workspace-write, full-access)")
+	rootCmd.PersistentFlags().StringVar(&f.Policy.Approval, "approval", f.Policy.Approval, "Tool approval (always, on-request, never)")
+	rootCmd.PersistentFlags().StringVar(&f.Policy.Network, "network", f.Policy.Network, "Tool network access (disabled, enabled)")
+	rootCmd.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
+		if yolo {
+			for _, flag := range []string{"sandbox", "approval", "network"} {
+				if cmd.Flags().Changed(flag) {
+					return fmt.Errorf("--yolo cannot be combined with --%s", flag)
+				}
+			}
+			if cmd != rootCmd {
+				return fmt.Errorf("--yolo is available only for buddy tasks and chat")
+			}
+			f.Policy = policy.Policy{Sandbox: "full-access", Approval: "yolo", Network: "enabled"}
+		}
+		for _, flag := range []string{"sandbox", "approval", "network"} {
+			if cmd.Flags().Changed(flag) {
+				if cmd != rootCmd && cmd.Name() != "resume" {
+					return fmt.Errorf("--%s applies only to new tasks and conversation or session starts", flag)
+				}
+				if cmd.Flags().Lookup(flag).Value.String() == "" {
+					return fmt.Errorf("--%s cannot be empty", flag)
+				}
+			}
+		}
+		if cmd.Flags().Changed("approval") && f.Policy.Approval == "yolo" {
+			return fmt.Errorf("--approval yolo is reserved for --yolo")
+		}
+		return f.Policy.Validate()
+	}
 
 	rootCmd.AddCommand(mcpcmd.NewCmdMCP(f))
 	rootCmd.AddCommand(doc.NewCmdDoc(f))
@@ -81,8 +233,91 @@ three-partition context memory compaction, and Model Context Protocol (MCP) inte
 	rootCmd.AddCommand(NewCmdResume(f))
 	rootCmd.AddCommand(daemoncmd.NewCmdDaemon(f))
 	rootCmd.AddCommand(NewCmdAttach(f))
+	rootCmd.AddCommand(NewStatsCmd(f))
+	rootCmd.AddCommand(NewDoctorCmd(f))
+	rootCmd.AddCommand(hookscmd.NewHooksCmd(f))
+	rootCmd.AddCommand(worktreecmd.NewWorktreeCmd(f))
+	rootCmd.AddCommand(croncmd.NewCronCmd(f))
+	rootCmd.AddCommand(importer.NewImportCmd(f))
+	rootCmd.AddCommand(servecmd.NewServeCmd(f))
+	rootCmd.AddCommand(gatewaycmd.NewGatewayCmd(f))
 
 	return rootCmd
+}
+
+func autoCommitWorkspace(ctx context.Context, f *cmdutil.Factory, task string) error {
+	workspace := "."
+	if f.WorkDir != nil {
+		if wd, err := f.WorkDir(); err == nil && wd != "" {
+			workspace = wd
+		}
+	}
+	if _, err := exec.CommandContext(ctx, "git", "-C", workspace, "rev-parse", "--is-inside-work-tree").Output(); err != nil {
+		return nil
+	}
+	statusOut, err := exec.CommandContext(ctx, "git", "-C", workspace, "status", "--porcelain", "--untracked-files=no").Output()
+	if err != nil || strings.TrimSpace(string(statusOut)) == "" {
+		return nil
+	}
+	if out, err := exec.CommandContext(ctx, "git", "-C", workspace, "add", "-u").CombinedOutput(); err != nil {
+		return fmt.Errorf("auto-commit git add failed: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	msg := strings.TrimSpace(task)
+	if idx := strings.IndexAny(msg, "\r\n"); idx != -1 {
+		msg = strings.TrimSpace(msg[:idx])
+	}
+	if len(msg) > 72 {
+		msg = strings.TrimSpace(msg[:72])
+	}
+	if msg == "" {
+		msg = "apply buddy task changes"
+	}
+	commitMsg := "chore(buddy): " + msg
+	if out, err := exec.CommandContext(ctx, "git", "-C", workspace, "commit", "-m", commitMsg).CombinedOutput(); err != nil {
+		return fmt.Errorf("auto-commit git commit failed: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	if f.IOStreams.ErrOut != nil {
+		_, _ = fmt.Fprintf(f.IOStreams.ErrOut, "Auto-committed changes: %s\n", commitMsg)
+	}
+	return nil
+}
+
+func applyWorktree(ctx context.Context, f *cmdutil.Factory, worktreeName, outputFormat string) error {
+	workspace := "."
+	if f.WorkDir != nil {
+		if wd, err := f.WorkDir(); err == nil && wd != "" {
+			workspace = wd
+		}
+	}
+	name := worktreeName
+	if name == "auto" {
+		name = ""
+	}
+	wt, err := worktree.Create(ctx, workspace, name)
+	if err != nil {
+		return err
+	}
+	f.WorkDir = func() (string, error) {
+		return wt.Path, nil
+	}
+	origConfigLoader := f.ConfigLoader
+	if origConfigLoader != nil {
+		f.ConfigLoader = func() (*config.Config, error) {
+			cfg, err := origConfigLoader()
+			if err != nil || cfg == nil {
+				return cfg, err
+			}
+			cloned := *cfg
+			cloned.WorkspaceDir = wt.Path
+			return &cloned, nil
+		}
+	}
+	noticeOut := f.IOStreams.Out
+	if outputFormat == outputFormatJSON || outputFormat == outputFormatStreamJSON {
+		noticeOut = f.IOStreams.ErrOut
+	}
+	_, _ = fmt.Fprintf(noticeOut, "Using isolated worktree: %s (branch %s)\n", wt.Path, wt.Branch)
+	return nil
 }
 
 // formatToolPreview produces clean, human-readable tool invocation previews.
@@ -131,7 +366,7 @@ func absolutizePATHEntries(env []string, baseDir string) ([]string, error) {
 		return nil, err
 	}
 
-	resolved := append([]string(nil), env...)
+	resolved := slices.Clone(env)
 	for i, envVar := range resolved {
 		key, value, ok := strings.Cut(envVar, "=")
 		if !ok || key != "PATH" && (runtime.GOOS != "windows" || !strings.EqualFold(key, "PATH")) {
@@ -153,6 +388,17 @@ func absolutizePATHEntries(env []string, baseDir string) ([]string, error) {
 }
 
 func setupEngine(ctx context.Context, f *cmdutil.Factory) (*agent.Engine, func(), error) {
+	return setupEngineWithEventHandler(ctx, f, nil)
+}
+
+func setupEngineWithEventHandler(ctx context.Context, f *cmdutil.Factory, customHandler agent.EventHandler) (*agent.Engine, func(), error) {
+	return setupEngineWithEventHandlerAndSessionID(ctx, f, customHandler, "")
+}
+
+func setupEngineWithEventHandlerAndSessionID(ctx context.Context, f *cmdutil.Factory, customHandler agent.EventHandler, sessionIDOverride string) (*agent.Engine, func(), error) {
+	if err := f.Policy.Validate(); err != nil {
+		return nil, nil, err
+	}
 	cfg, err := f.ConfigLoader()
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to load configuration: %w", err)
@@ -181,36 +427,41 @@ func setupEngine(ctx context.Context, f *cmdutil.Factory) (*agent.Engine, func()
 
 	// Initialize Memory & Native Tools
 	memMgr := memory.NewManager(cfg.WorkspaceDir)
-	reg := tools.NewRegistry(cfg.MaxOutputChars)
 
 	var callerEnv []string
 	if f.Environ != nil {
-		callerEnv = f.Environ()
+		callerEnv = execenv.Filter(f.Environ())
 	}
-	var bashOpts []tools.BashToolOption
-	bashOpts = append(bashOpts, tools.WithMaxOutputBytes(cfg.MaxOutputChars))
-	if len(callerEnv) > 0 {
-		bashOpts = append(bashOpts, tools.WithEnv(callerEnv))
+	reg, nativeCleanup, err := cmdutil.NativeToolsWithCleanup(f.Policy, cfg.WorkspaceDir, cfg.MaxOutputChars, callerEnv, memMgr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("initialize native tools: %w", err)
 	}
-	reg.Register(tools.NewBashTool(cfg.WorkspaceDir, 60*time.Second, bashOpts...))
-	reg.Register(tools.NewReadFileTool(cfg.WorkspaceDir))
-	reg.Register(tools.NewListDirectoryTool(cfg.WorkspaceDir))
-	reg.Register(tools.NewSearchFilesTool(cfg.WorkspaceDir))
-	reg.Register(tools.NewWriteFileTool(cfg.WorkspaceDir))
-	reg.Register(tools.NewEditFileTool(cfg.WorkspaceDir))
-	reg.Register(tools.NewSaveMemoryTool(memMgr))
-	reg.Register(tools.NewCreateSkillTool(memMgr))
 
 	// Initialize MCP Client Engine and discover tools
-	cleanupFunc := func() {}
-	wd, _ := f.WorkDir()
+	cleanupFunc := func() {
+		if nativeCleanup != nil {
+			nativeCleanup()
+		}
+	}
+	wd := cfg.WorkspaceDir
+	if wd == "" {
+		wd, _ = f.WorkDir()
+	}
 	home, _ := f.UserHome()
-	mcpCfg, mcpErr := f.MCPConfigLoader(wd, home)
+	var mcpCfg *core.Config
+	var mcpErr error
+	if f.Policy.ExternalTools() && f.MCPConfigLoader != nil {
+		mcpCfg, mcpErr = f.MCPConfigLoader(wd, home)
+	}
 	if mcpErr == nil && mcpCfg != nil && len(mcpCfg.MCPServers) > 0 {
 		mcpMgr := f.NewClientManager(mcpCfg, callerEnv)
 		_ = mcpMgr.StartAll(ctx)
+		prevCleanup := cleanupFunc
 		cleanupFunc = func() {
 			_ = mcpMgr.Close()
+			if prevCleanup != nil {
+				prevCleanup()
+			}
 		}
 
 		for _, t := range mcpMgr.Tools() {
@@ -221,43 +472,46 @@ func setupEngine(ctx context.Context, f *cmdutil.Factory) (*agent.Engine, func()
 	}
 
 	// Terminal event listener rendering via IOStreams
-	eventHandler := func(ev agent.Event) {
-		switch ev.Type {
-		case agent.EventStepStart:
-			// Unobtrusive: raw step banners eliminated for clean interactive REPL UX
-		case agent.EventReasoning:
-			styledReasoning := thoughtStyle.Render(fmt.Sprintf("💭 Thinking:\n   %s", strings.ReplaceAll(strings.TrimSpace(ev.Content), "\n", "\n   ")))
-			_, _ = fmt.Fprintln(f.IOStreams.Out, styledReasoning)
-		case agent.EventTextComplete:
-			_, _ = fmt.Fprintln(f.IOStreams.Out, ev.Content)
-		case agent.EventToolCall:
-			preview := formatToolPreview(ev.ToolName, ev.ToolArgs)
-			if ev.Step > 1 {
-				preview = fmt.Sprintf("⚙ [Step %d] %s", ev.Step, strings.TrimPrefix(preview, "⚙ "))
+	eventHandler := customHandler
+	if eventHandler == nil {
+		eventHandler = func(ev agent.Event) {
+			switch ev.Type {
+			case agent.EventStepStart:
+				// Unobtrusive: raw step banners eliminated for clean interactive REPL UX
+			case agent.EventReasoning:
+				styledReasoning := thoughtStyle.Render(fmt.Sprintf("💭 Thinking:\n   %s", strings.ReplaceAll(strings.TrimSpace(ev.Content), "\n", "\n   ")))
+				_, _ = fmt.Fprintln(f.IOStreams.Out, styledReasoning)
+			case agent.EventTextComplete:
+				_, _ = fmt.Fprintln(f.IOStreams.Out, ev.Content)
+			case agent.EventToolCall:
+				preview := formatToolPreview(ev.ToolName, ev.ToolArgs)
+				if ev.Step > 1 {
+					preview = fmt.Sprintf("⚙ [Step %d] %s", ev.Step, strings.TrimPrefix(preview, "⚙ "))
+				}
+				_, _ = fmt.Fprintln(f.IOStreams.Out, toolStyle.Render(preview))
+			case agent.EventToolResult:
+				trimmed := strings.TrimSpace(ev.ToolResult)
+				if len(trimmed) > 300 {
+					trimmed = trimmed[:300] + "..."
+				}
+				if ev.ToolExitCode > 0 {
+					_, _ = fmt.Fprintln(f.IOStreams.Out, resultStyle.Render(fmt.Sprintf("→ (exit %d) %s", ev.ToolExitCode, trimmed)))
+				} else {
+					_, _ = fmt.Fprintln(f.IOStreams.Out, resultStyle.Render(fmt.Sprintf("→ %s", trimmed)))
+				}
+			case agent.EventFinished:
+				_, _ = fmt.Fprintln(f.IOStreams.Out, doneStyle.Render("\n✓ Done"))
+			case agent.EventCompactionStart:
+				_, _ = fmt.Fprintln(f.IOStreams.Out, thoughtStyle.Render("⚡ Compacting context history..."))
+			case agent.EventCompactionDone:
+				_, _ = fmt.Fprintln(f.IOStreams.Out, thoughtStyle.Render("✓ Context compaction complete"))
+			case agent.EventContextRetrying:
+				_, _ = fmt.Fprintln(f.IOStreams.Out, thoughtStyle.Render(fmt.Sprintf("⚡ Context limit reached; self-healing with compaction (step %d)...", ev.Step)))
+			case agent.EventContextExhausted:
+				_, _ = fmt.Fprintln(f.IOStreams.ErrOut, errStyle.Render(fmt.Sprintf("\n✖ Context Exhausted: %v", ev.Error)))
+			case agent.EventError:
+				_, _ = fmt.Fprintln(f.IOStreams.ErrOut, errStyle.Render(fmt.Sprintf("\n✖ Error: %v", ev.Error)))
 			}
-			_, _ = fmt.Fprintln(f.IOStreams.Out, toolStyle.Render(preview))
-		case agent.EventToolResult:
-			trimmed := strings.TrimSpace(ev.ToolResult)
-			if len(trimmed) > 300 {
-				trimmed = trimmed[:300] + "..."
-			}
-			if ev.ToolExitCode > 0 {
-				_, _ = fmt.Fprintln(f.IOStreams.Out, resultStyle.Render(fmt.Sprintf("→ (exit %d) %s", ev.ToolExitCode, trimmed)))
-			} else {
-				_, _ = fmt.Fprintln(f.IOStreams.Out, resultStyle.Render(fmt.Sprintf("→ %s", trimmed)))
-			}
-		case agent.EventFinished:
-			_, _ = fmt.Fprintln(f.IOStreams.Out, doneStyle.Render("\n✓ Done"))
-		case agent.EventCompactionStart:
-			_, _ = fmt.Fprintln(f.IOStreams.Out, thoughtStyle.Render("⚡ Compacting context history..."))
-		case agent.EventCompactionDone:
-			_, _ = fmt.Fprintln(f.IOStreams.Out, thoughtStyle.Render("✓ Context compaction complete"))
-		case agent.EventContextRetrying:
-			_, _ = fmt.Fprintln(f.IOStreams.Out, thoughtStyle.Render(fmt.Sprintf("⚡ Context limit reached; self-healing with compaction (step %d)...", ev.Step)))
-		case agent.EventContextExhausted:
-			_, _ = fmt.Fprintln(f.IOStreams.ErrOut, errStyle.Render(fmt.Sprintf("\n✖ Context Exhausted: %v", ev.Error)))
-		case agent.EventError:
-			_, _ = fmt.Fprintln(f.IOStreams.ErrOut, errStyle.Render(fmt.Sprintf("\n✖ Error: %v", ev.Error)))
 		}
 	}
 
@@ -279,7 +533,37 @@ func setupEngine(ctx context.Context, f *cmdutil.Factory) (*agent.Engine, func()
 		}
 	}
 
+	// Register recall_sessions tool when persistence store is available
+	cmdutil.RegisterRecallTool(reg, store, nil)
+
+	// Wire LSP manager & post-edit diagnostics formatter
+	var postEditDiagnostics func(context.Context, []string) string
+	if wd != "" {
+		lspMgr := lsp.NewManager(lsp.ManagerConfig{})
+		lsp.RegisterTools(reg, lspMgr, wd)
+		postEditDiagnostics = lsp.PostEditDiagnosticsFormatter(lspMgr, wd)
+		prevCleanup := combinedCleanup
+		combinedCleanup = func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = lspMgr.Shutdown(shutdownCtx)
+			cancel()
+			prevCleanup()
+		}
+	}
+
+	// Load deterministic lifecycle hooks
+	var hookRunner *hooks.Runner
+	if wd != "" {
+		if runner, hookErr := hooks.LoadRunner(wd, home); hookErr == nil {
+			hookRunner = runner
+		}
+	}
+
 	// Register InvokeSubagentTool on the root engine (depth = 0)
+	var customAgents []ext.CustomAgent
+	if loaded, err := ext.LoadAgents(home, cfg.WorkspaceDir); err == nil {
+		customAgents = loaded
+	}
 	subTool := agent.NewInvokeSubagentTool(agent.SubagentToolConfig{
 		Depth:            0,
 		ParentRegistry:   reg,
@@ -291,8 +575,34 @@ func setupEngine(ctx context.Context, f *cmdutil.Factory) (*agent.Engine, func()
 		EventHandler:     eventHandler,
 		IsLocal:          cfg.IsLocal,
 		MaxContextTokens: cfg.MaxContextTokens,
+		CustomAgents:     customAgents,
 	})
-	reg.Register(subTool)
+	if f.Policy.Defaults().Approval != "never" {
+		reg.Register(subTool)
+	}
+
+	engineOpts := []agent.EngineOption{
+		agent.WithMaxContextTokens(cfg.MaxContextTokens),
+		agent.WithWorkingTailSize(cfg.WorkingTailSize),
+		agent.WithIsLocal(cfg.IsLocal),
+		agent.WithReasoningEffort(cfg.ReasoningEffort),
+		agent.WithStore(store),
+		agent.WithExecutionPolicy(f.Policy),
+		agent.WithToolInterceptor(localToolApproval(f.IOStreams)),
+		agent.WithWorkspaceDir(cfg.WorkspaceDir),
+	}
+	if sessionIDOverride != "" {
+		engineOpts = append(engineOpts, agent.WithSessionIDOverride(sessionIDOverride))
+	}
+	if postEditDiagnostics != nil {
+		engineOpts = append(engineOpts, agent.WithPostEditDiagnostics(postEditDiagnostics))
+	}
+	if hookRunner != nil {
+		engineOpts = append(engineOpts, agent.WithHookRunner(hookRunner))
+	}
+	if rules, ruleErr := policy.LoadRules(wd); ruleErr == nil {
+		engineOpts = append(engineOpts, agent.WithPermissionRules(&rules))
+	}
 
 	engine := agent.NewEngine(
 		prov,
@@ -301,22 +611,51 @@ func setupEngine(ctx context.Context, f *cmdutil.Factory) (*agent.Engine, func()
 		reg,
 		memMgr,
 		eventHandler,
-		agent.WithMaxContextTokens(cfg.MaxContextTokens),
-		agent.WithWorkingTailSize(cfg.WorkingTailSize),
-		agent.WithIsLocal(cfg.IsLocal),
-		agent.WithReasoningEffort(cfg.ReasoningEffort),
-		agent.WithStore(store),
-		agent.WithWorkspaceDir(cfg.WorkspaceDir),
+		engineOpts...,
 	)
 
 	return engine, combinedCleanup, nil
 }
 
-func runTask(ctx context.Context, f *cmdutil.Factory, args []string, standalone bool, socketPath string) error {
+func loadImageAttachments(f *cmdutil.Factory, paths []string) ([]provider.ImagePart, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	workspace := "."
+	if f.ConfigLoader != nil {
+		if cfg, err := f.ConfigLoader(); err == nil && cfg != nil && cfg.WorkspaceDir != "" {
+			workspace = cfg.WorkspaceDir
+		}
+	}
+	if workspace == "." && f.WorkDir != nil {
+		if wd, err := f.WorkDir(); err == nil && wd != "" {
+			workspace = wd
+		}
+	}
+	parts := make([]provider.ImagePart, 0, len(paths))
+	for _, p := range paths {
+		img, err := provider.LoadImageAttachment(workspace, p)
+		if err != nil {
+			return nil, fmt.Errorf("attach image %q: %w", p, err)
+		}
+		parts = append(parts, img)
+	}
+	return parts, nil
+}
+
+func runTaskWithImages(ctx context.Context, f *cmdutil.Factory, args []string, standalone bool, socketPath string, images []provider.ImagePart) error {
+	return runTaskWithConnectorAndImages(ctx, f, args, standalone, socketPath, client.ConnectOrSpawn, images)
+}
+
+func runTaskWithConnector(ctx context.Context, f *cmdutil.Factory, args []string, standalone bool, socketPath string, connect func(string) (*client.Client, error)) error {
+	return runTaskWithConnectorAndImages(ctx, f, args, standalone, socketPath, connect, nil)
+}
+
+func runTaskWithConnectorAndImages(ctx context.Context, f *cmdutil.Factory, args []string, standalone bool, socketPath string, connect func(string) (*client.Client, error), images []provider.ImagePart) error {
 	task := strings.Join(args, " ")
 	if !standalone {
 		// Attempt to execute via background daemon
-		cl, err := client.ConnectOrSpawn(socketPath)
+		cl, err := connect(socketPath)
 		if err == nil {
 			defer func() { _ = cl.Close() }()
 			cfg, _ := f.ConfigLoader()
@@ -356,13 +695,13 @@ func runTask(ctx context.Context, f *cmdutil.Factory, args []string, standalone 
 				effectiveDir, _ = f.WorkDir()
 			}
 			var mcpCfg *core.Config
-			if f.MCPConfigLoader != nil {
+			if f.Policy.ExternalTools() && f.MCPConfigLoader != nil {
 				home, _ := f.UserHome()
 				mcpCfg, _ = f.MCPConfigLoader(effectiveDir, home)
 			}
 			var callerEnv []string
 			if f.Environ != nil {
-				callerEnv = f.Environ()
+				callerEnv = execenv.Filter(f.Environ())
 			}
 			callerDir := ""
 			if f.WorkDir != nil {
@@ -379,11 +718,24 @@ func runTask(ctx context.Context, f *cmdutil.Factory, args []string, standalone 
 			if err != nil {
 				return fmt.Errorf("failed to resolve caller PATH entries: %w", err)
 			}
+			var protoImages []protocol.ImageAttachment
+			if len(images) > 0 {
+				protoImages = make([]protocol.ImageAttachment, 0, len(images))
+				for _, img := range images {
+					protoImages = append(protoImages, protocol.ImageAttachment{
+						MIMEType:   img.MIMEType,
+						Base64Data: img.Base64Data,
+						Filename:   img.Filename,
+					})
+				}
+			}
 			sessionID, startErr := cl.StartSession(protocol.SessionStartParams{
+				Policy:           f.Policy,
 				Task:             task,
 				WorkspaceDir:     workspaceDir,
 				Model:            model,
 				MaxSteps:         maxSteps,
+				MaxStepsSet:      cfg != nil,
 				MaxContextTokens: maxContextTokens,
 				MaxOutputChars:   maxOutputChars,
 				WorkingTailSize:  workingTailSize,
@@ -394,6 +746,7 @@ func runTask(ctx context.Context, f *cmdutil.Factory, args []string, standalone 
 				MCPConfig:        mcpCfg,
 				DBPath:           dbPath,
 				Env:              callerEnv,
+				Images:           protoImages,
 			})
 			if startErr != nil {
 				// Avoid ambiguous double-execution: if daemon connection succeeded but start failed, abort immediately
@@ -412,27 +765,23 @@ func runTask(ctx context.Context, f *cmdutil.Factory, args []string, standalone 
 	}
 	defer cleanup()
 
+	if len(images) > 0 {
+		engine.AttachImages(images)
+	}
+
 	_, _ = fmt.Fprintf(f.IOStreams.Out, "Executing task: %s\n", task)
 	_, err = engine.Run(ctx, task)
 	return err
 }
 
 func streamClientEvents(ctx context.Context, f *cmdutil.Factory, cl *client.Client, sessionID string) error {
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
-
-	inputScanner := bufio.NewScanner(f.IOStreams.In)
+	ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 	permCh := cl.Permissions()
 	eventsCh := cl.Events()
 
 	for {
 		select {
-		case <-sigCh:
-			_, _ = fmt.Fprintf(f.IOStreams.Out, "\nDetaching from session %s. Task continues in background.\nRun 'buddy attach %s' to reconnect.\n", sessionID, sessionID)
-			_ = cl.DetachSession(sessionID)
-			return nil
-
 		case <-ctx.Done():
 			_, _ = fmt.Fprintf(f.IOStreams.Out, "\nDetaching from session %s. Task continues in background.\nRun 'buddy attach %s' to reconnect.\n", sessionID, sessionID)
 			_ = cl.DetachSession(sessionID)
@@ -443,16 +792,13 @@ func streamClientEvents(ctx context.Context, f *cmdutil.Factory, cl *client.Clie
 				permCh = nil
 				continue
 			}
-			_, _ = fmt.Fprintf(f.IOStreams.Out, "\n%s Tool %s requests permission with arguments: %+v\nAllow? [y/N]: ",
-				toolStyle.Render("⚡ [PERMISSION REQUIRED]"), req.Tool, req.Arguments)
-			decision := "deny"
-			if inputScanner.Scan() {
-				text := strings.TrimSpace(strings.ToLower(inputScanner.Text()))
-				if text == "y" || text == "yes" {
-					decision = "allow"
-				}
+			decision := terminalDecision(ctx, f.IOStreams, req.Tool, req.Arguments)
+			if ctx.Err() != nil {
+				continue
 			}
-			_ = cl.RespondPermission(req.RequestID, decision)
+			if err := cl.RespondPermission(req.RequestID, string(decision)); err != nil {
+				return fmt.Errorf("respond to tool approval: %w", err)
+			}
 
 		case evt, ok := <-eventsCh:
 			if !ok {

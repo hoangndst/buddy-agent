@@ -28,22 +28,23 @@ const (
 // TranscriptBlock is the canonical UI transcript entry. Body keeps source text
 // so it can be reflowed after terminal resize and copied without presentation codes.
 type TranscriptBlock struct {
-	ID        string
-	TurnID    string
-	ParentID  string
-	GroupID   string
-	Step      int
-	Kind      BlockKind
-	Role      string
-	Header    string
-	Body      string
-	Streaming bool
-	Collapsed bool
-	Completed bool
+	Work              *TurnTiming
+	ID                string
+	TurnID            string
+	ParentID          string
+	GroupID           string
+	Step              int
+	Kind              BlockKind
+	Role              string
+	Header            string
+	Body              string
+	Streaming         bool
+	Collapsed         bool
+	Completed         bool
 	OmittedActivities int
-	Depth     int
-	CreatedAt time.Time
-	Activity  *Activity
+	Depth             int
+	CreatedAt         time.Time
+	Activity          *Activity
 }
 
 // Activity contains only allowlisted presentation data for a tool invocation.
@@ -73,8 +74,11 @@ const (
 	EventAssistantDelta
 	EventAssistantComplete
 	EventReasoning
+	EventReasoningDelta
+	EventTodoUpdate
 	EventActivityStarted
 	EventActivityCompleted
+	EventToolArgDelta
 	EventTurnFinished
 	EventFailure
 	EventCompactionStatus
@@ -152,7 +156,42 @@ const (
 	PickerWorkspace
 	// PickerConversation selects a conversation to resume.
 	PickerConversation
+	// PickerQueuedPrompt selects a queued prompt for editing.
+	PickerQueuedPrompt
+	// PickerRewind selects a workspace checkpoint to rewind to.
+	PickerRewind
+	// PickerModel selects the active model.
+	PickerModel
+	// PickerTheme selects the active color theme with live preview.
+	PickerTheme
+	// PickerMCP displays and manages MCP server entries.
+	PickerMCP
+	// PickerPermissions displays and manages permission rules.
+	PickerPermissions
+	// PickerHooks displays and manages hook entries.
+	PickerHooks
+	// PickerRewindMode selects whether rewind affects code, chat, or both.
+	PickerRewindMode
+	// PickerBGJobs displays and manages background shell jobs (/ps).
+	PickerBGJobs
+	// PickerConfig displays and edits runtime configuration settings.
+	PickerConfig
+	// PickerSkills browses available skills with a detail preview.
+	PickerSkills
+	// PickerWorktrees lists and switches git worktrees.
+	PickerWorktrees
+	// PickerAgents lists active and recent subagents.
+	PickerAgents
+	// PickerStatusline toggles visible statusline footer badges.
+	PickerStatusline
 )
+
+// TodoItem is a protocol-neutral task checklist entry rendered in the TUI.
+type TodoItem struct {
+	ID      string `json:"id"`
+	Content string `json:"content"`
+	Status  string `json:"status"`
+}
 
 // Choice contains display data and an opaque UI ID resolved by the adapter.
 type Choice struct {
@@ -179,6 +218,7 @@ type Event struct {
 	OutputPage           *OutputPage
 	DiffView             *DiffView
 	InspectionError      string
+	Todos                []TodoItem
 }
 
 // ActionKind identifies an intent that the runtime adapter can execute.
@@ -194,6 +234,22 @@ const (
 	ActionCancelPicker
 	ActionChangeOutputPage
 	ActionCloseInspection
+	ActionOpenQueuedPicker
+	ActionOpenSessions
+	ActionCycleMode
+	ActionQueuePrompt
+	ActionOpenEditor
+	ActionRespondAskUser
+	ActionKillBGJob
+	ActionPasteImage
+	ActionDeletePermissionRule
+	ActionToggleHookTrust
+	ActionReconnectMCP
+	ActionSendSideChat
+	ActionToggleSidePanel
+	ActionCopyFocusedBlock
+	ActionCopyCodeBlock
+	ActionRemoveImageChip
 )
 
 // Action is a protocol-neutral runtime intent.
@@ -209,6 +265,8 @@ type Action struct {
 	ChoiceID             string
 	InspectionGeneration uint64
 	PageDelta            int
+	SelectedOptions      []string
+	Canceled             bool
 }
 
 // ActionMsg carries a UI intent through Bubble Tea's message loop.

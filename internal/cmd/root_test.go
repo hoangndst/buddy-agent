@@ -271,7 +271,7 @@ func TestRenderEvent_TextComplete(t *testing.T) {
 	}
 }
 
-func TestSetupEngine_PassesCallerEnvToMCPManager(t *testing.T) {
+func TestSetupEngine_FiltersCallerEnvForMCPManager(t *testing.T) {
 	f := cmdutil.NewFactory()
 	tempDir := t.TempDir()
 
@@ -286,6 +286,7 @@ func TestSetupEngine_PassesCallerEnvToMCPManager(t *testing.T) {
 	}
 
 	callerEnv := []string{
+		"LANG=C",
 		"BUDDY_CLI_TOKEN=custom_cli_token_999",
 		"BUDDY_CLI_SETTING=1",
 	}
@@ -320,13 +321,8 @@ func TestSetupEngine_PassesCallerEnvToMCPManager(t *testing.T) {
 		t.Fatal("expected non-nil engine")
 	}
 
-	if len(observedBaseEnv) != len(callerEnv) {
-		t.Fatalf("expected observedBaseEnv length %d, got %d", len(callerEnv), len(observedBaseEnv))
-	}
-	for i, val := range callerEnv {
-		if observedBaseEnv[i] != val {
-			t.Errorf("expected observedBaseEnv[%d] = %q, got %q", i, val, observedBaseEnv[i])
-		}
+	if len(observedBaseEnv) != 1 || observedBaseEnv[0] != "LANG=C" {
+		t.Fatal("expected only LANG in MCP base environment")
 	}
 }
 
@@ -391,6 +387,15 @@ func TestRunTask_ForwardsParamsAndPreservesSpecialDB(t *testing.T) {
 					return
 				}
 
+				if msg.Method == protocol.MethodDaemonCapabilities {
+					res, _ := protocol.NewResponse(*msg.ID, protocol.DaemonCapabilitiesResult{ExecutionPolicy: true})
+					_ = codec.WriteMessage(res)
+					msg, err = codec.ReadMessage()
+					if err != nil {
+						serverErrCh <- err
+						return
+					}
+				}
 				if msg.Method == protocol.MethodSessionStart {
 					_ = json.Unmarshal(msg.Params, &receivedParams)
 					res, _ := protocol.NewResponse(*msg.ID, protocol.SessionStartResult{SessionID: "sess-test"})
@@ -412,7 +417,7 @@ func TestRunTask_ForwardsParamsAndPreservesSpecialDB(t *testing.T) {
 				return tempDir, nil
 			}
 			f.Environ = func() []string {
-				return []string{"PATH=./node_modules/.bin"}
+				return []string{"PATH=./node_modules/.bin", "SECRET=hidden"}
 			}
 			f.ConfigLoader = func() (*config.Config, error) {
 				return &config.Config{
@@ -453,7 +458,7 @@ func TestRunTask_ForwardsParamsAndPreservesSpecialDB(t *testing.T) {
 					break
 				}
 			}
-			if !foundPATH {
+			if !foundPATH || len(receivedParams.Env) != 1 {
 				t.Errorf("expected caller-relative PATH to be forwarded as %q, got %v", wantPATH, receivedParams.Env)
 			}
 		})

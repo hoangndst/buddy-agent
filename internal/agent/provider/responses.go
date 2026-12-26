@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -41,19 +42,62 @@ func (p *ResponsesProvider) Generate(ctx context.Context, req GenerateRequest) (
 // response. Tool argument events are intentionally buffered by the API response
 // and are dispatched by the engine only after completion.
 func (p *ResponsesProvider) GenerateStream(ctx context.Context, req GenerateRequest, onTextDelta func(string) error) (*GenerateResponse, error) {
+	return p.GenerateStreamWithCallbacks(ctx, req, StreamCallbacks{OnTextDelta: onTextDelta})
+}
+
+// GenerateStreamWithCallbacks streams text and reasoning deltas and returns only
+// the completed normalized response.
+func (p *ResponsesProvider) GenerateStreamWithCallbacks(ctx context.Context, req GenerateRequest, cb StreamCallbacks) (*GenerateResponse, error) {
 	params, opts := responseParams(req)
 	stream := p.client.Responses.NewStreaming(ctx, params, opts...)
 	defer func() { _ = stream.Close() }()
 
 	var completed *responses.Response
+	var reasoningBuilder strings.Builder
+	type streamToolInfo struct {
+		id   string
+		name string
+	}
+	activeTools := make(map[string]streamToolInfo)
 	for stream.Next() {
 		event := stream.Current()
 		switch event.Type {
+		case "response.output_item.added":
+			if event.Item.Type == "function_call" {
+				id := event.Item.CallID
+				if id == "" {
+					id = event.Item.ID
+				}
+				activeTools[event.Item.ID] = streamToolInfo{
+					id:   id,
+					name: event.Item.Name,
+				}
+			}
+		case "response.function_call_arguments.delta":
+			delta := event.Delta.OfString
+			if delta != "" && cb.OnToolArgDelta != nil {
+				info := activeTools[event.ItemID]
+				toolID := info.id
+				if toolID == "" {
+					toolID = event.ItemID
+				}
+				cb.OnToolArgDelta(toolID, info.name, delta)
+			}
 		case "response.output_text.delta", "response.refusal.delta":
 			delta := event.Delta.OfString
-			if delta != "" && onTextDelta != nil {
-				if err := onTextDelta(delta); err != nil {
+			if delta != "" && cb.OnTextDelta != nil {
+				if err := cb.OnTextDelta(delta); err != nil {
 					return nil, err
+				}
+			}
+		case "response.reasoning_summary_text.delta", "response.reasoning_summary.delta", "response.reasoning_text.delta", "response.reasoning.delta":
+			delta := extractResponsesReasoningDelta(event)
+			if delta != "" {
+				reasoningBuilder.WriteString(delta)
+				if cb.OnReasoningDelta != nil {
+					if err := cb.OnReasoningDelta(delta); err != nil {
+						return nil, err
+					}
 				}
 			}
 		case "response.completed":
@@ -72,11 +116,55 @@ func (p *ResponsesProvider) GenerateStream(ctx context.Context, req GenerateRequ
 	if completed == nil {
 		return nil, fmt.Errorf("responses stream ended without a completed response")
 	}
-	return normalizeResponse(completed)
+	resp, err := normalizeResponse(completed)
+	if err != nil {
+		return nil, err
+	}
+	if resp.ReasoningContent == "" && reasoningBuilder.Len() > 0 {
+		resp.ReasoningContent = reasoningBuilder.String()
+	}
+	return resp, nil
+}
+
+func extractResponsesReasoningDelta(event responses.ResponseStreamEventUnion) string {
+	if event.Delta.OfString != "" {
+		return event.Delta.OfString
+	}
+	switch v := event.Delta.OfResponseReasoningSummaryDeltaEventDelta.(type) {
+	case string:
+		if v != "" {
+			return v
+		}
+	case map[string]any:
+		if text, ok := v["text"].(string); ok && text != "" {
+			return text
+		}
+	}
+	raw := strings.TrimSpace(event.RawJSON())
+	if raw == "" {
+		return ""
+	}
+	var env struct {
+		Delta json.RawMessage `json:"delta"`
+	}
+	if err := json.Unmarshal([]byte(raw), &env); err != nil || len(env.Delta) == 0 {
+		return ""
+	}
+	var asStr string
+	if err := json.Unmarshal(env.Delta, &asStr); err == nil && asStr != "" {
+		return asStr
+	}
+	var asObj struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(env.Delta, &asObj); err == nil && asObj.Text != "" {
+		return asObj.Text
+	}
+	return ""
 }
 
 func responseParams(req GenerateRequest) (responses.ResponseNewParams, []option.RequestOption) {
-	inputItems := mapMessagesToResponseInputs(req.Messages)
+	inputItems := mapMessagesToResponseInputs(attachImagesToLastUserMessage(req.Messages, req.PendingImages))
 
 	params := responses.ResponseNewParams{
 		Model: req.Model,
@@ -141,6 +229,7 @@ func normalizeResponse(resp *responses.Response) (*GenerateResponse, error) {
 		PromptTokens:     resp.Usage.InputTokens,
 		CompletionTokens: resp.Usage.OutputTokens,
 		ReasoningTokens:  resp.Usage.OutputTokensDetails.ReasoningTokens,
+		CacheReadTokens:  resp.Usage.InputTokensDetails.CachedTokens,
 		TotalTokens:      resp.Usage.TotalTokens,
 	}
 
@@ -183,6 +272,23 @@ func mapMessagesToResponseInputs(msgs []openai.ChatCompletionMessageParamUnion) 
 					msg.OfUser.Content.OfString.Value,
 					responses.EasyInputMessageRoleUser,
 				))
+			} else if len(msg.OfUser.Content.OfArrayOfContentParts) > 0 {
+				contentList := make(responses.ResponseInputMessageContentListParam, 0, len(msg.OfUser.Content.OfArrayOfContentParts))
+				for _, part := range msg.OfUser.Content.OfArrayOfContentParts {
+					if part.OfText != nil {
+						contentList = append(contentList, responses.ResponseInputContentParamOfInputText(part.OfText.Text))
+					} else if part.OfImageURL != nil && part.OfImageURL.ImageURL.URL != "" {
+						imgPart := responses.ResponseInputContentParamOfInputImage(responses.ResponseInputImageDetailAuto)
+						imgPart.OfInputImage.ImageURL = openai.String(part.OfImageURL.ImageURL.URL)
+						contentList = append(contentList, imgPart)
+					}
+				}
+				if len(contentList) > 0 {
+					items = append(items, responses.ResponseInputItemParamOfMessage(
+						contentList,
+						responses.EasyInputMessageRoleUser,
+					))
+				}
 			}
 			continue
 		}

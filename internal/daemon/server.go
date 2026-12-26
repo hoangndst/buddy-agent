@@ -14,23 +14,45 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/hoangndst/buddy-agent/internal/agent/provider"
+	"github.com/hoangndst/buddy-agent/internal/cron"
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
 	"github.com/hoangndst/buddy-agent/internal/daemon/security"
+	"github.com/hoangndst/buddy-agent/internal/lsp"
+	"github.com/hoangndst/buddy-agent/internal/mcp"
 	"github.com/hoangndst/buddy-agent/internal/persistence"
+	"github.com/hoangndst/buddy-agent/internal/policy"
+	"github.com/hoangndst/buddy-agent/internal/tools/subprocess"
 )
+
+const maxConcurrentCronJobs = 4
 
 // Server coordinates the Unix Domain Socket listener, client connection pumps,
 // JSON-RPC dispatch, and graceful shutdown draining.
 type Server struct {
-	socketMgr  *SocketManager
-	sessionMgr *SessionManager
-	startTime  time.Time
-	clientsMu  sync.RWMutex
-	clients    map[string]*clientConnection
-	shutdownCh chan struct{}
-	closed     atomic.Bool
-	ctx        context.Context
-	cancel     context.CancelFunc
+	socketMgr     *SocketManager
+	sessionMgr    *SessionManager
+	cronScheduler *cron.Scheduler
+	cronMu        sync.RWMutex
+	cronStatus    map[string]CronJobRunStatus
+	cronSem       chan struct{}
+	startTime     time.Time
+	clientsMu     sync.RWMutex
+	clients       map[string]*clientConnection
+	shutdownCh    chan struct{}
+	closed        atomic.Bool
+	ctx           context.Context
+	cancel        context.CancelFunc
+}
+
+// CronJobRunStatus records the latest execution result of a scheduled cron job.
+type CronJobRunStatus struct {
+	JobID      string
+	SessionID  string
+	Status     string // "running", "completed", "failed"
+	StartedAt  time.Time
+	FinishedAt time.Time
+	Error      string
 }
 
 type clientConnection struct {
@@ -100,12 +122,36 @@ func NewServer(sockMgr *SocketManager, sessionMgr *SessionManager) *Server {
 	return &Server{
 		socketMgr:  sockMgr,
 		sessionMgr: sessionMgr,
+		cronStatus: make(map[string]CronJobRunStatus),
+		cronSem:    make(chan struct{}, maxConcurrentCronJobs),
 		startTime:  time.Now(),
 		clients:    make(map[string]*clientConnection),
 		shutdownCh: make(chan struct{}),
 		ctx:        ctx,
 		cancel:     cancel,
 	}
+}
+
+// SetCronScheduler attaches a cron.Scheduler executed every 30 seconds by the daemon.
+func (s *Server) SetCronScheduler(sched *cron.Scheduler) {
+	s.cronMu.Lock()
+	s.cronScheduler = sched
+	s.cronMu.Unlock()
+}
+
+// CronScheduler returns the daemon's configured cron.Scheduler, if any.
+func (s *Server) CronScheduler() *cron.Scheduler {
+	s.cronMu.RLock()
+	defer s.cronMu.RUnlock()
+	return s.cronScheduler
+}
+
+// CronLastStatus returns the most recent run status recorded for a cron job.
+func (s *Server) CronLastStatus(jobID string) (CronJobRunStatus, bool) {
+	s.cronMu.RLock()
+	defer s.cronMu.RUnlock()
+	st, ok := s.cronStatus[jobID]
+	return st, ok
 }
 
 // Start acquires the socket lock, binds the listener, and starts the accept loop.
@@ -116,7 +162,82 @@ func (s *Server) Start() error {
 	}
 
 	go s.acceptLoop(listener)
+	go s.cronLoop()
 	return nil
+}
+
+func (s *Server) cronLoop() {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case now := <-ticker.C:
+			s.runDueCronJobs(now)
+		}
+	}
+}
+
+func (s *Server) runDueCronJobs(now time.Time) {
+	s.cronMu.RLock()
+	sched := s.cronScheduler
+	s.cronMu.RUnlock()
+	if sched == nil {
+		return
+	}
+	for _, job := range sched.Due(now) {
+		j := job
+		go func() {
+			if s.cronSem != nil {
+				select {
+				case s.cronSem <- struct{}{}:
+					defer func() { <-s.cronSem }()
+				case <-s.ctx.Done():
+					return
+				}
+			}
+			params := protocol.SessionStartParams{
+				Policy:       policy.Policy{Sandbox: "workspace-write", Approval: "never", Network: "disabled"},
+				Task:         j.Prompt,
+				WorkspaceDir: j.WorkDir,
+			}
+			worker, err := s.sessionMgr.StartSession(s.ctx, params, nil)
+			status := CronJobRunStatus{JobID: j.ID, StartedAt: now}
+			if err != nil {
+				status.Status = "failed"
+				status.FinishedAt = time.Now()
+				status.Error = err.Error()
+				s.cronMu.Lock()
+				s.cronStatus[j.ID] = status
+				s.cronMu.Unlock()
+				return
+			}
+			if worker != nil {
+				status.SessionID = worker.SessionID()
+				status.Status = "running"
+				s.cronMu.Lock()
+				s.cronStatus[j.ID] = status
+				s.cronMu.Unlock()
+
+				select {
+				case <-worker.Done():
+				case <-s.ctx.Done():
+				}
+				_, runErr := worker.Result()
+				status.FinishedAt = time.Now()
+				if runErr != nil {
+					status.Status = "failed"
+					status.Error = runErr.Error()
+				} else {
+					status.Status = "completed"
+				}
+				s.cronMu.Lock()
+				s.cronStatus[j.ID] = status
+				s.cronMu.Unlock()
+			}
+		}()
+	}
 }
 
 func (s *Server) acceptLoop(listener net.Listener) {
@@ -231,13 +352,18 @@ func (s *Server) dispatchMessage(client *clientConnection, msg *protocol.JSONRPC
 
 	case protocol.MethodDaemonCapabilities:
 		if msg.ID != nil {
-			res, _ := protocol.NewResponse(*msg.ID, protocol.DaemonCapabilitiesResult{ProtocolVersion: 1, Methods: []string{
+			res, _ := protocol.NewResponse(*msg.ID, protocol.DaemonCapabilitiesResult{ProtocolVersion: 1, ExecutionPolicy: true, RestrictedShell: subprocess.SandboxInstalled(), Methods: []string{
 				protocol.MethodSessionStart, protocol.MethodSessionAttach, protocol.MethodSessionDetach,
-				protocol.MethodSessionCancel, protocol.MethodPermissionRespond, protocol.MethodDaemonPing,
-				protocol.MethodDaemonStatus, protocol.MethodConversationStart, protocol.MethodConversationResume,
-				protocol.MethodConversationSubmit, protocol.MethodConversationSync, protocol.MethodConversationWorkspaces,
-				protocol.MethodConversationList, protocol.MethodTurnInterrupt,
-				protocol.MethodOutputRead, protocol.MethodDiffInspect,
+				protocol.MethodSessionCancel, protocol.MethodPermissionRespond, protocol.MethodAskUserRespond,
+				protocol.MethodDaemonPing, protocol.MethodDaemonStatus, protocol.MethodConversationStart,
+				protocol.MethodConversationResume, protocol.MethodConversationSubmit, protocol.MethodConversationUpdateQueued,
+				protocol.MethodConversationSync, protocol.MethodConversationWorkspaces, protocol.MethodConversationList,
+				protocol.MethodConversationCompact, protocol.MethodConversationContext, protocol.MethodConversationSetConfig,
+				protocol.MethodConversationInjectNote, protocol.MethodConversationCheckpoints, protocol.MethodConversationRewind,
+				protocol.MethodConversationFork, protocol.MethodConversationRename, protocol.MethodConversationSideQuestion,
+				protocol.MethodConversationArchive, protocol.MethodConversationDelete, protocol.MethodBGShellList,
+				protocol.MethodBGShellKill, protocol.MethodTurnInterrupt, protocol.MethodOutputRead, protocol.MethodDiffInspect,
+				protocol.MethodCronStatus, protocol.MethodMCPStatus, protocol.MethodMCPReconnect,
 			}})
 			_ = client.Send(res)
 		}
@@ -316,6 +442,10 @@ func (s *Server) dispatchMessage(client *clientConnection, msg *protocol.JSONRPC
 			return
 		}
 		worker, record, err := s.sessionMgr.ResumeConversation(s.ctx, params, client)
+		if errors.Is(err, errPolicyMismatch) {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, errPolicyMismatch.Error(), nil))
+			return
+		}
 		if err != nil {
 			code := protocol.ErrCodeInternalError
 			if errors.Is(err, persistence.ErrSessionNotFound) {
@@ -358,6 +488,20 @@ func (s *Server) dispatchMessage(client *clientConnection, msg *protocol.JSONRPC
 			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodePermissionDenied, "only the conversation controller may submit prompts", nil))
 			return
 		}
+		if len(params.Images) > 0 {
+			parts := make([]provider.ImagePart, 0, len(params.Images))
+			for _, img := range params.Images {
+				parts = append(parts, provider.ImagePart{
+					MIMEType:   img.MIMEType,
+					Base64Data: img.Base64Data,
+					Filename:   img.Filename,
+				})
+			}
+			if err := worker.AttachImages(parts); err != nil {
+				_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInternalError, "failed to attach images", err.Error()))
+				return
+			}
+		}
 		record, existing, err := worker.Submit(s.ctx, &persistence.SubmissionRecord{
 			ConversationID: params.ConversationID, SubmissionID: params.SubmissionID,
 			Prompt: params.Prompt, Mode: persistence.SubmissionMode(params.Mode),
@@ -377,6 +521,46 @@ func (s *Server) dispatchMessage(client *clientConnection, msg *protocol.JSONRPC
 		res, _ := protocol.NewResponse(*msg.ID, protocol.ConversationSubmitResult{
 			ConversationID: params.ConversationID, SubmissionID: record.SubmissionID,
 			Sequence: record.Sequence, Status: string(record.Status), TurnID: turnID, Existing: existing,
+		})
+		_ = client.Send(res)
+
+	case protocol.MethodConversationUpdateQueued:
+		if msg.ID == nil {
+			return
+		}
+		var params protocol.ConversationUpdateQueuedParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil || params.ConversationID == "" || params.SubmissionID == "" {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, "invalid conversation.updateQueued params", nil))
+			return
+		}
+		worker, ok := s.sessionMgr.GetConversation(params.ConversationID)
+		if !ok {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeSessionNotFound, fmt.Sprintf("conversation %s not found", params.ConversationID), nil))
+			return
+		}
+		if !worker.IsController(client) {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodePermissionDenied, "only the conversation controller may update queued prompts", nil))
+			return
+		}
+		record, err := worker.UpdateQueuedPrompt(s.ctx, params.SubmissionID, params.Prompt)
+		if err != nil {
+			code := protocol.ErrCodeInternalError
+			if errors.Is(err, persistence.ErrSubmissionNotFound) {
+				code = protocol.ErrCodeSessionNotFound
+			} else if errors.Is(err, persistence.ErrSubmissionNotEditable) {
+				code = protocol.ErrCodeConflict
+			}
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, code, "failed to update queued conversation prompt", err.Error()))
+			return
+		}
+		turnID := ""
+		if record.TurnID != nil {
+			turnID = *record.TurnID
+		}
+		res, _ := protocol.NewResponse(*msg.ID, protocol.ConversationUpdateQueuedResult{
+			ConversationID: record.ConversationID, SubmissionID: record.SubmissionID, Prompt: record.Prompt,
+			Mode: string(record.Mode), PayloadFingerprint: record.PayloadFingerprint, Sequence: record.Sequence,
+			Status: string(record.Status), TurnID: turnID,
 		})
 		_ = client.Send(res)
 
@@ -487,6 +671,394 @@ func (s *Server) dispatchMessage(client *clientConnection, msg *protocol.JSONRPC
 			return
 		}
 		res, _ := protocol.NewResponse(*msg.ID, protocol.ConversationListResult{Conversations: conversations})
+		_ = client.Send(res)
+
+	case protocol.MethodConversationCompact:
+		if msg.ID == nil {
+			return
+		}
+		var params protocol.ConversationCompactParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil || params.ConversationID == "" {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, "invalid conversation.compact params", nil))
+			return
+		}
+		worker, ok := s.sessionMgr.GetConversation(params.ConversationID)
+		if !ok {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeSessionNotFound, "conversation not found", nil))
+			return
+		}
+		if !worker.IsController(client) {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodePermissionDenied, "only the conversation controller may compact history", nil))
+			return
+		}
+		result, err := worker.Compact(s.ctx, params.Instructions)
+		if err != nil {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInternalError, "conversation compaction failed", err.Error()))
+			return
+		}
+		res, _ := protocol.NewResponse(*msg.ID, result)
+		_ = client.Send(res)
+
+	case protocol.MethodConversationRename:
+		if msg.ID == nil {
+			return
+		}
+		var params protocol.ConversationRenameParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil || params.ConversationID == "" || params.Title == "" {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, "invalid conversation.rename params", nil))
+			return
+		}
+		worker, ok := s.sessionMgr.GetConversation(params.ConversationID)
+		if !ok {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeSessionNotFound, "conversation not found", nil))
+			return
+		}
+		if !worker.IsController(client) {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodePermissionDenied, "only the conversation controller may rename a conversation", nil))
+			return
+		}
+		result, err := worker.Rename(s.ctx, params.Title)
+		if err != nil {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInternalError, "conversation rename failed", err.Error()))
+			return
+		}
+		res, _ := protocol.NewResponse(*msg.ID, result)
+		_ = client.Send(res)
+
+	case protocol.MethodConversationSideQuestion:
+		if msg.ID == nil {
+			return
+		}
+		var params protocol.ConversationSideQuestionParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil || params.ConversationID == "" || params.Question == "" {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, "invalid conversation.sideQuestion params", nil))
+			return
+		}
+		worker, ok := s.sessionMgr.GetConversation(params.ConversationID)
+		if !ok {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeSessionNotFound, "conversation not found", nil))
+			return
+		}
+		if !worker.IsController(client) {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodePermissionDenied, "only the conversation controller may ask a side question", nil))
+			return
+		}
+		result, err := worker.SideQuestion(s.ctx, params.Question)
+		if err != nil {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInternalError, "side question failed", err.Error()))
+			return
+		}
+		res, _ := protocol.NewResponse(*msg.ID, result)
+		_ = client.Send(res)
+
+	case protocol.MethodConversationArchive:
+		if msg.ID == nil {
+			return
+		}
+		var params protocol.ConversationArchiveParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil || params.ConversationID == "" {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, "invalid conversation.archive params", nil))
+			return
+		}
+		if worker, ok := s.sessionMgr.GetConversation(params.ConversationID); ok && !worker.IsController(client) {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodePermissionDenied, "only the conversation controller may archive a conversation", nil))
+			return
+		}
+		if err := s.sessionMgr.ArchiveConversation(s.ctx, params.ConversationID); err != nil {
+			code := protocol.ErrCodeInternalError
+			if errors.Is(err, persistence.ErrSessionNotFound) {
+				code = protocol.ErrCodeSessionNotFound
+			}
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, code, "conversation archive failed", err.Error()))
+			return
+		}
+		res, _ := protocol.NewResponse(*msg.ID, protocol.ConversationArchiveResult{ConversationID: params.ConversationID, Status: "archived"})
+		_ = client.Send(res)
+
+	case protocol.MethodConversationDelete:
+		if msg.ID == nil {
+			return
+		}
+		var params protocol.ConversationDeleteParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil || params.ConversationID == "" {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, "invalid conversation.delete params", nil))
+			return
+		}
+		if worker, ok := s.sessionMgr.GetConversation(params.ConversationID); ok && !worker.IsController(client) {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodePermissionDenied, "only the conversation controller may delete a conversation", nil))
+			return
+		}
+		if err := s.sessionMgr.DeleteConversation(s.ctx, params.ConversationID); err != nil {
+			code := protocol.ErrCodeInternalError
+			if errors.Is(err, persistence.ErrSessionNotFound) {
+				code = protocol.ErrCodeSessionNotFound
+			}
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, code, "conversation delete failed", err.Error()))
+			return
+		}
+		res, _ := protocol.NewResponse(*msg.ID, protocol.ConversationDeleteResult{ConversationID: params.ConversationID, Status: "deleted"})
+		_ = client.Send(res)
+
+	case protocol.MethodBGShellList:
+		if msg.ID == nil {
+			return
+		}
+		var params protocol.BGShellListParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil || params.ConversationID == "" {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, "invalid bg_shell.list params", nil))
+			return
+		}
+		worker, ok := s.sessionMgr.GetConversation(params.ConversationID)
+		if !ok {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeSessionNotFound, "conversation not found", nil))
+			return
+		}
+		result, err := worker.ListBGShells()
+		if err != nil {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInternalError, "list background shells failed", err.Error()))
+			return
+		}
+		res, _ := protocol.NewResponse(*msg.ID, result)
+		_ = client.Send(res)
+
+	case protocol.MethodBGShellKill:
+		if msg.ID == nil {
+			return
+		}
+		var params protocol.BGShellKillParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil || params.ConversationID == "" || params.JobID == "" {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, "invalid bg_shell.kill params", nil))
+			return
+		}
+		worker, ok := s.sessionMgr.GetConversation(params.ConversationID)
+		if !ok {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeSessionNotFound, "conversation not found", nil))
+			return
+		}
+		if !worker.IsController(client) {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodePermissionDenied, "only the conversation controller may kill background shells", nil))
+			return
+		}
+		result, err := worker.KillBGShell(params.JobID)
+		if err != nil {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInternalError, "kill background shell failed", err.Error()))
+			return
+		}
+		res, _ := protocol.NewResponse(*msg.ID, result)
+		_ = client.Send(res)
+
+	case protocol.MethodAskUserRespond:
+		if msg.ID == nil {
+			return
+		}
+		var params protocol.AskUserRespondParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil || params.ConversationID == "" {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, "invalid ask_user.respond params", nil))
+			return
+		}
+		client.sessMu.Lock()
+		worker := client.activeConversations[params.ConversationID]
+		client.sessMu.Unlock()
+		if worker == nil {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeSessionNotFound, "conversation is not attached to this client", nil))
+			return
+		}
+		if !worker.IsController(client) {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodePermissionDenied, "only the conversation controller may respond to ask_user requests", nil))
+			return
+		}
+		if err := worker.RespondAskUser(client, params); err != nil {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeConflict, err.Error(), nil))
+			return
+		}
+		if msg.ID != nil {
+			res, _ := protocol.NewResponse(*msg.ID, map[string]string{"status": "responded"})
+			_ = client.Send(res)
+		}
+
+	case protocol.MethodConversationContext:
+		if msg.ID == nil {
+			return
+		}
+		var params protocol.ConversationContextParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil || params.ConversationID == "" {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, "invalid conversation.context params", nil))
+			return
+		}
+		worker, ok := s.sessionMgr.GetConversation(params.ConversationID)
+		if !ok {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeSessionNotFound, "conversation not found", nil))
+			return
+		}
+		result, err := worker.ContextBreakdown()
+		if err != nil {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInternalError, "context breakdown failed", err.Error()))
+			return
+		}
+		res, _ := protocol.NewResponse(*msg.ID, result)
+		_ = client.Send(res)
+
+	case protocol.MethodConversationSetConfig:
+		if msg.ID == nil {
+			return
+		}
+		var params protocol.ConversationSetConfigParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil || params.ConversationID == "" {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, "invalid conversation.setConfig params", nil))
+			return
+		}
+		worker, ok := s.sessionMgr.GetConversation(params.ConversationID)
+		if !ok {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeSessionNotFound, "conversation not found", nil))
+			return
+		}
+		if !worker.IsController(client) {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodePermissionDenied, "only the conversation controller may update config", nil))
+			return
+		}
+		result, err := worker.SetConfig(params)
+		if err != nil {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInternalError, "failed to update conversation config", err.Error()))
+			return
+		}
+		res, _ := protocol.NewResponse(*msg.ID, result)
+		_ = client.Send(res)
+
+	case protocol.MethodConversationInjectNote:
+		if msg.ID == nil {
+			return
+		}
+		var params protocol.ConversationInjectNoteParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil || params.ConversationID == "" || params.Note == "" {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, "invalid conversation.injectNote params", nil))
+			return
+		}
+		worker, ok := s.sessionMgr.GetConversation(params.ConversationID)
+		if !ok {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeSessionNotFound, "conversation not found", nil))
+			return
+		}
+		if !worker.IsController(client) {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodePermissionDenied, "only the conversation controller may inject context notes", nil))
+			return
+		}
+		result, err := worker.InjectNote(s.ctx, params.Note)
+		if err != nil {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInternalError, "failed to inject context note", err.Error()))
+			return
+		}
+		res, _ := protocol.NewResponse(*msg.ID, result)
+		_ = client.Send(res)
+
+	case protocol.MethodConversationCheckpoints:
+		if msg.ID == nil {
+			return
+		}
+		var params protocol.ConversationCheckpointsParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil || params.ConversationID == "" {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, "invalid conversation.checkpoints params", nil))
+			return
+		}
+		worker, ok := s.sessionMgr.GetConversation(params.ConversationID)
+		if !ok {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeSessionNotFound, "conversation not found", nil))
+			return
+		}
+		result, err := worker.Checkpoints()
+		if err != nil {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInternalError, "failed to list checkpoints", err.Error()))
+			return
+		}
+		res, _ := protocol.NewResponse(*msg.ID, result)
+		_ = client.Send(res)
+
+	case protocol.MethodConversationRewind:
+		if msg.ID == nil {
+			return
+		}
+		var params protocol.ConversationRewindParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil || params.ConversationID == "" || params.CheckpointID == "" {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, "invalid conversation.rewind params", nil))
+			return
+		}
+		worker, ok := s.sessionMgr.GetConversation(params.ConversationID)
+		if !ok {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeSessionNotFound, "conversation not found", nil))
+			return
+		}
+		if !worker.IsController(client) {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodePermissionDenied, "only the conversation controller may rewind a conversation", nil))
+			return
+		}
+		result, err := worker.Rewind(s.ctx, params)
+		if err != nil {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInternalError, "conversation rewind failed", err.Error()))
+			return
+		}
+		res, _ := protocol.NewResponse(*msg.ID, result)
+		_ = client.Send(res)
+
+	case protocol.MethodConversationFork:
+		if msg.ID == nil {
+			return
+		}
+		var params protocol.ConversationForkParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil || params.ConversationID == "" {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, "invalid conversation.fork params", nil))
+			return
+		}
+		if worker, ok := s.sessionMgr.GetConversation(params.ConversationID); ok && !worker.IsController(client) {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodePermissionDenied, "only the conversation controller may fork a conversation", nil))
+			return
+		}
+		result, err := s.sessionMgr.ForkConversation(s.ctx, params)
+		if err != nil {
+			code := protocol.ErrCodeInternalError
+			if errors.Is(err, persistence.ErrSessionNotFound) {
+				code = protocol.ErrCodeSessionNotFound
+			}
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, code, "conversation fork failed", err.Error()))
+			return
+		}
+		res, _ := protocol.NewResponse(*msg.ID, result)
+		_ = client.Send(res)
+
+	case protocol.MethodCronStatus:
+		if msg.ID == nil {
+			return
+		}
+		res, _ := protocol.NewResponse(*msg.ID, s.cronStatusResult())
+		_ = client.Send(res)
+
+	case protocol.MethodMCPStatus:
+		if msg.ID == nil {
+			return
+		}
+		result, err := s.sessionMgr.MCPStatus(s.ctx)
+		if err != nil {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInternalError, "mcp status failed", err.Error()))
+			return
+		}
+		res, _ := protocol.NewResponse(*msg.ID, result)
+		_ = client.Send(res)
+
+	case protocol.MethodMCPReconnect:
+		if msg.ID == nil {
+			return
+		}
+		var params protocol.MCPReconnectParams
+		if len(msg.Params) > 0 {
+			if err := json.Unmarshal(msg.Params, &params); err != nil {
+				_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInvalidParams, "invalid mcp.reconnect params", err.Error()))
+				return
+			}
+		}
+		result, err := s.sessionMgr.MCPReconnect(s.ctx, params)
+		if err != nil {
+			_ = client.Send(protocol.NewErrorResponse(msg.ID, protocol.ErrCodeInternalError, "mcp reconnect failed", err.Error()))
+			return
+		}
+		res, _ := protocol.NewResponse(*msg.ID, result)
 		_ = client.Send(res)
 
 	case protocol.MethodTurnInterrupt:
@@ -634,14 +1206,7 @@ func (s *Server) dispatchMessage(client *clientConnection, msg *protocol.JSONRPC
 				if params.SessionID != "" && worker.sessionID != params.SessionID {
 					continue
 				}
-				if !worker.IsController(client) {
-					continue
-				}
-				decision := "deny"
-				if params.Decision == protocol.DecisionAllowOnce {
-					decision = "allow"
-				}
-				if err := worker.RespondPermission(params.RequestID, decision); err == nil {
+				if err := worker.RespondPermission(client, params.RequestID, params.Decision == protocol.DecisionAllowOnce); err == nil {
 					responded = true
 					break
 				}
@@ -668,6 +1233,80 @@ func (s *Server) dispatchMessage(client *clientConnection, msg *protocol.JSONRPC
 // Done returns a channel that is closed when the daemon server terminates.
 func (s *Server) Done() <-chan struct{} {
 	return s.shutdownCh
+}
+
+func (s *Server) cronStatusResult() protocol.CronStatusResult {
+	s.cronMu.RLock()
+	sched := s.cronScheduler
+	statusCopy := make(map[string]CronJobRunStatus, len(s.cronStatus))
+	for k, v := range s.cronStatus {
+		statusCopy[k] = v
+	}
+	s.cronMu.RUnlock()
+
+	seen := make(map[string]struct{}, len(statusCopy))
+	entries := make([]protocol.CronJobStatusEntry, 0, len(statusCopy))
+	if sched != nil {
+		for _, job := range sched.List() {
+			seen[job.ID] = struct{}{}
+			entry := protocol.CronJobStatusEntry{
+				JobID:    job.ID,
+				Name:     job.Name,
+				Schedule: job.Schedule,
+				Paused:   job.Paused,
+				Status:   "idle",
+			}
+			if st, ok := statusCopy[job.ID]; ok {
+				entry.SessionID = st.SessionID
+				if st.Status != "" {
+					entry.Status = st.Status
+				}
+				if !st.StartedAt.IsZero() {
+					entry.StartedAt = st.StartedAt.UTC().Format(time.RFC3339Nano)
+				}
+				if !st.FinishedAt.IsZero() {
+					entry.FinishedAt = st.FinishedAt.UTC().Format(time.RFC3339Nano)
+				}
+				entry.Error = st.Error
+			}
+			entries = append(entries, entry)
+		}
+	}
+	for id, st := range statusCopy {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		entry := protocol.CronJobStatusEntry{
+			JobID:     id,
+			SessionID: st.SessionID,
+			Status:    st.Status,
+			Error:     st.Error,
+		}
+		if !st.StartedAt.IsZero() {
+			entry.StartedAt = st.StartedAt.UTC().Format(time.RFC3339Nano)
+		}
+		if !st.FinishedAt.IsZero() {
+			entry.FinishedAt = st.FinishedAt.UTC().Format(time.RFC3339Nano)
+		}
+		entries = append(entries, entry)
+	}
+	return protocol.CronStatusResult{Jobs: entries}
+}
+
+// LSPManager returns the daemon-shared LSP manager hosted by the server's SessionManager.
+func (s *Server) LSPManager() *lsp.Manager {
+	if s.sessionMgr == nil {
+		return nil
+	}
+	return s.sessionMgr.LSPManager()
+}
+
+// MCPManager returns the daemon-shared MCP client manager hosted by the server's SessionManager.
+func (s *Server) MCPManager() *mcp.ClientManager {
+	if s.sessionMgr == nil {
+		return nil
+	}
+	return s.sessionMgr.MCPManager()
 }
 
 // Stop initiates a disciplined two-phase graceful shutdown:

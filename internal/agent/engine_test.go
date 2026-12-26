@@ -1316,3 +1316,43 @@ func TestEngine_SessionIDOverride(t *testing.T) {
 		t.Errorf("expected session ID 'sess_override_1234', got %q", lastRes.SessionID)
 	}
 }
+
+func TestMainStepBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		limit, want int
+		repeat      bool
+		failure     string
+	}{
+		{"uncapped", 0, 32, false, ""},
+		{"explicit", 2, 2, false, "maximum step budget"},
+		{"stalled", 0, 4, true, "without progress"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			reg := tools.NewRegistry(1000)
+			reg.Register(tools.NewBashTool(dir, 5*time.Second))
+			client := &mockChatClient{}
+			for i := 0; i < 32; i++ {
+				msg := openai.ChatCompletionMessage{Role: "assistant", Content: "done"}
+				if i < 31 {
+					n := i
+					if tc.repeat {
+						n = 0
+					}
+					msg.Content = ""
+					msg.ToolCalls = []openai.ChatCompletionMessageToolCall{{ID: fmt.Sprint(i), Function: openai.ChatCompletionMessageToolCallFunction{Name: "bash", Arguments: fmt.Sprintf(`{"command":"echo %d"}`, n)}}}
+				}
+				client.responses = append(client.responses, &openai.ChatCompletion{Choices: []openai.ChatCompletionChoice{{Message: msg}}})
+			}
+			engine := NewEngine(client, "test", tc.limit, reg, memory.NewManager(dir), func(Event) {})
+			result, err := engine.Run(context.Background(), "check")
+			if client.calls != tc.want || (tc.failure == "" && (err != nil || result != "done")) || (tc.failure != "" && (err == nil || !strings.Contains(err.Error(), tc.failure))) {
+				t.Fatalf("calls=%d result=%q err=%v", client.calls, result, err)
+			}
+		})
+	}
+	if lastStep(51, 0) != 0 || lastStep(51, 2) != 52 {
+		t.Fatal("incorrect continued turn budget")
+	}
+}

@@ -1,14 +1,17 @@
+//go:build linux || darwin
+
 package security
 
 import (
 	"net"
-	"path/filepath"
+	"os"
 	"testing"
+
+	"github.com/hoangndst/buddy-agent/internal/testutil"
 )
 
 func TestVerifyPeerCredentials_SameUser(t *testing.T) {
-	tempDir := t.TempDir()
-	sockPath := filepath.Join(tempDir, "test.sock")
+	sockPath := testutil.SocketPath(t)
 
 	listener, err := net.Listen("unix", sockPath)
 	if err != nil {
@@ -33,6 +36,12 @@ func TestVerifyPeerCredentials_SameUser(t *testing.T) {
 	}
 	defer func() { _ = client.Close() }()
 
+	if err := VerifyPeerCredentials(client); err != nil {
+		t.Fatalf("client could not verify server: %v", err)
+	}
+	if err := verifyPeerUID(client, uint32(os.Geteuid())^1); err == nil {
+		t.Fatal("accepted a peer with a different UID")
+	}
 	if err := <-errCh; err != nil {
 		t.Fatalf("expected peer credentials verification to pass for same user, got: %v", err)
 	}

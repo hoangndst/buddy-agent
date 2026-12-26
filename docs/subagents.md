@@ -10,7 +10,7 @@ Buddy Agent supports bounded, hierarchical subagent delegation. A primary coordi
 │                                                             │
 │   • Depth = 0                                               │
 │   • Full Tool Registry (Bash, FS, MCP, Subagents)           │
-│   • Step Budget: 30 steps                                   │
+│   • Step Budget: uncapped                                   │
 └──────────────────────────────┬──────────────────────────────┘
                                │ spawns subagent
                                ▼

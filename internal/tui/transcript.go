@@ -172,16 +172,21 @@ func (t *Transcript) WrappedLines(block TranscriptBlock, width int) []string {
 	if block.ParentID != "" || block.GroupID != "" || block.Kind == BlockAssistantMessage && !block.Streaming && strings.TrimSpace(block.Body) == "" {
 		return nil
 	}
+	runningTool := block.Kind == BlockToolActivity && !block.Completed
 	key := fmt.Sprintf("%s:%d", block.ID, width)
-	if lines, ok := t.wrapCache[key]; ok {
-		return lines
+	if !runningTool {
+		if lines, ok := t.wrapCache[key]; ok {
+			return lines
+		}
 	}
 	rendered, _ := RenderBlock(block, t.Blocks, width, t.streamingText, t.selectedActivity, t.focused)
 	wrapped := WrapLines(rendered, width)
-	if t.wrapCache == nil {
-		t.wrapCache = make(map[string][]string)
+	if !runningTool {
+		if t.wrapCache == nil {
+			t.wrapCache = make(map[string][]string)
+		}
+		t.wrapCache[key] = wrapped
 	}
-	t.wrapCache[key] = wrapped
 	return wrapped
 }
 
@@ -294,4 +299,94 @@ func (t *Transcript) HyperlinkAt(row, column, height, width int) string {
 		return ""
 	}
 	return hyperlinkAt(lines[row], column)
+}
+
+// SearchMatches returns indices of top-level blocks whose header or body contains query (case-insensitive).
+func (t *Transcript) SearchMatches(query string) []int {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return nil
+	}
+	var matches []int
+	for i, b := range t.Blocks {
+		if b.ParentID != "" || b.GroupID != "" {
+			continue
+		}
+		if strings.Contains(strings.ToLower(b.Body), q) || strings.Contains(strings.ToLower(b.Header), q) {
+			matches = append(matches, i)
+		}
+	}
+	return matches
+}
+
+// ScrollToBlock adjusts ScrollOffset so the block at blockIdx is visible in the viewport.
+func (t *Transcript) ScrollToBlock(blockIdx, height, width int) {
+	if blockIdx < 0 || blockIdx >= len(t.Blocks) {
+		return
+	}
+	rowsAfter := 0
+	for i := len(t.Blocks) - 1; i > blockIdx; i-- {
+		rowsAfter += t.LineCount(t.Blocks[i], width)
+	}
+	blockRows := t.LineCount(t.Blocks[blockIdx], width)
+	target := rowsAfter + blockRows - max(1, height)
+	if target < 0 {
+		target = 0
+	}
+	t.ScrollOffset = target
+}
+
+// TurnIndices returns indices of all top-level BlockUserMessage blocks.
+func (t *Transcript) TurnIndices() []int {
+	var indices []int
+	for i, b := range t.Blocks {
+		if b.Kind == BlockUserMessage {
+			indices = append(indices, i)
+		}
+	}
+	return indices
+}
+
+// JumpToTurn scrolls to the previous (delta < 0) or next (delta > 0) user message turn
+// relative to the current viewport. Returns the target block index or -1 if none.
+func (t *Transcript) JumpToTurn(delta, height, width int) int {
+	turns := t.TurnIndices()
+	if len(turns) == 0 {
+		return -1
+	}
+	// Find top-most currently visible block index.
+	visible, _, _ := t.VisibleWindow(height, width)
+	currentIdx := len(t.Blocks) - 1
+	if len(visible) > 0 {
+		currentIdx = t.Index(visible[0].ID)
+		if currentIdx < 0 {
+			currentIdx = 0
+		}
+	}
+	target := -1
+	if delta < 0 {
+		for i := len(turns) - 1; i >= 0; i-- {
+			if turns[i] < currentIdx {
+				target = turns[i]
+				break
+			}
+		}
+		if target < 0 {
+			target = turns[0]
+		}
+	} else if delta > 0 {
+		for _, idx := range turns {
+			if idx > currentIdx {
+				target = idx
+				break
+			}
+		}
+		if target < 0 {
+			target = turns[len(turns)-1]
+		}
+	}
+	if target >= 0 {
+		t.ScrollToBlock(target, height, width)
+	}
+	return target
 }

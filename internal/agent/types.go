@@ -37,6 +37,7 @@ type EventType string
 const (
 	EventStepStart          EventType = "step_start"
 	EventReasoning          EventType = "reasoning"
+	EventReasoningDelta     EventType = "reasoning_delta"
 	EventThought            EventType = "reasoning"  // Deprecated alias for backward test compatibility
 	EventTextDelta          EventType = "text_delta" // Reserved for Milestone 9 streaming tokens
 	EventTextComplete       EventType = "text_complete"
@@ -45,6 +46,7 @@ const (
 	EventSubmissionAccepted EventType = "submission_accepted"
 	EventSubmissionApplied  EventType = "submission_applied"
 	EventToolCall           EventType = "tool_call"
+	EventToolArgDelta       EventType = "tool_arg_delta"
 	EventToolResult         EventType = "tool_result"
 	EventFinished           EventType = "finished"
 	EventError              EventType = "error"
@@ -53,6 +55,7 @@ const (
 	EventMicroPruning       EventType = "micro_pruning"
 	EventContextRetrying    EventType = "context_retrying"
 	EventContextExhausted   EventType = "context_exhausted"
+	EventTodoUpdate         EventType = "todo_update"
 )
 
 // Event conveys real-time execution telemetry to listeners.
@@ -99,3 +102,17 @@ func parentActivityFromContext(ctx context.Context) ActivityID {
 
 // EventHandler receives agent lifecycle events.
 type EventHandler func(event Event)
+
+// ContextBreakdown reports real-time token usage across the three history partitions.
+type ContextBreakdown struct {
+	SystemTokens      int     `json:"system_tokens"`
+	EpisodicTokens    int     `json:"episodic_tokens"`
+	WorkingTailTokens int     `json:"working_tail_tokens"`
+	TotalTokens       int     `json:"total_tokens"`
+	MaxContextTokens  int     `json:"max_context_tokens"`
+	UsagePercent      float64 `json:"usage_percent"`
+	BlockCount        int     `json:"block_count"`
+	TurnCount         int     `json:"turn_count"`
+	CompactedStep     int     `json:"compacted_step"`
+	HasActiveSession  bool    `json:"has_active_session"`
+}

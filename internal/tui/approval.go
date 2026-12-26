@@ -1,8 +1,10 @@
 package tui
 
 import (
+	"bytes"
 	"encoding/json"
-	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 
 	"charm.land/bubbles/v2/key"
@@ -16,6 +18,7 @@ import (
 type ApprovalRequest struct {
 	Tool, TurnID, ArgumentsJSON string
 	AllowSession                bool
+	SuggestedPattern            string
 	Generation                  uint64
 }
 
@@ -27,6 +30,8 @@ const (
 	ApprovalAllowOnce ApprovalDecision = iota
 	// ApprovalAllowSession approves eligible invocations for the session.
 	ApprovalAllowSession
+	// ApprovalAllowWorkspace persists an allow rule for the workspace.
+	ApprovalAllowWorkspace
 	// ApprovalDeny rejects the pending tool invocation.
 	ApprovalDeny
 )
@@ -35,15 +40,18 @@ const (
 type ApprovalChoice struct {
 	Decision            ApprovalDecision
 	EditedArgumentsJSON string
+	CommandPattern      string
+	SaveLocalRule       bool
 }
 
 // ApprovalModal owns the terminal editor and presentation state for approvals.
 type ApprovalModal struct {
-	editing bool
-	Editor  textarea.Model
-	err     string
-	width   int
-	height  int
+	editing  bool
+	selected int
+	Editor   textarea.Model
+	err      string
+	width    int
+	height   int
 }
 
 // NewApprovalModal creates the JSON argument editor for a pending request.
@@ -54,7 +62,7 @@ func NewApprovalModal(argumentsJSON string, width, height int) *ApprovalModal {
 	editor.SetWidth(approvalEditorWidth(width))
 	editor.SetHeight(max(1, min(8, height/8)))
 	editor.Prompt = ""
-	editor.KeyMap.InsertNewline = key.NewBinding(key.WithKeys("shift+enter"), key.WithHelp("shift+enter", "new line"))
+	editor.KeyMap.InsertNewline = key.NewBinding(key.WithKeys("shift+enter", "alt+enter", "ctrl+j"), key.WithHelp("shift+enter/alt+enter/ctrl+j", "new line"))
 	return &ApprovalModal{Editor: editor, width: width, height: height}
 }
 
@@ -107,29 +115,99 @@ func (m *ApprovalModal) HandleKey(msg tea.KeyPressMsg, request ApprovalRequest) 
 			return nil, false, cmd
 		}
 	}
-	if !m.canDecide(request) {
+	if !m.editSurfaceVisible() {
+		switch msg.String() {
+		case "3", "n", "d":
+			return &ApprovalChoice{Decision: ApprovalDeny}, true, nil
+		}
 		return nil, false, nil
 	}
-	switch strings.ToLower(msg.String()) {
-	case "1", "y", "a":
-		return &ApprovalChoice{Decision: ApprovalAllowOnce}, true, nil
-	case "2":
-		if request.AllowSession {
-			return &ApprovalChoice{Decision: ApprovalAllowSession}, true, nil
-		}
-	case "3", "n", "d":
+	choices := approvalChoices(request)
+	if msg.String() == "up" || msg.String() == "k" {
+		m.selected = (m.selected + len(choices) - 1) % len(choices)
+		return nil, false, nil
+	}
+	if msg.String() == "down" || msg.String() == "j" {
+		m.selected = (m.selected + 1) % len(choices)
+		return nil, false, nil
+	}
+	if msg.String() == "esc" {
 		return &ApprovalChoice{Decision: ApprovalDeny}, true, nil
-	case "4":
-		m.editing = true
-		cmd := m.Editor.Focus()
-		m.err = ""
-		return nil, false, cmd
+	}
+	key := strings.ToLower(msg.String())
+	for i, choice := range choices {
+		selected := key == "enter" && i == m.selected
+		if !selected && !slices.Contains(strings.Fields(choice.keys), key) {
+			continue
+		}
+		if choice.edit {
+			m.editing = true
+			m.err = ""
+			return nil, false, m.Editor.Focus()
+		}
+		return &ApprovalChoice{
+			Decision:       choice.decision,
+			CommandPattern: choice.commandPattern,
+			SaveLocalRule:  choice.saveLocalRule,
+		}, true, nil
 	}
 	return nil, false, nil
 }
 
+type approvalOption struct {
+	keys, label, detail string
+	decision            ApprovalDecision
+	edit                bool
+	commandPattern      string
+	saveLocalRule       bool
+}
+
+func approvalChoices(request ApprovalRequest) []approvalOption {
+	choices := []approvalOption{{keys: "1 y a", label: "Allow once", detail: "Approve only this request", decision: ApprovalAllowOnce}}
+	if request.AllowSession {
+		if request.Tool == "bash" && strings.TrimSpace(request.SuggestedPattern) != "" {
+			pat := strings.TrimSpace(request.SuggestedPattern)
+			choices = append(choices, approvalOption{
+				keys:           "2",
+				label:          "Allow '" + pat + "' for session",
+				detail:         "Matching commands this session",
+				decision:       ApprovalAllowSession,
+				commandPattern: pat,
+			})
+		} else {
+			scope := "This read tool on any path this session"
+			if request.Tool == "bash" {
+				scope = "Same command this session"
+			}
+			choices = append(choices, approvalOption{keys: "2", label: "Allow for session", detail: scope, decision: ApprovalAllowSession})
+		}
+	}
+	choices = append(choices,
+		approvalOption{keys: "3 n d", label: "Deny", detail: "Skip this request", decision: ApprovalDeny},
+		approvalOption{keys: "4", label: "Edit arguments", detail: "Inspect or change the request before approving", edit: true},
+	)
+	if request.AllowSession && request.Tool == "bash" && strings.TrimSpace(request.SuggestedPattern) != "" {
+		pat := strings.TrimSpace(request.SuggestedPattern)
+		choices = append(choices, approvalOption{
+			keys:           "5",
+			label:          "Always allow '" + pat + "'",
+			detail:         "Save rule to .buddy/permissions.local.json",
+			decision:       ApprovalAllowWorkspace,
+			commandPattern: pat,
+			saveLocalRule:  true,
+		})
+	}
+	return choices
+}
+
 // ActionRow renders all approval actions when they fit, or a resize hint.
 func (m *ApprovalModal) ActionRow(request ApprovalRequest, width int) string {
+	if m.editing {
+		return ansi.Truncate("Enter allow once · Esc back", width, "…")
+	}
+	if !m.editSurfaceVisible() {
+		return resizeActions(width)
+	}
 	full := fullApprovalActions(request)
 	if lipgloss.Width(full) <= width {
 		return full
@@ -141,7 +219,7 @@ func (m *ApprovalModal) ActionRow(request ApprovalRequest, width int) string {
 	if width <= 0 {
 		return ""
 	}
-	return lipgloss.NewStyle().Foreground(lipgloss.Color("#D6A23D")).Render(ansi.Truncate("Resize terminal to decide", width, "…"))
+	return lipgloss.NewStyle().Foreground(pairColor(currentTheme().ToolRunning)).Render(ansi.Truncate("Resize terminal to decide", width, "…"))
 }
 
 // View renders the approval card within the given terminal rectangle.
@@ -150,49 +228,148 @@ func (m *ApprovalModal) View(request ApprovalRequest, width, height int) string 
 	if m.editing && (width < 20 || height < 6) {
 		return ansi.Truncate("Resize to edit · Esc cancels", width, "…")
 	}
-	if height == 1 {
-		return m.ActionRow(request, width)
+	if width < 20 || height < 6 {
+		if height == 1 {
+			return resizeActions(width)
+		}
+		return ansi.Truncate(approvalPreview(request), width, "…") + "\n" + resizeActions(width)
 	}
-	if width < 20 || height == 2 {
-		return strings.Join([]string{ansi.Truncate(request.Tool, width, "…"), m.ActionRow(request, width)}, "\n")
+	t := currentTheme()
+	panel := lipgloss.NewStyle().Foreground(pairColor(t.Text)).Width(width)
+	title := "Allow " + safeLine(request.Tool) + "?"
+	if request.Tool == "bash" {
+		title = "Would you like to run this command?"
 	}
-	box := lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("#D6A23D")).Padding(0, 1)
-	boxWidth := max(1, min(72, width-4))
-	box = box.Width(boxWidth)
-	var content strings.Builder
-	content.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#D6A23D")).Render("Tool approval required") + "\n")
-	content.WriteString(ansi.Truncate(fmt.Sprintf("%s · %s", request.Tool, request.TurnID), boxWidth, "…") + "\n")
+	row := func(text string, style lipgloss.Style) string {
+		return style.Render(ansi.Truncate("  "+text, width, "…"))
+	}
 	if m.editing {
-		content.WriteString("Edit JSON · Enter approve · Shift+Enter newline · Esc back\n")
-		m.Editor.SetHeight(max(1, min(m.Editor.Height(), height-5)))
-		content.WriteString(m.Editor.View())
-	} else {
-		lines := strings.Split(request.ArgumentsJSON, "\n")
-		limit := 1
-		if width >= 80 && height >= 12 {
-			limit = 6
+		m.Editor.SetHeight(max(1, min(8, height-4)))
+		rows := []string{row("Edit arguments", panel.Bold(true)), panel.Render(m.Editor.View())}
+		if m.err != "" {
+			rows = append(rows, row(m.err, panel.Foreground(accentColor)))
 		}
-		if len(lines) > 0 && height >= 6 {
-			for _, line := range lines[:min(limit, len(lines))] {
-				content.WriteString(ansi.Truncate(line, boxWidth, "…") + "\n")
+		return strings.Join(append(rows, mutedStyle.Render(ansi.Truncate("  Enter allow once · Shift+Enter newline · Esc back", width, "…"))), "\n")
+	}
+	choices := approvalChoices(request)
+	extra := height - 2 - len(choices)
+	hint := extra > 0
+	if hint {
+		extra--
+	}
+	rows := []string{}
+	blank := panel.Render(" ")
+	if extra >= 3 {
+		rows = append(rows, blank)
+		extra--
+	}
+	rows = append(rows, row(title, panel.Bold(true)))
+	preview := approvalPreview(request)
+	if isDiffTool(request.Tool) {
+		if diff := synthesizeToolDiff(request.Tool, request.ArgumentsJSON); diff != "" && extra > 1 {
+			diffLines := strings.Split(diff, "\n")
+			maxLines := min(maxDiffPreviewLines, extra)
+			truncated := len(diffLines) > maxLines
+			if truncated && maxLines > 1 {
+				maxLines--
 			}
+			limit := min(len(diffLines), maxLines)
+			diffFile := approvalDiffFilename(request.ArgumentsJSON, diffLines)
+			rows = append(rows, row(preview, panel))
+			for _, line := range diffLines[:limit] {
+				clean := safeLine(line)
+				styled := "  " + styleDiffLineForFile(diffFile, clean, 0, max(1, width-2))
+				rows = append(rows, styled)
+				extra--
+			}
+			if truncated && extra > 0 {
+				rows = append(rows, mutedStyle.Render(ansi.Truncate("  … press 4 to inspect full diff", width, "…")))
+				extra--
+			}
+		} else if lipgloss.Width(preview) > width-2 && extra > 0 {
+			rows = append(rows, row(preview, panel), row("… press 4 to inspect", panel.Bold(true)))
+			extra--
+		} else {
+			rows = append(rows, panel.Render(ansi.Truncate("  "+preview, width, "… [4 inspect]")))
 		}
-		if len(lines) > limit {
-			content.WriteString(fmt.Sprintf("… %d more lines; press 4 to inspect or edit\n", len(lines)-limit))
+	} else if lipgloss.Width(preview) > width-2 && extra > 0 {
+		rows = append(rows, row(preview, panel), row("… press 4 to inspect", panel.Bold(true)))
+		extra--
+	} else {
+		rows = append(rows, panel.Render(ansi.Truncate("  "+preview, width, "… [4 inspect]")))
+	}
+	if extra > 0 {
+		rows = append(rows, blank)
+		extra--
+	}
+	for i, choice := range choices {
+		marker := "  "
+		style := panel
+		if i == m.selected {
+			marker = "› "
+			style = selectedOptionStyle.Width(width).Bold(true)
 		}
-		content.WriteString(m.ActionRow(request, boxWidth) + "\n")
+		label := choice.label
+		detail := choice.detail
+		if width < 24+lipgloss.Width(detail) {
+			switch choice.decision {
+			case ApprovalAllowWorkspace:
+				label = "Always allow"
+			case ApprovalAllowSession:
+				label = "Any path (sess)"
+				if request.Tool == "bash" {
+					label = "Same cmd (sess)"
+				}
+				if width >= 5+lipgloss.Width(detail) {
+					label = detail
+				}
+			}
+			detail = ""
+		}
+		line := marker + choice.keys[:1] + ". " + label
+		if detail != "" {
+			pad := max(2, 24-lipgloss.Width(line))
+			line += strings.Repeat(" ", pad)
+			if i != m.selected {
+				detail = chatStyle.Foreground(pairColor(t.Muted)).Render(detail)
+			}
+			line += detail
+		}
+		rows = append(rows, style.Render(ansi.Truncate(line, width, "…")))
 	}
-	if m.err != "" {
-		content.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("#D35F5F")).Render(ansi.Truncate(m.err, boxWidth, "…")) + "\n")
+	if extra > 0 {
+		rows = append(rows, blank)
 	}
-	lines := strings.Split(box.Render(strings.TrimRight(content.String(), "\n")), "\n")
-	for i := range lines {
-		lines[i] = ansi.Truncate(lines[i], width, "…")
+	if hint {
+		rows = append(rows, mutedStyle.Render(ansi.Truncate("  Enter select · Esc deny", width, "…")))
 	}
-	if len(lines) > height {
-		lines = lines[len(lines)-height:]
+	return strings.Join(rows, "\n")
+}
+
+func resizeActions(width int) string {
+	return ansi.Truncate("3 Deny · Resize to inspect", width, "…")
+}
+
+func safeLine(value string) string {
+	if strings.IndexFunc(value, func(r rune) bool { return !strconv.IsPrint(r) }) >= 0 {
+		return strconv.Quote(value)
 	}
-	return strings.Join(lines, "\n")
+	return value
+}
+
+func approvalPreview(request ApprovalRequest) string {
+	raw := []byte(request.ArgumentsJSON)
+	var args map[string]any
+	if request.Tool == "bash" && json.Unmarshal(raw, &args) == nil && len(args) == 1 {
+		if command, ok := args["command"].(string); ok && command != "" {
+			return "$ " + safeLine(command)
+		}
+	}
+	var compact bytes.Buffer
+	if json.Compact(&compact, raw) == nil {
+		return safeLine(compact.String())
+	}
+	return safeLine(request.ArgumentsJSON)
 }
 
 func (m *ApprovalModal) editSurfaceVisible() bool {
@@ -200,8 +377,8 @@ func (m *ApprovalModal) editSurfaceVisible() bool {
 	return m.width >= 20 && modalHeight >= 6
 }
 
-func (m *ApprovalModal) canDecide(request ApprovalRequest) bool {
-	return m.width >= lipgloss.Width(compactApprovalActions(request))
+func hasWorkspaceApprovalOption(request ApprovalRequest) bool {
+	return request.AllowSession && request.Tool == "bash" && strings.TrimSpace(request.SuggestedPattern) != ""
 }
 
 func fullApprovalActions(request ApprovalRequest) string {
@@ -210,6 +387,9 @@ func fullApprovalActions(request ApprovalRequest) string {
 		actions = append(actions, "2 Allow session")
 	}
 	actions = append(actions, "3 Deny", "4 Edit")
+	if hasWorkspaceApprovalOption(request) {
+		actions = append(actions, "5 Always allow")
+	}
 	return strings.Join(actions, "  ")
 }
 
@@ -219,7 +399,28 @@ func compactApprovalActions(request ApprovalRequest) string {
 		actions = append(actions, "2")
 	}
 	actions = append(actions, "3", "4")
+	if hasWorkspaceApprovalOption(request) {
+		actions = append(actions, "5")
+	}
 	return strings.Join(actions, " ")
 }
 
 func approvalEditorWidth(width int) int { return max(1, min(68, width-8)) }
+
+func approvalDiffFilename(argumentsJSON string, diffLines []string) string {
+	var args map[string]any
+	if json.Unmarshal([]byte(argumentsJSON), &args) == nil && args != nil {
+		if path := firstStringArg(args, "path", "file_path", "file"); path != "" {
+			return path
+		}
+	}
+	for _, line := range diffLines {
+		if strings.HasPrefix(line, "+++ b/") {
+			return strings.TrimPrefix(line, "+++ b/")
+		}
+		if strings.HasPrefix(line, "--- a/") {
+			return strings.TrimPrefix(line, "--- a/")
+		}
+	}
+	return ""
+}

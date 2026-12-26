@@ -117,7 +117,7 @@ func TestConversationWorkerBashApprovalParsesAndCachesExactCommand(t *testing.T)
 	defer cancel()
 	for _, raw := range []json.RawMessage{
 		json.RawMessage(`{"command":"git status","Command":"touch /tmp/unapproved"}`),
-		json.RawMessage(`{"command":"git status","command":"touch /tmp/unapproved"}`),
+		json.RawMessage(`{"command":"git status","command":42}`),
 	} {
 		if _, _, err := worker.interceptTool(worker.currentTurnCtx, "bash", raw); err == nil {
 			t.Fatalf("ambiguous bash args %s were approved", raw)
@@ -127,8 +127,9 @@ func TestConversationWorkerBashApprovalParsesAndCachesExactCommand(t *testing.T)
 		t.Fatalf("ambiguous args reached approval/cache: messages=%d cache=%v", len(controller.messages), worker.sessionBashAllow)
 	}
 
+	// The parser uses the final exact key. Approval, cache and execution must agree.
 	command := "git status"
-	raw := json.RawMessage(`{"command":"git status"}`)
+	raw := json.RawMessage(`{"command":"echo discarded","command":"git status","description":"inspect"}`)
 	type result struct {
 		allowed bool
 		args    json.RawMessage
@@ -676,6 +677,27 @@ func TestConversationRestoreBlocksUnsafeEndpointWithoutForwardingCredentials(t *
 	}
 	if params.BaseURL != "blocked://invalid" || params.APIKey != nil || strings.Contains(profile.BaseURL, "example.com") {
 		t.Fatalf("unsafe endpoint could fall back to a live provider: params=%+v profile=%+v", params, profile)
+	}
+}
+
+func TestConversationRestorePreservesStepBudget(t *testing.T) {
+	for _, maxSteps := range []int{0, 7} {
+		t.Run(fmt.Sprintf("max_steps_%d", maxSteps), func(t *testing.T) {
+			record := &persistence.SessionRecord{ID: "step-budget", Task: "prompt", Model: "test-model", MaxSteps: maxSteps}
+			profile := &persistence.ConversationProviderProfile{
+				BaseURL: "https://provider.example/v1", APIType: "chat", Model: "test-model", MaxSteps: maxSteps,
+				CredentialSource: persistence.ConversationCredentialDaemonDefault,
+			}
+			params, restoredProfile, blocked := conversationRestoreParams("/workspace", "", record, profile, protocol.ConversationResumeParams{
+				WorkspaceDir: "/workspace", Model: profile.Model, BaseURL: profile.BaseURL, APIType: profile.APIType,
+			})
+			if blocked != "" {
+				t.Fatalf("restore blocked: %s", blocked)
+			}
+			if !params.MaxStepsSet || params.MaxSteps != maxSteps || restoredProfile.MaxSteps != maxSteps {
+				t.Fatalf("step budget changed during restore: params=%d profile=%d want=%d", params.MaxSteps, restoredProfile.MaxSteps, maxSteps)
+			}
+		})
 	}
 }
 
