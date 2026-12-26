@@ -27,6 +27,7 @@ type Composer struct {
 	Commands SlashCommandRegistry
 
 	AttachedImages []string
+	imagePreviews  map[string]imagePreview
 	KillRing       string
 
 	ReverseSearchActive bool
@@ -127,13 +128,33 @@ func (c *Composer) SetSymbols(symbols []string) {
 	c.symbols = append([]string(nil), symbols...)
 }
 
+type imagePreview struct {
+	mimeType   string
+	base64Data string
+}
+
 // AddImage attaches an image path chip to the composer draft.
 func (c *Composer) AddImage(path string) {
-	path = strings.TrimSpace(path)
-	if path == "" {
+	c.AddImageWithPreview(path, "", "")
+}
+
+// AddImageWithPreview attaches an image chip along with optional base64 preview
+// data rendered inline on Kitty/iTerm2/WezTerm terminals.
+func (c *Composer) AddImageWithPreview(label, mimeType, base64Data string) {
+	label = strings.TrimSpace(label)
+	if label == "" {
 		return
 	}
-	c.AttachedImages = append(c.AttachedImages, path)
+	c.AttachedImages = append(c.AttachedImages, label)
+	if strings.TrimSpace(base64Data) != "" {
+		if c.imagePreviews == nil {
+			c.imagePreviews = make(map[string]imagePreview)
+		}
+		c.imagePreviews[label] = imagePreview{
+			mimeType:   strings.TrimSpace(mimeType),
+			base64Data: base64Data,
+		}
+	}
 }
 
 // RemoveImage removes the attached image chip at index.
@@ -141,26 +162,41 @@ func (c *Composer) RemoveImage(index int) {
 	if index < 0 || index >= len(c.AttachedImages) {
 		return
 	}
+	label := c.AttachedImages[index]
 	c.AttachedImages = append(c.AttachedImages[:index], c.AttachedImages[index+1:]...)
+	if c.imagePreviews != nil {
+		delete(c.imagePreviews, label)
+	}
 }
 
 // ClearImages removes all attached image chips.
 func (c *Composer) ClearImages() {
 	c.AttachedImages = nil
+	c.imagePreviews = nil
 }
 
-// ImageChipsView renders subtle attachment pills for AttachedImages.
+// ImageChipsView renders subtle attachment pills for AttachedImages, emitting
+// an inline thumbnail sequence alongside the chip when the terminal supports it.
 func (c *Composer) ImageChipsView() string {
 	if len(c.AttachedImages) == 0 {
 		return ""
 	}
+	proto := DetectGraphicsProtocol()
 	pills := make([]string, 0, len(c.AttachedImages))
 	for _, img := range c.AttachedImages {
 		name := filepath.Base(img)
 		if name == "" || name == "." || name == "/" {
 			name = img
 		}
-		pills = append(pills, mutedStyle.Render("[img: "+cleanText(name)+"]"))
+		chip := mutedStyle.Render("[img: " + cleanText(name) + "]")
+		if proto != GraphicsNone && c.imagePreviews != nil {
+			if preview, ok := c.imagePreviews[img]; ok {
+				if seq := FormatInlineImage(preview.mimeType, preview.base64Data, 20); seq != "" {
+					chip = seq + " " + chip
+				}
+			}
+		}
+		pills = append(pills, chip)
 	}
 	return strings.Join(pills, " ")
 }

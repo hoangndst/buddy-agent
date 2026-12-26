@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
+	"github.com/hoangndst/buddy-agent/internal/gateway"
 )
 
 type fakeBackend struct {
@@ -229,5 +231,131 @@ func TestServeHandlerAuthAndEndpoints(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected 413 for oversized body, got %d", resp.StatusCode)
+	}
+}
+
+func TestServeGatewayWebhooks(t *testing.T) {
+	home := t.TempDir()
+	pairingPath := filepath.Join(home, ".buddy", "gateway-pairing.json")
+
+	// Mock Telegram sendMessage API.
+	var mu sync.Mutex
+	var sentTexts []string
+	tgAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Text string `json:"text"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		sentTexts = append(sentTexts, body.Text)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer tgAPI.Close()
+
+	store, err := gateway.NewPairingStore(pairingPath)
+	if err != nil {
+		t.Fatalf("NewPairingStore: %v", err)
+	}
+	backend := &fakeBackend{
+		events: []SSEEvent{
+			{ID: 1, Event: "text_delta", Data: map[string]string{"delta": "all set"}},
+			{ID: 2, Event: "finished", Data: map[string]string{"status": "done"}},
+		},
+	}
+	tgAdapter := gateway.NewTelegramAdapter("bot-tok",
+		gateway.WithTelegramSecretToken("tg-secret"),
+		gateway.WithTelegramAPIBase(tgAPI.URL),
+	)
+	router := gateway.NewRouter(store, NewGatewayPromptRunner(backend), tgAdapter)
+	ts := httptest.NewServer(NewHandlerWithGateway(backend, "api-token", router))
+	defer ts.Close()
+
+	update := `{"update_id":1,"message":{"message_id":10,"from":{"id":42},"chat":{"id":99},"text":"hello buddy"}}`
+
+	// Invalid secret rejected with 401.
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/webhooks/telegram", strings.NewReader(update))
+	req.Header.Set("X-Telegram-Bot-Api-Secret-Token", "wrong")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("bad secret webhook: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for bad secret, got %d", resp.StatusCode)
+	}
+
+	// Unpaired sender gets pairing prompt reply.
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/webhooks/telegram", strings.NewReader(update))
+	req.Header.Set("X-Telegram-Bot-Api-Secret-Token", "tg-secret")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("unpaired webhook: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for unpaired webhook, got %d", resp.StatusCode)
+	}
+	pending := store.ListPending()
+	if len(pending) != 1 {
+		t.Fatalf("expected 1 pending pairing, got %d", len(pending))
+	}
+
+	// Approve sender and send two messages (StartConversation then SubmitMessageStream).
+	if _, err := store.ApproveCode(pending[0].Code); err != nil {
+		t.Fatalf("ApproveCode: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		req, _ = http.NewRequest(http.MethodPost, ts.URL+"/webhooks/telegram", strings.NewReader(update))
+		req.Header.Set("X-Telegram-Bot-Api-Secret-Token", "tg-secret")
+		resp, err = http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("approved webhook %d: %v", i, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 for approved webhook %d, got %d", i, resp.StatusCode)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sentTexts) != 3 {
+		t.Fatalf("expected 3 replies (pairing, start, submit), got %d: %v", len(sentTexts), sentTexts)
+	}
+	if !strings.Contains(sentTexts[0], "Pairing required") {
+		t.Fatalf("expected pairing reply, got %q", sentTexts[0])
+	}
+	if !strings.Contains(sentTexts[1], "conv-new") {
+		t.Fatalf("expected started conversation reply, got %q", sentTexts[1])
+	}
+	if sentTexts[2] != "all set" {
+		t.Fatalf("expected streamed reply 'all set', got %q", sentTexts[2])
+	}
+
+	// Unconfigured platform returns 404.
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/webhooks/discord", strings.NewReader(`{}`))
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("discord webhook: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for unconfigured discord webhook, got %d", resp.StatusCode)
+	}
+}
+
+func TestNewGatewayRouterFromEnvEmpty(t *testing.T) {
+	t.Setenv("BUDDY_TELEGRAM_BOT_TOKEN", "")
+	t.Setenv("BUDDY_DISCORD_BOT_TOKEN", "")
+	t.Setenv("BUDDY_SLACK_BOT_TOKEN", "")
+	t.Setenv("BUDDY_SLACK_SIGNING_SECRET", "")
+
+	router, err := NewGatewayRouterFromEnv(&fakeBackend{}, filepath.Join(t.TempDir(), "pairing.json"))
+	if err != nil {
+		t.Fatalf("NewGatewayRouterFromEnv: %v", err)
+	}
+	if router != nil {
+		t.Fatal("expected nil router when no gateway env vars are set")
 	}
 }

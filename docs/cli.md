@@ -244,11 +244,20 @@ Run an OAuth2 PKCE S256 loopback login flow (with RFC 8414 / OpenID metadata dis
 buddy mcp login <server>
 ```
 
+### `buddy gateway`
+Manage messaging gateway sender pairings stored in `~/.buddy/gateway-pairing.json`:
+```bash
+buddy gateway pair <code>
+buddy gateway list
+buddy gateway revoke <platform> <sender_id>
+```
+
 ### `buddy serve`
 Start the HTTP/REST/SSE server gateway (default loopback `127.0.0.1:7337` with auto-generated bearer token unless configured):
 ```bash
 buddy serve --addr 127.0.0.1:7337
 ```
+When platform credentials are set in the environment (`BUDDY_TELEGRAM_BOT_TOKEN` with optional `BUDDY_TELEGRAM_SECRET_TOKEN`, `BUDDY_DISCORD_BOT_TOKEN`, or `BUDDY_SLACK_BOT_TOKEN` + `BUDDY_SLACK_SIGNING_SECRET`), `buddy serve` mounts `/webhooks/telegram`, `/webhooks/discord`, and `/webhooks/slack` and routes verified messages from paired senders to conversations.
 
 ### Headless Multi-Turn & Auto-Commit Flags
 - `--input-format stream-json`: read NDJSON lines of `{"prompt":"..."}` from stdin for continuous multi-turn headless sessions.

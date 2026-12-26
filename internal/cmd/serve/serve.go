@@ -13,14 +13,18 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hoangndst/buddy-agent/internal/client"
 	"github.com/hoangndst/buddy-agent/internal/cmdutil"
 	"github.com/hoangndst/buddy-agent/internal/daemon"
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
+	"github.com/hoangndst/buddy-agent/internal/gateway"
 	"github.com/spf13/cobra"
 )
 
@@ -118,9 +122,22 @@ func NewServeCmd(f *cmdutil.Factory) *cobra.Command {
 				policy:  f.Policy,
 			}
 
+			home := ""
+			if f.UserHome != nil {
+				home, _ = f.UserHome()
+			}
+			if home == "" {
+				home, _ = os.UserHomeDir()
+			}
+			pairingPath := filepath.Join(home, ".buddy", "gateway-pairing.json")
+			gatewayRouter, err := NewGatewayRouterFromEnv(backend, pairingPath)
+			if err != nil {
+				return fmt.Errorf("configure messaging gateway: %w", err)
+			}
+
 			srv := &http.Server{
 				Addr:              addr,
-				Handler:           NewHandler(backend, resolvedToken),
+				Handler:           NewHandlerWithGateway(backend, resolvedToken, gatewayRouter),
 				ReadHeaderTimeout: DefaultReadHeaderTimeout,
 			}
 
@@ -207,9 +224,107 @@ func RunServer(ctx context.Context, srv *http.Server) error {
 	}
 }
 
+// NewGatewayRouterFromEnv builds a gateway.Router when any platform webhook
+// environment credentials are configured. It returns (nil, nil) if none are set.
+func NewGatewayRouterFromEnv(backend ServeBackend, pairingPath string) (*gateway.Router, error) {
+	var adapters []gateway.Adapter
+
+	if tok := strings.TrimSpace(os.Getenv("BUDDY_TELEGRAM_BOT_TOKEN")); tok != "" {
+		var opts []gateway.TelegramOption
+		if secret := strings.TrimSpace(os.Getenv("BUDDY_TELEGRAM_SECRET_TOKEN")); secret != "" {
+			opts = append(opts, gateway.WithTelegramSecretToken(secret))
+		}
+		adapters = append(adapters, gateway.NewTelegramAdapter(tok, opts...))
+	}
+	if tok := strings.TrimSpace(os.Getenv("BUDDY_DISCORD_BOT_TOKEN")); tok != "" {
+		adapters = append(adapters, gateway.NewDiscordAdapter(tok))
+	}
+	if tok := strings.TrimSpace(os.Getenv("BUDDY_SLACK_BOT_TOKEN")); tok != "" {
+		if secret := strings.TrimSpace(os.Getenv("BUDDY_SLACK_SIGNING_SECRET")); secret != "" {
+			adapters = append(adapters, gateway.NewSlackAdapter(tok, secret))
+		}
+	}
+
+	if len(adapters) == 0 {
+		return nil, nil
+	}
+	store, err := gateway.NewPairingStore(pairingPath)
+	if err != nil {
+		return nil, err
+	}
+	return gateway.NewRouter(store, NewGatewayPromptRunner(backend), adapters...), nil
+}
+
+// NewGatewayPromptRunner adapts ServeBackend into a gateway.PromptRunner that
+// starts a conversation per platform/channel and submits subsequent messages to it.
+func NewGatewayPromptRunner(backend ServeBackend) gateway.PromptRunner {
+	var mu sync.Mutex
+	channelConvs := make(map[string]string)
+
+	return func(ctx context.Context, msg gateway.InboundMessage) (string, error) {
+		if backend == nil {
+			return "", errors.New("serve backend unavailable")
+		}
+		key := msg.Platform + ":" + msg.ChannelID
+		mu.Lock()
+		convID := channelConvs[key]
+		mu.Unlock()
+
+		if convID == "" {
+			item, err := backend.StartConversation(ctx, CreateConversationRequest{Prompt: msg.Text})
+			if err != nil {
+				return "", err
+			}
+			mu.Lock()
+			channelConvs[key] = item.ID
+			mu.Unlock()
+			return fmt.Sprintf("Started conversation %s.", item.ID), nil
+		}
+
+		var reply strings.Builder
+		err := backend.SubmitMessageStream(ctx, convID, SubmitMessageRequest{Prompt: msg.Text}, func(ev SSEEvent) error {
+			switch ev.Event {
+			case "text_delta":
+				if m, ok := ev.Data.(map[string]string); ok {
+					reply.WriteString(m["delta"])
+				} else if m, ok := ev.Data.(map[string]any); ok {
+					if d, ok := m["delta"].(string); ok {
+						reply.WriteString(d)
+					}
+				}
+			case "text_complete":
+				if m, ok := ev.Data.(map[string]string); ok && m["text"] != "" {
+					reply.Reset()
+					reply.WriteString(m["text"])
+				} else if m, ok := ev.Data.(map[string]any); ok {
+					if t, ok := m["text"].(string); ok && t != "" {
+						reply.Reset()
+						reply.WriteString(t)
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return "", err
+		}
+		if text := strings.TrimSpace(reply.String()); text != "" {
+			return text, nil
+		}
+		return fmt.Sprintf("Submitted message to conversation %s.", convID), nil
+	}
+}
+
 // NewHandler constructs the HTTP handler for `buddy serve`.
 // All /v1/* routes enforce constant-time Bearer token authentication.
 func NewHandler(backend ServeBackend, token string) http.Handler {
+	return NewHandlerWithGateway(backend, token, nil)
+}
+
+// NewHandlerWithGateway constructs the HTTP handler for `buddy serve` and, when
+// gatewayRouter is non-nil, mounts /webhooks/telegram, /webhooks/discord, and
+// /webhooks/slack for verified inbound messaging webhooks.
+func NewHandlerWithGateway(backend ServeBackend, token string, gatewayRouter *gateway.Router) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
@@ -340,6 +455,12 @@ func NewHandler(backend ServeBackend, token string) http.Handler {
 		}
 		writeJSON(w, http.StatusOK, status)
 	}))
+
+	if gatewayRouter != nil {
+		mux.Handle("/webhooks/telegram", gatewayRouter.WebhookHandler("telegram"))
+		mux.Handle("/webhooks/discord", gatewayRouter.WebhookHandler("discord"))
+		mux.Handle("/webhooks/slack", gatewayRouter.WebhookHandler("slack"))
+	}
 
 	return mux
 }

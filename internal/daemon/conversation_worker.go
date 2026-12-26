@@ -162,6 +162,9 @@ type ConversationWorker struct {
 	outputStore         *outputStore
 	checkpointMgr       *checkpoint.Manager
 	todoStore           *tools.TodoStore
+	cacheKeepaliveStop  func()
+	cacheKeepalivePing  func(context.Context) error
+	cacheKeepaliveEvery time.Duration
 	doneOnce            sync.Once
 }
 
@@ -214,12 +217,48 @@ func NewConversationWorker(parent context.Context, id string, engine *agent.Engi
 	}
 	w.attachTodoTool(engine)
 	w.attachAskUserTool(engine)
+	w.startCacheKeepalive(engine)
 	engine.SetConversationCommitHook(w.commitWithEvents)
 	engine.SetConversationBoundaryHook(w.beforeModelRequest)
 	engine.SetToolInterceptor(w.interceptTool)
 	runtime.SetApplySubmissionHook(w.applySubmission)
 	runtime.SetTurnOutcomeHook(w.finishTurn)
 	return w, nil
+}
+
+func (w *ConversationWorker) startCacheKeepalive(engine *agent.Engine) {
+	w.stopCacheKeepalive()
+	if engine == nil {
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(os.Getenv("BUDDY_CACHE_KEEPALIVE")), "true") {
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(engine.ProviderAPIType()), "anthropic") {
+		return
+	}
+	interval := w.cacheKeepaliveEvery
+	if interval <= 0 {
+		interval = provider.DefaultCacheKeepaliveInterval
+	}
+	pingFn := w.cacheKeepalivePing
+	if pingFn == nil {
+		pingFn = func(context.Context) error { return nil }
+	}
+	stop := provider.StartCacheKeepalive(w.ctx, interval, pingFn)
+	w.mu.Lock()
+	w.cacheKeepaliveStop = stop
+	w.mu.Unlock()
+}
+
+func (w *ConversationWorker) stopCacheKeepalive() {
+	w.mu.Lock()
+	stop := w.cacheKeepaliveStop
+	w.cacheKeepaliveStop = nil
+	w.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
 }
 
 func (w *ConversationWorker) attachTodoTool(engine *agent.Engine) {
@@ -379,6 +418,7 @@ func (w *ConversationWorker) run() {
 		w.currentCancel = nil
 		w.mu.Unlock()
 		w.cleanupOnce.Do(func() {
+			w.stopCacheKeepalive()
 			w.outputStore.clear()
 			if w.cleanup != nil {
 				w.cleanup()
@@ -660,6 +700,7 @@ func (w *ConversationWorker) ReplaceBlockedExecution(engine *agent.Engine, runti
 	runtime.SetApplySubmissionHook(w.applySubmission)
 	runtime.SetTurnOutcomeHook(w.finishTurn)
 	w.mu.Unlock()
+	w.startCacheKeepalive(engine)
 	if previousCleanup != nil {
 		previousCleanup()
 	}
@@ -1684,6 +1725,7 @@ func (w *ConversationWorker) Evict() {
 	for _, c := range connections {
 		_ = c.Send(msg)
 	}
+	w.stopCacheKeepalive()
 	w.Stop()
 }
 

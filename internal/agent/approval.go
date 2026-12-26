@@ -336,11 +336,12 @@ func (e *Engine) authorize(next ToolInterceptor) ToolInterceptor {
 			if !tool.MatchesPolicy(p) {
 				return false, nil, &ToolDeniedError{Reason: "shell policy mismatch"}
 			}
-		case *tools.WriteFileTool, *tools.EditFileTool, *tools.ApplyPatchTool:
+		case *tools.WriteFileTool, *tools.EditFileTool, *tools.ApplyPatchTool, *tools.NotebookEditTool:
 			if p.Sandbox == "read-only" {
 				return false, nil, &ToolDeniedError{Reason: "read-only workspace"}
 			}
-		case *tools.TodoWriteTool, *tools.BashOutputTool, *tools.BashKillTool:
+		case *tools.TodoWriteTool, *tools.BashOutputTool, *tools.BashKillTool,
+			*tools.PTYStartTool, *tools.PTYWriteTool, *tools.PTYReadTool, *tools.PTYKillTool:
 			if p.Sandbox == "read-only" {
 				return false, nil, &ToolDeniedError{Reason: "read-only workspace"}
 			}
@@ -370,7 +371,7 @@ func (e *Engine) authorize(next ToolInterceptor) ToolInterceptor {
 		}
 		if e.AcceptEdits() && !e.PlanMode() && p.Sandbox != "read-only" {
 			switch name {
-			case "edit_file", "write_file", "apply_patch":
+			case "edit_file", "write_file", "apply_patch", "notebook_edit":
 				return true, nil, nil
 			}
 		}

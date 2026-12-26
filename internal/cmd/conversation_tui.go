@@ -951,7 +951,7 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			label = "clipboard.png"
 		}
 		m.pastedImages = append(m.pastedImages, msg.image)
-		m.ui.Composer.AddImage(label)
+		m.ui.Composer.AddImageWithPreview(label, msg.image.MIMEType, msg.image.Base64Data)
 		m.noticeText = "Attached image from clipboard: " + label
 		return m, nil
 	case askUserRequestMsg:
@@ -1767,8 +1767,12 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.state = "idle"
 			if len(msg.pastedImages) > 0 {
 				m.pastedImages = append(msg.pastedImages, m.pastedImages...)
-				for _, name := range msg.pastedNames {
-					m.ui.Composer.AddImage(name)
+				for i, name := range msg.pastedNames {
+					if i < len(msg.pastedImages) {
+						m.ui.Composer.AddImageWithPreview(name, msg.pastedImages[i].MIMEType, msg.pastedImages[i].Base64Data)
+					} else {
+						m.ui.Composer.AddImage(name)
+					}
 				}
 			}
 			if msg.pendingStart {
