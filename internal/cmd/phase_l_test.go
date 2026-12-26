@@ -4,6 +4,7 @@ import (
 	"errors"
 	"testing"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/hoangndst/buddy-agent/internal/agent"
 	"github.com/hoangndst/buddy-agent/internal/cmdutil"
 	"github.com/hoangndst/buddy-agent/internal/daemon/protocol"
@@ -79,7 +80,19 @@ func TestPhaseL_SideChatOpenResolveAndFollowUp(t *testing.T) {
 	if followCmd == nil {
 		t.Fatal("expected follow-up RPC command")
 	}
-	m.Update(followCmd())
+	followMsg := followCmd()
+	if batch, ok := followMsg.(tea.BatchMsg); ok {
+		for _, sub := range batch {
+			if sub == nil {
+				continue
+			}
+			if sq, ok := sub().(conversationSideQuestionMsg); ok {
+				m.Update(sq)
+			}
+		}
+	} else {
+		m.Update(followMsg)
+	}
 	if got := m.ui.LatestSideChatAnswer(); got != "Follow-up answer." {
 		t.Fatalf("follow-up answer = %q, want %q", got, "Follow-up answer.")
 	}
@@ -123,9 +136,10 @@ func TestPhaseL_ToggleSidePanelAndPickers(t *testing.T) {
 	if m.ui.SidePanelOpen() {
 		t.Fatal("expected side panel closed by default")
 	}
-	_, _ = m.Update(tui.ActionMsg{Action: tui.Action{Kind: tui.ActionToggleSidePanel}})
+	m.ui.ToggleSidePanel()
+	_, _ = m.Update(tui.ActionMsg{Action: tui.Action{Kind: tui.ActionToggleSidePanel, Prompt: "open"}})
 	if !m.ui.SidePanelOpen() {
-		t.Fatal("expected ActionToggleSidePanel to open side panel")
+		t.Fatal("expected ActionToggleSidePanel(open) to keep side panel open")
 	}
 
 	// /config picker opens.

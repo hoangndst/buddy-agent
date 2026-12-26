@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -25,6 +26,7 @@ import (
 	hookscmd "github.com/hoangndst/buddy-agent/internal/cmd/hooks"
 	"github.com/hoangndst/buddy-agent/internal/cmd/importer"
 	mcpcmd "github.com/hoangndst/buddy-agent/internal/cmd/mcp"
+	servecmd "github.com/hoangndst/buddy-agent/internal/cmd/serve"
 	sessioncmd "github.com/hoangndst/buddy-agent/internal/cmd/session"
 	worktreecmd "github.com/hoangndst/buddy-agent/internal/cmd/worktree"
 	"github.com/hoangndst/buddy-agent/internal/cmdutil"
@@ -72,6 +74,8 @@ func NewRootCmd(source *cmdutil.Factory) *cobra.Command {
 	var continueConversation bool
 	var yolo bool
 	var outputFormat string
+	var inputFormat string
+	var autoCommit bool
 	var printPrompt string
 	var resumeSessionID string
 	var imagePaths []string
@@ -88,6 +92,9 @@ three-partition context memory compaction, and Model Context Protocol (MCP) inte
 			if err := validateOutputFormat(outputFormat); err != nil {
 				return err
 			}
+			if inputFormat != "" && inputFormat != outputFormatStreamJSON {
+				return fmt.Errorf("invalid --input-format %q: must be empty or %q", inputFormat, outputFormatStreamJSON)
+			}
 			if printPrompt != "" && len(args) > 0 {
 				return fmt.Errorf("--print cannot be combined with positional task arguments")
 			}
@@ -98,6 +105,20 @@ three-partition context memory compaction, and Model Context Protocol (MCP) inte
 				if err := applyWorktree(c.Context(), f, worktreeName, outputFormat); err != nil {
 					return err
 				}
+			}
+			if inputFormat == outputFormatStreamJSON {
+				if printPrompt != "" || len(args) > 0 {
+					return fmt.Errorf("--input-format stream-json cannot be combined with a task prompt or -p/--print")
+				}
+				in := f.IOStreams.In
+				if in == nil {
+					in = os.Stdin
+				}
+				err := RunHeadlessStream(c.Context(), f, in, outputFormat)
+				if err == nil && autoCommit {
+					return autoCommitWorkspace(c.Context(), f, "stream-json session")
+				}
+				return err
 			}
 			if printPrompt != "" {
 				if printPrompt == "-" {
@@ -111,20 +132,32 @@ three-partition context memory compaction, and Model Context Protocol (MCP) inte
 				if err != nil {
 					return err
 				}
+				var err2 error
 				if outputFormat == outputFormatJSON || outputFormat == outputFormatStreamJSON {
-					return runHeadlessTask(c.Context(), f, printPrompt, outputFormat, images, resumeSessionID)
+					err2 = runHeadlessTask(c.Context(), f, printPrompt, outputFormat, images, resumeSessionID)
+				} else {
+					err2 = runTaskWithImages(c.Context(), f, []string{printPrompt}, standalone, socketPath, images)
 				}
-				return runTaskWithImages(c.Context(), f, []string{printPrompt}, standalone, socketPath, images)
+				if err2 == nil && autoCommit {
+					return autoCommitWorkspace(c.Context(), f, printPrompt)
+				}
+				return err2
 			}
 			if len(args) > 0 {
 				images, err := loadImageAttachments(f, imagePaths)
 				if err != nil {
 					return err
 				}
+				var err2 error
 				if outputFormat == outputFormatJSON || outputFormat == outputFormatStreamJSON {
-					return runHeadlessTask(c.Context(), f, strings.Join(args, " "), outputFormat, images, resumeSessionID)
+					err2 = runHeadlessTask(c.Context(), f, strings.Join(args, " "), outputFormat, images, resumeSessionID)
+				} else {
+					err2 = runTaskWithImages(c.Context(), f, args, standalone, socketPath, images)
 				}
-				return runTaskWithImages(c.Context(), f, args, standalone, socketPath, images)
+				if err2 == nil && autoCommit {
+					return autoCommitWorkspace(c.Context(), f, strings.Join(args, " "))
+				}
+				return err2
 			}
 			if resumeSessionID != "" {
 				images, err := loadImageAttachments(f, imagePaths)
@@ -154,6 +187,8 @@ three-partition context memory compaction, and Model Context Protocol (MCP) inte
 	rootCmd.Flags().BoolVar(&continueConversation, "continue", false, "Continue the latest conversation in the current workspace")
 	rootCmd.PersistentFlags().BoolVar(&yolo, "yolo", false, "Run with full host access and no tool approval prompts")
 	rootCmd.PersistentFlags().StringVar(&outputFormat, "output-format", outputFormatText, "Output format for headless task execution (text, json, stream-json)")
+	rootCmd.Flags().StringVar(&inputFormat, "input-format", "", "Input format for multi-turn headless mode (stream-json)")
+	rootCmd.Flags().BoolVar(&autoCommit, "auto-commit", false, "Automatically create a git commit after a successful one-shot task with workspace changes")
 	rootCmd.Flags().StringVarP(&printPrompt, "print", "p", "", "Run a single prompt non-interactively and print the result (use - to read from stdin)")
 	rootCmd.Flags().StringVar(&resumeSessionID, "resume", "", "Resume a previous headless session by ID")
 	rootCmd.Flags().StringSliceVarP(&imagePaths, "image", "i", nil, "Attach image file(s) relative to workspace (png, jpg, webp, gif)")
@@ -203,8 +238,46 @@ three-partition context memory compaction, and Model Context Protocol (MCP) inte
 	rootCmd.AddCommand(worktreecmd.NewWorktreeCmd(f))
 	rootCmd.AddCommand(croncmd.NewCronCmd(f))
 	rootCmd.AddCommand(importer.NewImportCmd(f))
+	rootCmd.AddCommand(servecmd.NewServeCmd(f))
 
 	return rootCmd
+}
+
+func autoCommitWorkspace(ctx context.Context, f *cmdutil.Factory, task string) error {
+	workspace := "."
+	if f.WorkDir != nil {
+		if wd, err := f.WorkDir(); err == nil && wd != "" {
+			workspace = wd
+		}
+	}
+	if _, err := exec.CommandContext(ctx, "git", "-C", workspace, "rev-parse", "--is-inside-work-tree").Output(); err != nil {
+		return nil
+	}
+	statusOut, err := exec.CommandContext(ctx, "git", "-C", workspace, "status", "--porcelain", "--untracked-files=no").Output()
+	if err != nil || strings.TrimSpace(string(statusOut)) == "" {
+		return nil
+	}
+	if out, err := exec.CommandContext(ctx, "git", "-C", workspace, "add", "-u").CombinedOutput(); err != nil {
+		return fmt.Errorf("auto-commit git add failed: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	msg := strings.TrimSpace(task)
+	if idx := strings.IndexAny(msg, "\r\n"); idx != -1 {
+		msg = strings.TrimSpace(msg[:idx])
+	}
+	if len(msg) > 72 {
+		msg = strings.TrimSpace(msg[:72])
+	}
+	if msg == "" {
+		msg = "apply buddy task changes"
+	}
+	commitMsg := "chore(buddy): " + msg
+	if out, err := exec.CommandContext(ctx, "git", "-C", workspace, "commit", "-m", commitMsg).CombinedOutput(); err != nil {
+		return fmt.Errorf("auto-commit git commit failed: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	if f.IOStreams.ErrOut != nil {
+		_, _ = fmt.Fprintf(f.IOStreams.ErrOut, "Auto-committed changes: %s\n", commitMsg)
+	}
+	return nil
 }
 
 func applyWorktree(ctx context.Context, f *cmdutil.Factory, worktreeName, outputFormat string) error {

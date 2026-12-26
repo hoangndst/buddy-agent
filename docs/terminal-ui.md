@@ -150,7 +150,8 @@ Press `1` to allow once, `2` to allow matching read-only tools or the exact same
 Use `/interrupt` to stop the active turn. Use `/quit`, `/exit`, or `Ctrl+C` to leave the client; daemon execution continues after the client exits.
 
 Additional interactive commands:
-- `/btw <question>` and `/side [question]` — open the Side Chat drawer/split pane for non-transcript side questions and follow-ups.
-- `/config` — open the interactive runtime configuration picker (plan, accept-edits, vim, side panel, model, effort, theme, statusline).
-- `/skills`, `/worktree`, `/agents`, `/statusline` — browse loaded skills, git worktrees, active/recent subagents, and toggle footer telemetry badges.
-- `/mcp` — displays live daemon MCP server status when connected to the daemon (with standalone config fallback).
+- `/btw <question>` and `/side [question]` — open the Side Chat drawer/split pane for non-transcript side questions and follow-ups (animated shimmer runs independently of the main turn).
+- `/config` — open the interactive runtime configuration picker (plan, accept-edits, vim, side panel, model, effort, theme, statusline); toggles refresh in place and Vim/statusline preferences persist to `~/.buddy/preferences.json`.
+- `/skills`, `/worktree`, `/agents`, `/statusline` — preview loaded skill instructions, switch active git worktrees, focus/expand subagent activity blocks, and toggle persistent footer telemetry badges.
+- `/mcp` — displays live daemon MCP server status and supports reconnect in both daemon and standalone modes.
+- Chained custom slash commands (e.g. `/skill-a /skill-b extra context`) expand and concatenate in sequence. Code blocks in assistant messages support one-key copying via `ActionCopyCodeBlock`.

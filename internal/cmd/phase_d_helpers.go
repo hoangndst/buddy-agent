@@ -732,9 +732,11 @@ func (m *conversationTUI) openConfigPicker() tea.Cmd {
 func (m *conversationTUI) applyConfigChoice(id string) tea.Cmd {
 	switch id {
 	case "plan":
-		return m.togglePlanMode()
+		cmd := m.togglePlanMode()
+		return tea.Batch(cmd, m.openConfigPicker())
 	case "accept-edits":
-		return m.toggleAcceptEdits()
+		cmd := m.toggleAcceptEdits()
+		return tea.Batch(cmd, m.openConfigPicker())
 	case "vim":
 		if m.ui.Composer != nil {
 			next := !m.ui.Composer.VimMode()
@@ -744,14 +746,24 @@ func (m *conversationTUI) applyConfigChoice(id string) tea.Cmd {
 			} else {
 				m.noticeText = "Vim mode disabled."
 			}
+			home := m.userHome
+			if home == "" {
+				home, _ = os.UserHomeDir()
+			}
+			if home != "" {
+				if err := tui.SaveVimModePreference(home, next); err != nil {
+					m.errorText = fmt.Sprintf("Failed to save Vim mode preference: %v", err)
+				}
+			}
 		}
 		return m.openConfigPicker()
 	case "sidepanel":
 		m.ui.ToggleSidePanel()
+		var cmd tea.Cmd
 		if m.ui.SidePanelOpen() {
-			return m.refreshSidePanelData()
+			cmd = m.refreshSidePanelData()
 		}
-		return nil
+		return tea.Batch(cmd, m.openConfigPicker())
 	case "model":
 		return m.openModelPicker()
 	case "effort":
@@ -998,6 +1010,15 @@ func (m *conversationTUI) applyStatuslineChoice(id string) tea.Cmd {
 		m.statuslineConfig.HideContext = !m.statuslineConfig.HideContext
 	case "plan":
 		m.statuslineConfig.HidePlan = !m.statuslineConfig.HidePlan
+	}
+	home := m.userHome
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	if home != "" {
+		if err := tui.SaveStatuslinePreference(home, m.statuslineConfig); err != nil {
+			m.errorText = fmt.Sprintf("Failed to save statusline preference: %v", err)
+		}
 	}
 	m.noticeText = "Updated statusline badge: " + id
 	return m.openStatuslinePicker()

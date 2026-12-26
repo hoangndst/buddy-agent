@@ -66,6 +66,7 @@ func (a *localConversationAPI) Capabilities() (*protocol.DaemonCapabilitiesResul
 		protocol.MethodConversationArchive, protocol.MethodConversationDelete, protocol.MethodBGShellList,
 		protocol.MethodBGShellKill, protocol.MethodTurnInterrupt, protocol.MethodPermissionRespond,
 		protocol.MethodAskUserRespond, protocol.MethodOutputRead, protocol.MethodDiffInspect,
+		protocol.MethodMCPStatus, protocol.MethodMCPReconnect,
 	}}, nil
 }
 
@@ -330,6 +331,14 @@ func (a *localConversationAPI) PermissionRequests() <-chan protocol.PermissionRe
 func (a *localConversationAPI) ConversationEventGaps() <-chan struct{} { return nil }
 func (a *localConversationAPI) ConversationEvictions() <-chan string   { return a.evictions }
 func (a *localConversationAPI) ClearConversationEventGap()             {}
+
+func (a *localConversationAPI) MCPStatus() (*protocol.MCPStatusResult, error) {
+	return a.manager.MCPStatus(a.ctx)
+}
+
+func (a *localConversationAPI) MCPReconnect(params protocol.MCPReconnectParams) (*protocol.MCPReconnectResult, error) {
+	return a.manager.MCPReconnect(a.ctx, params)
+}
 
 func (a *localConversationAPI) Close() error {
 	a.conn.close()

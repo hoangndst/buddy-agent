@@ -244,6 +244,16 @@ Run an OAuth2 PKCE S256 loopback login flow (with RFC 8414 / OpenID metadata dis
 buddy mcp login <server>
 ```
 
+### `buddy serve`
+Start the HTTP/REST/SSE server gateway (default loopback `127.0.0.1:7337` with auto-generated bearer token unless configured):
+```bash
+buddy serve --addr 127.0.0.1:7337
+```
+
+### Headless Multi-Turn & Auto-Commit Flags
+- `--input-format stream-json`: read NDJSON lines of `{"prompt":"..."}` from stdin for continuous multi-turn headless sessions.
+- `--auto-commit`: automatically create a git commit after a successful one-shot task when tracked files are modified.
+
 ## Tool Environment
 
 Unrestricted Bash and stdio MCP servers inherit only these environment variables when present in the caller's environment:

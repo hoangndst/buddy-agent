@@ -70,6 +70,12 @@ The agent engine executes an iterative Reason + Act loop:
   Manages isolated sessions under `.buddy/worktrees/<name>` on branches `buddy/<name>` via `git worktree add/list/remove` with strict name sanitization and filtered environment execution. Copies relative regular files matching `.worktreeinclude` via `os.OpenRoot` without following symlinks or escaping the repository.
 * **SQLite WAL, FTS5 Recall & Conversation Fork (`internal/persistence`)**:
   Uses pure-Go `modernc.org/sqlite` with WAL mode for concurrent reads and serialized writes. Turns are indexed into an FTS5 virtual table (`turns_fts`) via `AFTER INSERT` triggers, powering the read-only `recall_sessions` tool across the current workspace and cataloged workspaces (`~/.buddy/workspaces.db`). `ForkConversation` atomically clones a session, its provider profile, all turns, and its latest episodic snapshot under a new ID without mutating the source conversation.
+* **Interactive PTY Shells (`internal/tools/pty_shell.go`)**:
+  Registers `pty_start`, `pty_write`, `pty_read`, and `pty_kill` under non-read-only policies with `approval != "never"`, backed by a bounded ring buffer and clean process termination (stubbed on Windows via `pty_shell_windows.go`).
+* **HTTP/REST/SSE Server & Messaging Gateway (`internal/cmd/serve`, `internal/gateway`)**:
+  Exposes Buddy conversations over REST/SSE via `buddy serve`, with Telegram, Slack, and Discord gateway adapters and pairing code verification.
+* **Linux Landlock Sandboxing (`internal/tools/subprocess/landlock_linux.go`)**:
+  Applies kernel Landlock filesystem restrictions for sandboxed subprocess execution on Linux when available.
 
 ### 4. Pure Go Portability
 * Built with zero CGO dependencies.

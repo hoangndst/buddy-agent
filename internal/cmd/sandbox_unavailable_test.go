@@ -51,6 +51,9 @@ func TestCLIRestrictedShellUnavailableDoesNotFallBackToHost(t *testing.T) {
 		// Give the CLI an ordinary shell but mask its sandbox launcher only
 		// inside a disposable namespace. Do not alter the host installation.
 		if os.Getenv("BUDDY_MASKED_LAUNCHER") == "1" {
+			if subprocess.LandlockABI() > 0 {
+				t.Skip("Linux Landlock is available in this kernel, so SandboxInstalled() remains true even with /usr/bin/bwrap masked")
+			}
 			t.Fatal("launcher still executable")
 		}
 		self, err := os.Executable()

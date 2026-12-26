@@ -78,6 +78,18 @@ func NativeToolsWithCleanup(p policy.Policy, workspace string, limit int, env []
 		reg.Register(tools.NewBashOutputTool(bgMgr))
 		reg.Register(tools.NewBashKillTool(bgMgr))
 	}
+	var ptyMgr *tools.PTYShellManager
+	if p.Approval != "never" && p.Sandbox != "read-only" {
+		ptyMgr = tools.NewPTYShellManager(
+			workspace,
+			tools.WithPTYPolicy(p),
+			tools.WithPTYEnv(env),
+		)
+		reg.Register(tools.NewPTYStartTool(ptyMgr))
+		reg.Register(tools.NewPTYWriteTool(ptyMgr))
+		reg.Register(tools.NewPTYReadTool(ptyMgr))
+		reg.Register(tools.NewPTYKillTool(ptyMgr))
+	}
 	if p.ExternalTools() {
 		reg.Register(tools.NewSaveMemoryTool(mem))
 		reg.Register(tools.NewCreateSkillTool(mem))
@@ -88,6 +100,9 @@ func NativeToolsWithCleanup(p policy.Policy, workspace string, limit int, env []
 	var once sync.Once
 	cleanup := func() {
 		once.Do(func() {
+			if ptyMgr != nil {
+				_ = ptyMgr.Close()
+			}
 			if bgMgr != nil {
 				_ = bgMgr.Close()
 			}

@@ -55,6 +55,12 @@ See the [documentation](docs/README.md) for the CLI, configuration, architecture
    # Non-interactive one-shot or headless CI run
    ./bin/buddy -p "Run the test suite and summarize failures" --output-format stream-json
 
+   # Multi-turn streaming stdin session with optional auto-commit
+   ./bin/buddy --input-format stream-json --output-format stream-json
+
+   # Start the HTTP/REST/SSE server
+   ./bin/buddy serve --addr 127.0.0.1:7337
+
    # Inspect usage/cost stats and environment health
    ./bin/buddy stats --models
    ./bin/buddy doctor

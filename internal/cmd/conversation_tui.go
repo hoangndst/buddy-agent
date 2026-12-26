@@ -466,22 +466,32 @@ func runConversationTUIWithAPI(ctx context.Context, f *cmdutil.Factory, api conv
 	history, historyErr := tui.NewInputHistoryRing(historyPath)
 	uiModel := tui.NewModel(tui.Header{Model: params.Model, Workspace: workspace})
 	uiModel.Composer.History = history
+	prefs := tui.LoadPreferences(home)
+	if prefs.VimMode {
+		uiModel.Composer.SetVimMode(true)
+	}
+	var initialStatusline tui.StatuslineConfig
+	if prefs.Statusline != nil {
+		initialStatusline = *prefs.Statusline
+		uiModel.SetStatuslineConfig(initialStatusline)
+	}
 	if f != nil && f.ConfigLoader != nil {
 		if cfg, cfgErr := f.ConfigLoader(); cfgErr == nil && cfg != nil && len(cfg.Keybindings) > 0 {
 			uiModel.SetKeybindings(cfg.Keybindings)
 		}
 	}
 	m := &conversationTUI{
-		ctx:             ctx,
-		client:          api,
-		workspace:       workspace,
-		startParams:     params,
-		restrictedShell: capabilities.RestrictedShell,
-		databasePath:    params.DBPath,
-		standalone:      standalone,
-		state:           "ready",
-		ui:              uiModel,
-		userHome:        home,
+		ctx:              ctx,
+		client:           api,
+		workspace:        workspace,
+		startParams:      params,
+		restrictedShell:  capabilities.RestrictedShell,
+		databasePath:     params.DBPath,
+		standalone:       standalone,
+		state:            "ready",
+		ui:               uiModel,
+		userHome:         home,
+		statuslineConfig: initialStatusline,
 	}
 	if f != nil && f.ConfigLoader != nil {
 		m.configLoader = f.ConfigLoader
@@ -865,7 +875,8 @@ type shimmerTickMsg time.Time
 
 // Keep a single timer across submissions, reconnects and approval pauses.
 func (m *conversationTUI) scheduleShimmer(cmd tea.Cmd) tea.Cmd {
-	if m.state != "running" && !m.startPending && m.state != "awaiting_approval" {
+	sideChatLoading := m.ui != nil && m.ui.HasSideChat() && m.ui.SideChat().Loading
+	if m.state != "running" && !m.startPending && m.state != "awaiting_approval" && !sideChatLoading {
 		m.shimmerStart = time.Time{}
 		m.shimmerPhase = 0
 		return cmd
@@ -1495,19 +1506,63 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, m.applyConfigChoice(msg.Action.ChoiceID)
 			case tui.PickerSkills:
 				_, _ = m.ui.Update(tui.Event{Kind: tui.EventPickerClosed})
-				m.noticeText = "Skill: " + msg.Action.ChoiceID + " (use /" + msg.Action.ChoiceID + " or ask the agent to load it)"
+				skillName := msg.Action.ChoiceID
+				mm := memory.NewManager(m.workspace)
+				if skill, err := mm.LoadSkill(skillName); err == nil && skill != nil {
+					body := strings.TrimSpace(skill.Content)
+					if body == "" {
+						body = skill.Description
+					}
+					header := "Skill: " + skill.Name
+					m.appendBlock(TranscriptBlock{
+						ID:        newConversationID("block"),
+						Kind:      BlockSystemStatus,
+						Role:      "system",
+						Header:    header,
+						Body:      body,
+						CreatedAt: time.Now(),
+					})
+					m.noticeText = "Loaded skill: " + skill.Name
+				} else {
+					m.noticeText = "Skill: " + skillName + " (use /" + skillName + " or ask the agent to load it)"
+				}
 				return m, nil
 			case tui.PickerWorktrees:
 				_, _ = m.ui.Update(tui.Event{Kind: tui.EventPickerClosed})
-				if msg.Action.ChoiceID != "" && msg.Action.ChoiceID != m.workspace {
-					m.noticeText = "Worktree path: " + msg.Action.ChoiceID
-				} else {
-					m.noticeText = "Active worktree: " + msg.Action.ChoiceID
+				target := strings.TrimSpace(msg.Action.ChoiceID)
+				if target != "" && target != m.workspace {
+					m.workspace = target
+					m.ui.Metadata.Workspace = target
+					m.startParams.WorkspaceDir = target
+					m.noticeText = "Switched worktree: " + target
+					return m, tea.Batch(m.loadGitBranch(), m.loadWorkspaceSymbols())
 				}
+				m.noticeText = "Active worktree: " + target
 				return m, nil
 			case tui.PickerAgents:
 				_, _ = m.ui.Update(tui.Event{Kind: tui.EventPickerClosed})
-				m.noticeText = "Subagent: " + msg.Action.ChoiceID
+				agentID := msg.Action.ChoiceID
+				found := -1
+				for i := len(m.ui.Transcript.Blocks) - 1; i >= 0; i-- {
+					b := m.ui.Transcript.Blocks[i]
+					if b.Activity == nil {
+						continue
+					}
+					if b.Activity.Identity == agentID || b.ID == agentID {
+						found = i
+						break
+					}
+				}
+				if found >= 0 {
+					m.ui.Transcript.Update(found, func(b *TranscriptBlock) {
+						b.Collapsed = false
+					}, m.ui.Width)
+					m.ui.TranscriptFocused = true
+					m.ui.SelectedActivity = m.ui.Transcript.Blocks[found].ID
+					m.noticeText = "Focused subagent: " + agentID
+				} else {
+					m.noticeText = "Subagent: " + agentID
+				}
 				return m, nil
 			case tui.PickerStatusline:
 				return m, m.applyStatuslineChoice(msg.Action.ChoiceID)
@@ -1605,8 +1660,8 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		case tui.ActionToggleSidePanel:
-			m.ui.ToggleSidePanel()
-			if m.ui.SidePanelOpen() {
+			open := msg.Action.Prompt == "open"
+			if open {
 				m.noticeText = "Workbench side panel opened (Ctrl+B to close)."
 				return m, m.refreshSidePanelData()
 			}
@@ -1634,6 +1689,12 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case tui.ActionCopyFocusedBlock:
 			if text := msg.Action.Prompt; text != "" {
 				m.noticeText = "Copied to clipboard."
+				return m, tea.SetClipboard(text)
+			}
+			return m, nil
+		case tui.ActionCopyCodeBlock:
+			if text := msg.Action.Prompt; text != "" {
+				m.noticeText = "Copied code block."
 				return m, tea.SetClipboard(text)
 			}
 			return m, nil
@@ -2003,7 +2064,7 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			_, cmd := m.ui.Update(msg)
 			return m, cmd
 		}
-		if msg.String() == "esc" && (m.ui.HasActiveOverlay() || (m.ui.Composer.VimMode() && m.ui.Composer.VimInsertMode())) {
+		if msg.String() == "esc" && (m.ui.HasActiveOverlay() || m.ui.Composer.VimConsumesEsc()) {
 			_, cmd := m.ui.Update(msg)
 			return m, cmd
 		}
@@ -2257,6 +2318,15 @@ func (m *conversationTUI) handlePromptInput(input string) tea.Cmd {
 			m.noticeText = "Vim mode enabled (normal/insert)."
 		} else {
 			m.noticeText = "Vim mode disabled."
+		}
+		home := m.userHome
+		if home == "" {
+			home, _ = os.UserHomeDir()
+		}
+		if home != "" {
+			if err := tui.SaveVimModePreference(home, next); err != nil {
+				m.errorText = fmt.Sprintf("Failed to save Vim mode preference: %v", err)
+			}
 		}
 		return nil
 	}
@@ -2567,18 +2637,45 @@ func (m *conversationTUI) handlePromptInput(input string) tea.Cmd {
 		return tui.EmitAction(tui.Action{Kind: tui.ActionSubmitPrompt, Prompt: strings.TrimSpace(strings.TrimPrefix(text, "/queue ")), Mode: string(persistence.SubmissionQueue)})
 	}
 	if strings.HasPrefix(text, "/") && len(m.customCommands) > 0 {
-		cmdName := text
-		cmdArgs := ""
-		if idx := strings.IndexAny(text, " \t\n"); idx != -1 {
-			cmdName = text[:idx]
-			cmdArgs = strings.TrimSpace(text[idx+1:])
-		}
-		if custom, ok := m.customCommands[cmdName]; ok {
-			expanded := ext.ExpandCommand(custom, cmdArgs)
+		if expanded, ok := expandChainedCommands(text, m.customCommands); ok {
 			return tui.EmitAction(tui.Action{Kind: tui.ActionSubmitPrompt, Prompt: expanded, Mode: string(persistence.SubmissionQueue)})
 		}
 	}
 	return tui.EmitAction(tui.Action{Kind: tui.ActionSubmitPrompt, Prompt: text, Mode: string(persistence.SubmissionQueue)})
+}
+
+func expandChainedCommands(text string, customCommands map[string]ext.CustomCommand) (string, bool) {
+	rest := strings.TrimSpace(text)
+	var matched []ext.CustomCommand
+	for strings.HasPrefix(rest, "/") {
+		token := rest
+		after := ""
+		if idx := strings.IndexAny(rest, " \t\n"); idx != -1 {
+			token = rest[:idx]
+			after = strings.TrimSpace(rest[idx+1:])
+		}
+		custom, ok := customCommands[token]
+		if !ok {
+			break
+		}
+		matched = append(matched, custom)
+		rest = after
+	}
+	if len(matched) == 0 {
+		return "", false
+	}
+	if len(matched) == 1 {
+		return ext.ExpandCommand(matched[0], rest), true
+	}
+	parts := make([]string, 0, len(matched))
+	for i, cmd := range matched {
+		args := ""
+		if i == len(matched)-1 {
+			args = rest
+		}
+		parts = append(parts, ext.ExpandCommand(cmd, args))
+	}
+	return strings.Join(parts, "\n\n"), true
 }
 
 func (m *conversationTUI) copyLatestResponse() tea.Cmd {
