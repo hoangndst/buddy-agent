@@ -24,7 +24,7 @@ func TestSelectWordAndLineAt(t *testing.T) {
 	}
 	targetRow := -1
 	for i, line := range lines {
-		if strings.Contains(line, "hello_world") {
+		if strings.Contains(ansi.Strip(line), "hello_world") {
 			targetRow = headerRows + i
 			break
 		}
@@ -70,7 +70,7 @@ func TestInspectionOverlayDragSelection(t *testing.T) {
 	}
 	targetRow := -1
 	for i, line := range lines {
-		if strings.Contains(line, "alpha beta") {
+		if strings.Contains(ansi.Strip(line), "alpha beta") {
 			targetRow = headerRows + i
 			break
 		}
