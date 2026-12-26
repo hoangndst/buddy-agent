@@ -318,11 +318,6 @@ func (t *SupervisedCommandTransport) Connect(ctx context.Context) (mcp.Connectio
 	return conn, nil
 }
 
-// newStreamableTransport creates an SDK StreamableClientTransport configured with custom HTTP headers.
-func newStreamableTransport(srv ServerConfig) (*mcp.StreamableClientTransport, error) {
-	return newStreamableTransportWithOAuth("", srv, "")
-}
-
 // oauthRoundTripper injects an OAuth2 bearer token when no explicit Authorization header is set,
 // refreshes tokens via the configured oauth2.TokenSource, and atomically persists updated tokens.
 type oauthRoundTripper struct {
@@ -381,7 +376,7 @@ func newStreamableTransportWithOAuth(serverName string, srv ServerConfig, tokenP
 		return nil, fmt.Errorf("sse server requires a URL: %w", ErrMissingCommandOrURL)
 	}
 
-	var rt http.RoundTripper = http.DefaultTransport
+	rt := http.DefaultTransport
 
 	if serverName != "" && tokenPath != "" {
 		tokens, err := LoadOAuthTokens(tokenPath)

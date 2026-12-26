@@ -437,7 +437,7 @@ func (m *PTYShellManager) Start(ctx context.Context, command string, cols, rows 
 			}
 			if err != nil {
 				if !errors.Is(err, io.EOF) && !errors.Is(err, syscall.EIO) && !errors.Is(err, os.ErrClosed) {
-					_, _ = sess.buf.Write([]byte(fmt.Sprintf("\n[pty read error: %v]\n", err)))
+					_, _ = fmt.Fprintf(sess.buf, "\n[pty read error: %v]\n", err)
 					sess.signalNotify()
 				}
 				return

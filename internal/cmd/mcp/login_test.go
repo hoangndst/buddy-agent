@@ -22,8 +22,7 @@ func TestPerformOAuthPKCELogin_Success(t *testing.T) {
 	var mu sync.Mutex
 	var recordedChallenge, recordedMethod, recordedVerifier, recordedCode string
 
-	var provider *httptest.Server
-	provider = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/authorize":
 			q := r.URL.Query()

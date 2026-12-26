@@ -365,10 +365,6 @@ func (i *inspectionState) moveHunk(direction, height int) {
 	i.Scroll = max(0, i.Scroll-max(1, height/2))
 }
 
-func renderSideBySideDiff(diff string, width int) []string {
-	return renderSideBySideDiffForFile("", diff, width)
-}
-
 func renderSideBySideDiffForFile(filename, diff string, width int) []string {
 	sep := " │ "
 	if os.Getenv("TERM") == "dumb" {

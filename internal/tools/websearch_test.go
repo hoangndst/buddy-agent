@@ -92,7 +92,7 @@ func TestWebSearchParsesDuckDuckGoLiteAndRespectsMaxResults(t *testing.T) {
 }
 
 func TestWebSearchNoResults(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		_, _ = w.Write([]byte(`<html><body><p>No results</p></body></html>`))
 	}))
@@ -160,7 +160,7 @@ func TestWebSearchBlocksSSRFAndRedirect(t *testing.T) {
 }
 
 func TestWebSearchBoundsBodyAndHandlesHTTPError(t *testing.T) {
-	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "rate limited", http.StatusTooManyRequests)
 	}))
 	defer errSrv.Close()
@@ -179,7 +179,7 @@ func TestWebSearchBoundsBodyAndHandlesHTTPError(t *testing.T) {
 	sb.WriteString(`<html><body><a class="result-link" href="https://example.com/first">First</a><td class="result-snippet">`)
 	sb.WriteString(strings.Repeat("x", webSearchMaxBodyBytes+4096))
 	sb.WriteString(`</td><a class="result-link" href="https://example.com/after-cap">After Cap</a></body></html>`)
-	bigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	bigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		_, _ = w.Write([]byte(sb.String()))
 	}))

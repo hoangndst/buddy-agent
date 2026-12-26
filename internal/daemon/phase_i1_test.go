@@ -105,7 +105,7 @@ func TestPhaseI1DeleteCleanupAndNonResidentForkAndTitle(t *testing.T) {
 	defer func() { _ = pool.Close() }()
 	cpMgr := checkpoint.NewManager(filepath.Join(ws, "cp"))
 
-	sm := NewSessionManager(func(sessionID string, params protocol.SessionStartParams, emit agent.EventHandler) (*agent.Engine, func(), error) {
+	sm := NewSessionManager(func(_ string, params protocol.SessionStartParams, emit agent.EventHandler) (*agent.Engine, func(), error) {
 		return agent.NewEngine(
 			staticAnswerProvider{answer: "ok"},
 			"gpt-4o", 5, tools.NewRegistry(8192), nil, emit,
@@ -316,7 +316,7 @@ func TestPhaseI1CronStatusAndMCPRPCs(t *testing.T) {
 		t.Fatalf("sched.Add: %v", err)
 	}
 
-	sm := NewSessionManager(func(sessionID string, params protocol.SessionStartParams, emit agent.EventHandler) (*agent.Engine, func(), error) {
+	sm := NewSessionManager(func(_ string, params protocol.SessionStartParams, emit agent.EventHandler) (*agent.Engine, func(), error) {
 		return agent.NewEngine(
 			staticAnswerProvider{answer: "cron done"},
 			"gpt-4o", 2, tools.NewRegistry(4096), nil, emit,

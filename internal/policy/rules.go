@@ -500,7 +500,7 @@ func LoadLocalRules(workspace string) (PermissionRules, error) {
 	if err != nil {
 		return PermissionRules{}, fmt.Errorf("open workspace root: %w", err)
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 
 	rel := path.Join(localPermissionsDir, localPermissionsFile)
 	data, err := root.ReadFile(rel)
@@ -556,7 +556,7 @@ func SaveLocalRule(workspace string, decision PermissionDecision, rule string) e
 	if err != nil {
 		return fmt.Errorf("open workspace root: %w", err)
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 
 	if err := root.Mkdir(localPermissionsDir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return fmt.Errorf("create %s directory: %w", localPermissionsDir, err)
@@ -607,7 +607,7 @@ func RemoveLocalRule(workspace string, decision PermissionDecision, rule string)
 	if err != nil {
 		return false, fmt.Errorf("open workspace root: %w", err)
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 
 	rel := path.Join(localPermissionsDir, localPermissionsFile)
 	existing, err := root.ReadFile(rel)
@@ -681,12 +681,12 @@ func writeLocalRulesAtomic(root *os.Root, rules PermissionRules) error {
 		return fmt.Errorf("create temp permission file: %w", err)
 	}
 	if _, err := tmpFile.Write(encoded); err != nil {
-		tmpFile.Close()
+		_ = tmpFile.Close()
 		_ = root.Remove(tmpRel)
 		return fmt.Errorf("write temp permission file: %w", err)
 	}
 	if err := tmpFile.Sync(); err != nil {
-		tmpFile.Close()
+		_ = tmpFile.Close()
 		_ = root.Remove(tmpRel)
 		return fmt.Errorf("sync temp permission file: %w", err)
 	}

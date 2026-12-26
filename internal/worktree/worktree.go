@@ -280,7 +280,7 @@ func copyIncludedFiles(repoRoot, wtPath string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer srcRoot.Close()
+	defer func() { _ = srcRoot.Close() }()
 
 	patterns, ok, err := readIncludePatterns(srcRoot)
 	if err != nil {
@@ -294,7 +294,7 @@ func copyIncludedFiles(repoRoot, wtPath string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer dstRoot.Close()
+	defer func() { _ = dstRoot.Close() }()
 
 	matched := make(map[string]struct{})
 	err = fs.WalkDir(srcRoot.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
@@ -374,7 +374,7 @@ func readIncludePatterns(srcRoot *os.Root) ([]string, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	data, err := io.ReadAll(io.LimitReader(f, maxIncludeBytes))
 	if err != nil {
@@ -450,7 +450,7 @@ func copyRegularFile(srcRoot, dstRoot *os.Root, rel string) (bool, error) {
 		// os.Root rejects symlinks and path escapes.
 		return false, nil
 	}
-	defer src.Close()
+	defer func() { _ = src.Close() }()
 
 	srcInfo, err := src.Stat()
 	if err != nil || !srcInfo.Mode().IsRegular() {

@@ -134,7 +134,7 @@ func TestConversationWorker_RewindTruncatesSQLiteAndReloadsSession(t *testing.T)
 	t.Cleanup(func() { _ = store.Close() })
 
 	prov := &fixTestProvider{responses: []string{"ok"}}
-	sm := NewSessionManager(func(sessionID string, params protocol.SessionStartParams, emit agent.EventHandler) (*agent.Engine, func(), error) {
+	sm := NewSessionManager(func(sessionID string, _ protocol.SessionStartParams, emit agent.EventHandler) (*agent.Engine, func(), error) {
 		return agent.NewEngine(prov, "test-model", 5, tools.NewRegistry(0), memory.NewManager(workspace), emit,
 			agent.WithStore(store),
 			agent.WithWorkspaceDir(workspace),

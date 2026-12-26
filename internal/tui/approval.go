@@ -312,9 +312,10 @@ func (m *ApprovalModal) View(request ApprovalRequest, width, height int) string 
 		label := choice.label
 		detail := choice.detail
 		if width < 24+lipgloss.Width(detail) {
-			if choice.decision == ApprovalAllowWorkspace {
+			switch choice.decision {
+			case ApprovalAllowWorkspace:
 				label = "Always allow"
-			} else if choice.decision == ApprovalAllowSession {
+			case ApprovalAllowSession:
 				label = "Any path (sess)"
 				if request.Tool == "bash" {
 					label = "Same cmd (sess)"

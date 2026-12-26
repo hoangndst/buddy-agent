@@ -1121,12 +1121,13 @@ func (m *conversationTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.lastClickCol = msg.X
 			m.pendingMultiClickCopy = false
 
-			if m.clickCount == 2 {
+			switch m.clickCount {
+			case 2:
 				if _, ok := m.ui.SelectWordAt(msg.Y, msg.X); ok {
 					m.pendingMultiClickCopy = true
 					return m, nil
 				}
-			} else if m.clickCount == 3 {
+			case 3:
 				if _, ok := m.ui.SelectLineAt(msg.Y); ok {
 					m.pendingMultiClickCopy = true
 					return m, nil

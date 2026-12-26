@@ -42,7 +42,7 @@ func TestStreamableTransport_OAuthBearerAndRefreshPersistence(t *testing.T) {
 	}))
 	defer apiSrv.Close()
 
-	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"access_token":  "fresh-access-token",
@@ -113,7 +113,7 @@ func TestStreamableTransport_ExplicitAuthHeaderTakesPrecedence(t *testing.T) {
 	defer apiSrv.Close()
 
 	refreshCalled := false
-	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		refreshCalled = true
 		w.WriteHeader(http.StatusInternalServerError)
 	}))

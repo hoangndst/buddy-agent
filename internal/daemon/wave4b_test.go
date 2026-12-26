@@ -68,7 +68,7 @@ func startWave4BTestDaemon(t *testing.T, workspace string, prov provider.ModelPr
 	var capturedReg *tools.Registry
 	var regMu sync.Mutex
 
-	factory := func(sessionID string, params protocol.SessionStartParams, emit agent.EventHandler) (*agent.Engine, func(), error) {
+	factory := func(_ string, params protocol.SessionStartParams, emit agent.EventHandler) (*agent.Engine, func(), error) {
 		reg := tools.NewRegistry(32000)
 		reg.Register(tools.NewReadFileTool(workspace))
 		reg.Register(tools.NewWriteFileTool(workspace))
@@ -138,7 +138,7 @@ func TestWave4B_DaemonRPCs_ContextConfigCompactInjectNoteAndRewind(t *testing.T)
 
 	prov := &wave4bMockProvider{
 		streamDeltas: []string{"step 1 ", "thinking"},
-		onGenerate: func(call int, req provider.GenerateRequest) (*provider.GenerateResponse, error) {
+		onGenerate: func(call int, _ provider.GenerateRequest) (*provider.GenerateResponse, error) {
 			if call == 1 {
 				return &provider.GenerateResponse{
 					Content: "first reply",

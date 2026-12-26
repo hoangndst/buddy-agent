@@ -403,7 +403,7 @@ func TestAnthropicProvider_StreamCacheUsage(t *testing.T) {
 		``,
 	}, "\n")
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = w.Write([]byte(sse))
 	}))

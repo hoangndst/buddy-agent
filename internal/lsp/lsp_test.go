@@ -23,7 +23,7 @@ import (
 // TestHelperMockLSPProcess acts as a real child-process mock LSP server when
 // invoked with BUDDY_TEST_MOCK_LSP=1. This lets tests exercise real stdio pipes,
 // stderr capture, clean shutdown/exit, and abrupt server crash recovery.
-func TestHelperMockLSPProcess(t *testing.T) {
+func TestHelperMockLSPProcess(_ *testing.T) {
 	if os.Getenv("BUDDY_TEST_MOCK_LSP") != "1" {
 		return
 	}
@@ -33,7 +33,7 @@ func TestHelperMockLSPProcess(t *testing.T) {
 }
 
 // TestHelperEnvCheckLSPProcess verifies that StartProcess strips secret environment variables.
-func TestHelperEnvCheckLSPProcess(t *testing.T) {
+func TestHelperEnvCheckLSPProcess(_ *testing.T) {
 	args := flag.Args()
 	if len(args) == 0 || args[0] != "buddy-lsp-env-check" {
 		return
@@ -411,7 +411,7 @@ func TestManagerCrashRecoverySubprocess(t *testing.T) {
 	mgr := NewManager(ManagerConfig{
 		IdleTimeout:    -1,
 		DiagnosticWait: 300 * time.Millisecond,
-		StartClient: func(ctx context.Context, _ ServerConfig, dir string, handler NotificationHandler) (*Client, error) {
+		StartClient: func(_ context.Context, _ ServerConfig, dir string, handler NotificationHandler) (*Client, error) {
 			attempt := starts.Add(1)
 			cmd := exec.Command(os.Args[0], "-test.run=^TestHelperMockLSPProcess$")
 			cmd.Dir = dir

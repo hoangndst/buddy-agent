@@ -123,11 +123,10 @@ func (r *Router) HandleInbound(ctx context.Context, msg InboundMessage) (Outboun
 	if !r.pairing.IsApproved(platform, senderID) {
 		code, err := r.pairing.IssueCode(platform, senderID)
 		if err != nil {
-			if errors.Is(err, ErrAlreadyApproved) {
-				// Race between IsApproved and IssueCode; treat as approved below.
-			} else {
+			if !errors.Is(err, ErrAlreadyApproved) {
 				return OutboundMessage{}, false, err
 			}
+			// Race between IsApproved and IssueCode; treat as approved below.
 		} else {
 			reply := fmt.Sprintf(
 				"Pairing required. Ask your Buddy admin to approve code %s (expires in 10 minutes).",

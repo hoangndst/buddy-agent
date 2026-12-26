@@ -11,16 +11,15 @@ import (
 
 func TestDiscoverOAuthMetadataAndRegisterClient(t *testing.T) {
 	var mux http.ServeMux
-	var authSrv *httptest.Server
-	authSrv = httptest.NewServer(&mux)
+	authSrv := httptest.NewServer(&mux)
 	defer authSrv.Close()
 
-	mux.HandleFunc("/.well-known/oauth-protected-resource", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/.well-known/oauth-protected-resource", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"authorization_servers": []string{authSrv.URL},
 		})
 	})
-	mux.HandleFunc("/.well-known/oauth-authorization-server", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/.well-known/oauth-authorization-server", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(OAuthMetadata{
 			Issuer:                authSrv.URL,
 			AuthorizationEndpoint: authSrv.URL + "/authorize",

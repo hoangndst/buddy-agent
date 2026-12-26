@@ -51,7 +51,7 @@ func newPhaseHTestWorker(t *testing.T) (*ConversationWorker, *SessionManager, pe
 	t.Cleanup(func() { _ = store.Close() })
 
 	conn := &captureConn{id: "ctrl-1", msgs: make(chan *protocol.JSONRPCMessage, 32)}
-	sm := NewSessionManager(func(sessionID string, params protocol.SessionStartParams, emit agent.EventHandler) (*agent.Engine, func(), error) {
+	sm := NewSessionManager(func(_ string, params protocol.SessionStartParams, emit agent.EventHandler) (*agent.Engine, func(), error) {
 		reg := tools.NewRegistry(8192)
 		bgMgr := tools.NewBackgroundShellManager(ws, tools.WithBackgroundPolicy(params.Policy))
 		reg.Register(tools.NewBashOutputTool(bgMgr))

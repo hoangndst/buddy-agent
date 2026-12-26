@@ -558,7 +558,8 @@ func (c *Composer) nextWordOffset(text string, offset int) int {
 	if offset >= n {
 		return n
 	}
-	r, size := utf8.DecodeRuneInString(text[offset:])
+	r, _ := utf8.DecodeRuneInString(text[offset:])
+	var size int
 	if !unicode.IsSpace(r) {
 		for offset < n {
 			r, size = utf8.DecodeRuneInString(text[offset:])
@@ -726,9 +727,8 @@ func (c *Composer) vimPasteAfter(width, terminalHeight int) {
 	offset := c.cursorByteOffset(text)
 	if strings.HasSuffix(c.KillRing, "\n") {
 		relEnd := strings.IndexByte(text[offset:], '\n')
-		insertPos := len(text)
 		if relEnd >= 0 {
-			insertPos = offset + relEnd + 1
+			insertPos := offset + relEnd + 1
 			newText := text[:insertPos] + c.KillRing + text[insertPos:]
 			c.setTextAndCursor(newText, insertPos, width, terminalHeight)
 			return

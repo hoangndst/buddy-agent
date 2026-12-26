@@ -1903,11 +1903,11 @@ func (w *ConversationWorker) ContextBreakdown() (*protocol.ConversationContextRe
 	usage := engine.SessionUsage()
 	model := engine.ModelName()
 	costBD, _ := cost.EstimateCost(model, cost.TokenUsage{
-		InputTokens:      int64(usage.PromptTokens),
-		OutputTokens:     int64(usage.CompletionTokens),
-		CacheReadTokens:  int64(usage.CacheReadTokens),
-		CacheWriteTokens: int64(usage.CacheWriteTokens),
-		ReasoningTokens:  int64(usage.ReasoningTokens),
+		InputTokens:      usage.PromptTokens,
+		OutputTokens:     usage.CompletionTokens,
+		CacheReadTokens:  usage.CacheReadTokens,
+		CacheWriteTokens: usage.CacheWriteTokens,
+		ReasoningTokens:  usage.ReasoningTokens,
 	})
 	return &protocol.ConversationContextResult{
 		ConversationID:    w.conversationID,
@@ -1924,11 +1924,11 @@ func (w *ConversationWorker) ContextBreakdown() (*protocol.ConversationContextRe
 		PlanMode:          engine.PlanMode(),
 		AcceptEdits:       engine.AcceptEdits(),
 		Model:             model,
-		InputTokens:       int64(usage.PromptTokens),
-		OutputTokens:      int64(usage.CompletionTokens),
-		CacheReadTokens:   int64(usage.CacheReadTokens),
-		CacheWriteTokens:  int64(usage.CacheWriteTokens),
-		ReasoningTokens:   int64(usage.ReasoningTokens),
+		InputTokens:       usage.PromptTokens,
+		OutputTokens:      usage.CompletionTokens,
+		CacheReadTokens:   usage.CacheReadTokens,
+		CacheWriteTokens:  usage.CacheWriteTokens,
+		ReasoningTokens:   usage.ReasoningTokens,
 		EstimatedCostUSD:  costBD.TotalUSD,
 		CacheHitRate:      costBD.CacheHitRate,
 		ReasoningEffort:   engine.ReasoningEffort(),

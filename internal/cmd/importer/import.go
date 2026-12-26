@@ -87,7 +87,7 @@ func runImport(source, workDir, userHome string, dryRun bool) (*importReport, er
 	if err != nil {
 		return nil, fmt.Errorf("open workspace root: %w", err)
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 
 	rep := &importReport{}
 	switch source {
@@ -700,12 +700,12 @@ func writeAtomicRoot(root *os.Root, rel string, data []byte, perm os.FileMode) e
 		return fmt.Errorf("create temp file %s: %w", tmpRel, err)
 	}
 	if _, err := f.Write(data); err != nil {
-		f.Close()
+		_ = f.Close()
 		_ = root.Remove(tmpRel)
 		return fmt.Errorf("write temp file %s: %w", tmpRel, err)
 	}
 	if err := f.Sync(); err != nil {
-		f.Close()
+		_ = f.Close()
 		_ = root.Remove(tmpRel)
 		return fmt.Errorf("sync temp file %s: %w", tmpRel, err)
 	}

@@ -57,7 +57,7 @@ func TestWebFetchBlocksSSRFAndSchemes(t *testing.T) {
 }
 
 func TestWebFetchStripsHTMLAndTruncates(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write([]byte(`<!DOCTYPE html>
 <html>
@@ -125,7 +125,7 @@ func TestWebFetchBlocksRedirectToMetadata(t *testing.T) {
 
 func TestWebFetchBoundsBodySize(t *testing.T) {
 	oversized := strings.Repeat("a", webFetchMaxBodyBytes+1024)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
 		_, _ = w.Write([]byte(oversized))
 	}))

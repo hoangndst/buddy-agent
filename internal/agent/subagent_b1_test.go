@@ -106,7 +106,7 @@ func TestInvokeSubagentPropagatesPolicyRulesAndDiagnostics(t *testing.T) {
 
 	var step atomic.Int32
 	prov := &stubSubagentProvider{
-		fn: func(ctx context.Context, req provider.GenerateRequest) (*provider.GenerateResponse, error) {
+		fn: func(_ context.Context, _ provider.GenerateRequest) (*provider.GenerateResponse, error) {
 			if step.Add(1) == 1 {
 				return &provider.GenerateResponse{
 					ToolCalls: []provider.ToolCall{
@@ -131,7 +131,7 @@ func TestInvokeSubagentPropagatesPolicyRulesAndDiagnostics(t *testing.T) {
 	})
 	sub.SetExecutionPolicy(policy.Policy{Sandbox: "workspace-write", Approval: "on-request", Network: "enabled"})
 	sub.SetPermissionRules(&policy.PermissionRules{Allow: []string{"write_file(*)"}})
-	sub.SetPostEditDiagnostics(func(ctx context.Context, paths []string) string {
+	sub.SetPostEditDiagnostics(func(_ context.Context, _ []string) string {
 		diagCalled.Add(1)
 		return "no errors"
 	})
@@ -156,7 +156,7 @@ func TestInvokeSubagentCustomAgentModifiedFilesRollup(t *testing.T) {
 
 	var step atomic.Int32
 	prov := &stubSubagentProvider{
-		fn: func(ctx context.Context, req provider.GenerateRequest) (*provider.GenerateResponse, error) {
+		fn: func(_ context.Context, _ provider.GenerateRequest) (*provider.GenerateResponse, error) {
 			if step.Add(1) == 1 {
 				return &provider.GenerateResponse{
 					ToolCalls: []provider.ToolCall{

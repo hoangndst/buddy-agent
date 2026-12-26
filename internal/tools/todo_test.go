@@ -84,7 +84,7 @@ func TestTodoStoreConcurrent(t *testing.T) {
 	store := NewTodoStore()
 	var mu sync.Mutex
 	var notifications int
-	store.OnChange(func(items []TodoItem) {
+	store.OnChange(func(_ []TodoItem) {
 		mu.Lock()
 		notifications++
 		mu.Unlock()

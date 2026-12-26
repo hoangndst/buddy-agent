@@ -156,7 +156,7 @@ func (s *WebSearchTool) Execute(ctx context.Context, raw json.RawMessage) (strin
 	if err != nil {
 		return "", fmt.Errorf("search failed: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", fmt.Errorf("search returned HTTP %s", resp.Status)

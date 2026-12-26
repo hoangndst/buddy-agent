@@ -256,10 +256,6 @@ func (p *AnthropicProvider) buildRequest(req GenerateRequest, stream bool) anthr
 	}
 }
 
-func mapMessagesToAnthropic(msgs []openai.ChatCompletionMessageParamUnion) ([]anthropicSystemBlock, []anthropicMessage) {
-	return mapMessagesToAnthropicWithThinking(msgs, nil)
-}
-
 func mapMessagesToAnthropicWithThinking(msgs []openai.ChatCompletionMessageParamUnion, thinkingByToolCall map[string][]ThinkingBlock) ([]anthropicSystemBlock, []anthropicMessage) {
 	var systemBlocks []anthropicSystemBlock
 	var out []anthropicMessage

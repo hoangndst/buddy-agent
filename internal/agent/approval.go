@@ -115,10 +115,7 @@ func matchBashGlob(pattern, s string) bool {
 		}
 		rest = rest[idx+len(seg):]
 	}
-	if containsShellChainMeta(rest) {
-		return false
-	}
-	return true
+	return !containsShellChainMeta(rest)
 }
 
 func containsShellChainMeta(segment string) bool {

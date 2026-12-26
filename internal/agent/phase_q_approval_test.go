@@ -14,7 +14,7 @@ func TestAuthorizePTYAndNotebookEdit(t *testing.T) {
 	ws := t.TempDir()
 	reg := tools.NewRegistry(0)
 	ptyMgr := tools.NewPTYShellManager(ws)
-	defer ptyMgr.Close()
+	defer func() { _ = ptyMgr.Close() }()
 
 	reg.Register(tools.NewNotebookEditTool(ws))
 	reg.Register(tools.NewPTYStartTool(ptyMgr))

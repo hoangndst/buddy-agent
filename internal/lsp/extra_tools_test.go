@@ -28,8 +28,8 @@ func startExtraToolsMockClient(t *testing.T, handler NotificationHandler, ws str
 	mainURI := FilePathToURI(filepath.Join(ws, "main.go"))
 
 	go func() {
-		defer sToCWriter.Close()
-		defer cToSReader.Close()
+		defer func() { _ = sToCWriter.Close() }()
+		defer func() { _ = cToSReader.Close() }()
 
 		br := bufio.NewReader(cToSReader)
 		var writeMu sync.Mutex
@@ -125,7 +125,7 @@ func TestLSPExtraTools(t *testing.T) {
 
 	mgr := NewManager(ManagerConfig{
 		IdleTimeout: -1,
-		StartClient: func(ctx context.Context, cfg ServerConfig, workspaceRoot string, handler NotificationHandler) (*Client, error) {
+		StartClient: func(_ context.Context, _ ServerConfig, workspaceRoot string, handler NotificationHandler) (*Client, error) {
 			return startExtraToolsMockClient(t, handler, workspaceRoot), nil
 		},
 	})

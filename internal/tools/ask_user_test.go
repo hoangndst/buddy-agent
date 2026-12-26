@@ -29,7 +29,7 @@ func TestAskUserQuestionTool(t *testing.T) {
 
 	// Valid handler invocation with options and multi_select
 	var got AskUserRequest
-	tool.SetHandler(func(ctx context.Context, req AskUserRequest) (string, error) {
+	tool.SetHandler(func(_ context.Context, req AskUserRequest) (string, error) {
 		got = req
 		return "Option A, Option B", nil
 	})
@@ -45,7 +45,7 @@ func TestAskUserQuestionTool(t *testing.T) {
 	}
 
 	// Handler error propagation
-	tool.SetHandler(func(ctx context.Context, req AskUserRequest) (string, error) {
+	tool.SetHandler(func(_ context.Context, _ AskUserRequest) (string, error) {
 		return "", errors.New("user cancelled")
 	})
 	if _, err := tool.Execute(context.Background(), json.RawMessage(`{"question":"Continue?"}`)); err == nil || !strings.Contains(err.Error(), "user cancelled") {

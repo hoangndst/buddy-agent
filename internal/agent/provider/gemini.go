@@ -218,10 +218,6 @@ func sanitizeGeminiSchema(schema any) any {
 	}
 }
 
-func mapMessagesToGemini(msgs []openai.ChatCompletionMessageParamUnion) (*geminiContent, []geminiContent) {
-	return mapMessagesToGeminiWithSignatures(msgs, nil)
-}
-
 func mapMessagesToGeminiWithSignatures(msgs []openai.ChatCompletionMessageParamUnion, thoughtSigs map[string]string) (*geminiContent, []geminiContent) {
 	var sysParts []geminiPart
 	var contents []geminiContent

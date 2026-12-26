@@ -118,7 +118,7 @@ func (w *WebFetchTool) Execute(ctx context.Context, raw json.RawMessage) (string
 	if err != nil {
 		return "", fmt.Errorf("fetch failed: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	limited := io.LimitReader(resp.Body, webFetchMaxBodyBytes+1)
 	body, err := io.ReadAll(limited)

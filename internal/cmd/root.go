@@ -643,10 +643,6 @@ func loadImageAttachments(f *cmdutil.Factory, paths []string) ([]provider.ImageP
 	return parts, nil
 }
 
-func runTask(ctx context.Context, f *cmdutil.Factory, args []string, standalone bool, socketPath string) error {
-	return runTaskWithImages(ctx, f, args, standalone, socketPath, nil)
-}
-
 func runTaskWithImages(ctx context.Context, f *cmdutil.Factory, args []string, standalone bool, socketPath string, images []provider.ImagePart) error {
 	return runTaskWithConnectorAndImages(ctx, f, args, standalone, socketPath, client.ConnectOrSpawn, images)
 }

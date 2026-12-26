@@ -185,7 +185,7 @@ func TestPersistentVimModeAndStatuslinePreferences(t *testing.T) {
 	}
 }
 
-func TestLocalConversationAPIMCPParity(t *testing.T) {
+func TestLocalConversationAPIMCPParity(_ *testing.T) {
 	var _ mcpDaemonClient = (*localConversationAPI)(nil)
 }
 

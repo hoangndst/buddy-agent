@@ -285,7 +285,6 @@ func (c *Composer) StartReverseSearch() {
 	}
 	start := c.reverseSearchIndex - 1
 	if start < 0 {
-		start = -1
 		return
 	}
 	if match, idx, ok := c.History.SearchBackward(c.ReverseSearchQuery, start); ok {
@@ -418,7 +417,6 @@ func (c *Composer) handleKillRingKey(msg tea.KeyPressMsg, width, terminalHeight 
 		c.setTextAndCursor(newText, offset, width, terminalHeight)
 		return true
 	case "ctrl+w":
-		start := offset
 		runes := []rune(text[:offset])
 		i := len(runes)
 		for i > 0 && unicode.IsSpace(runes[i-1]) {
@@ -427,7 +425,7 @@ func (c *Composer) handleKillRingKey(msg tea.KeyPressMsg, width, terminalHeight 
 		for i > 0 && !unicode.IsSpace(runes[i-1]) {
 			i--
 		}
-		start = len(string(runes[:i]))
+		start := len(string(runes[:i]))
 		if start == offset {
 			return true
 		}

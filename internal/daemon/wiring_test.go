@@ -33,7 +33,7 @@ func TestDaemonSharedLSPAndRecallRegisteredAndShutdownCleanly(t *testing.T) {
 	defer func() { _ = store.Close() }()
 
 	var capturedReg *tools.Registry
-	factory := func(sessionID string, params protocol.SessionStartParams, emit agent.EventHandler) (*agent.Engine, func(), error) {
+	factory := func(_ string, _ protocol.SessionStartParams, emit agent.EventHandler) (*agent.Engine, func(), error) {
 		reg := tools.NewRegistry(10000)
 		capturedReg = reg
 		eng := agent.NewEngine(noopWiringProvider{}, "test-model", 2, reg, nil, emit,

@@ -184,7 +184,7 @@ func TestAnthropicProvider_GenerateWithPromptCachingAndThinking(t *testing.T) {
 }
 
 func TestAnthropicProvider_GenerateStreamSSE(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		flusher, _ := w.(http.Flusher)
 		events := []string{
@@ -383,7 +383,7 @@ func TestGeminiProvider_GenerateAndStreamSSE(t *testing.T) {
 
 func TestRetryProvider_429RetryAfterAnd5xxRecovery(t *testing.T) {
 	var attempts int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		n := atomic.AddInt32(&attempts, 1)
 		switch n {
 		case 1:
@@ -442,7 +442,7 @@ func TestRetryProvider_FailFastOnClient4xx(t *testing.T) {
 	for _, statusCode := range []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden} {
 		t.Run(fmt.Sprintf("status_%d", statusCode), func(t *testing.T) {
 			var attempts int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				atomic.AddInt32(&attempts, 1)
 				w.WriteHeader(statusCode)
 				_, _ = w.Write([]byte(`{"error":{"message":"client error"}}`))

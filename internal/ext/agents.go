@@ -1,3 +1,4 @@
+// Package ext loads custom project commands and agent definitions from .buddy/.
 package ext
 
 import (

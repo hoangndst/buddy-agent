@@ -31,8 +31,8 @@ func startSymbolMockClient(t *testing.T, handler NotificationHandler, docMode st
 	}, handler)
 
 	go func() {
-		defer sToCWriter.Close()
-		defer cToSReader.Close()
+		defer func() { _ = sToCWriter.Close() }()
+		defer func() { _ = cToSReader.Close() }()
 
 		br := bufio.NewReader(cToSReader)
 		var writeMu sync.Mutex
@@ -122,7 +122,7 @@ func TestLSPSymbolTools(t *testing.T) {
 
 	mgr := NewManager(ManagerConfig{
 		IdleTimeout: -1,
-		StartClient: func(ctx context.Context, cfg ServerConfig, workspaceRoot string, handler NotificationHandler) (*Client, error) {
+		StartClient: func(_ context.Context, _ ServerConfig, _ string, handler NotificationHandler) (*Client, error) {
 			return startSymbolMockClient(t, handler, "hierarchical"), nil
 		},
 	})
@@ -176,7 +176,7 @@ func TestLSPSymbolTools(t *testing.T) {
 	// Flat SymbolInformation fallback
 	flatMgr := NewManager(ManagerConfig{
 		IdleTimeout: -1,
-		StartClient: func(ctx context.Context, cfg ServerConfig, workspaceRoot string, handler NotificationHandler) (*Client, error) {
+		StartClient: func(_ context.Context, _ ServerConfig, _ string, handler NotificationHandler) (*Client, error) {
 			return startSymbolMockClient(t, handler, "flat"), nil
 		},
 	})

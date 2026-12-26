@@ -16,7 +16,7 @@ import (
 )
 
 func TestAnthropicProvider_StreamReasoningDeltas(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		flusher, _ := w.(http.Flusher)
 		events := []string{
@@ -81,7 +81,7 @@ func TestAnthropicProvider_StreamReasoningDeltas(t *testing.T) {
 }
 
 func TestGeminiProvider_StreamReasoningDeltas(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		flusher, _ := w.(http.Flusher)
 		chunks := []string{
@@ -143,7 +143,7 @@ func TestGeminiProvider_StreamReasoningDeltas(t *testing.T) {
 }
 
 func TestChatCompletionsProvider_StreamReasoningDeltas(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		chunks := []string{
 			`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"deepseek-r1","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"First "}}]}` + "\n\n",
@@ -198,7 +198,7 @@ func TestChatCompletionsProvider_StreamReasoningDeltas(t *testing.T) {
 }
 
 func TestResponsesProvider_StreamReasoningDeltas(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		events := []string{
 			"event: response.reasoning_summary_text.delta\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"Plan \"}\n\n",

@@ -266,7 +266,7 @@ func (m *Manager) Restore(ctx context.Context, workspace, targetTree, currentTre
 	if err != nil {
 		return nil, fmt.Errorf("checkpoint: open workspace root: %w", err)
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 
 	// Step 1: Remove files added after targetTree (and clean up empty parent
 	// directories) BEFORE checking out targetTree paths so file<->dir
